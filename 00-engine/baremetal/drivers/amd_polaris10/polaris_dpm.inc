@@ -34,9 +34,11 @@
 %define PPSMC_MSG_PkgPwrSetLimit        0x187
 %define PPSMC_MSG_GetCurrPkgPwr         0x282
 ; -DPOL_M4_POWERTUNE enables PowerTune (CAC, TDC limit, package power limit).
-; Off by default: the SMC accepts the messages, but without the CAC/DIDT
-; weights Linux programs it estimates ~83 W at idle and holds SCLK at
-; ~1278 MHz instead of 1411 (and well below each level during the ramp).
+; Off by default: the SMC accepts the messages and decode speed is the same
+; (202 against 204 tok/s), but without the CAC/DIDT weights Linux programs
+; it estimates ~83 W at idle, so the limit would act on an uncalibrated
+; estimate. (API_GetSclkFrequency is an average: with POL_M4_SETTLE_MS 20
+; it reads below each level, ~1280 MHz at the top, with or without this.)
 ; package power limit in W (Linux amdgpu power1_cap on this board: 175 W)
 %ifndef POL_M4_PWR_LIMIT_W
 %define POL_M4_PWR_LIMIT_W 175

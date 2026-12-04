@@ -274,7 +274,8 @@ M2 RELEASE_MEM fence signaled rptr=...
 - **PowerTune and AVFS (measured, not enabled)**:
   - On Linux this board caps package power at 175 W (`power1_cap`). With AVFS it runs level 7 (1411 MHz) at 1193 mV VDDGFX. Bare metal uses the DPM table's base voltage, 1150 mV.
   - `-DPOL_M4_POWERTUNE` sends Linux's PowerTune sequence after DPM: `EnableCac` 0x53, `TDCLimitEnable` 0x169, `PkgPwrLimitEnable` 0x185, then `PkgPwrSetLimit` 0x187 at 175 W in 8.8.
-  - The SMC accepts all four, but it estimates ~83 W at idle and holds SCLK at ~1278 MHz, with every ramp level well below its clock. Decode drops to 202 tok/s. The CAC/DIDT weights Linux programs are missing, so the sequence stays off by default.
+  - The SMC accepts all four, and decode speed holds (202 against 204 tok/s). But without the CAC/DIDT weights Linux programs, it estimates ~83 W at idle (0 W without `EnableCac`). The limit would act on an uncalibrated estimate, so the sequence stays off by default.
+  - `API_GetSclkFrequency` returns an average. With the 20 ms settle of M4c it reads below each level (~1280 MHz at the top), with or without PowerTune. Decode confirms the clock is at full speed.
   - M4 now prints the SMC's package power estimate (`pkg(W)`).
   - AVFS would raise the voltage by ~40 mV toward Linux's value, for margin, not savings. It needs `PerformBtc` at SMU start and the AVFS tables from the VBIOS (header fields 24–27).
 - Still to do:
