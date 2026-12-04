@@ -221,6 +221,7 @@ k_pol_m4_sclk: db `sclk(MHz)=`,0
 k_pol_m4_mclk: db ` mclk(MHz)=`,0
 k_pol_m4_temp: db ` temp(C)=`,0
 k_pol_m4_pwr: db ` pkg(W)=`,0
+k_pol_m4_avs: db ` avfs=`,0
 k_pol_m4_steps: db `M4 steps 1-3 regs a-n tables A-F: `,0
 k_pol_m4_ramp: db `M4 sclk level:MHz/plane1 mV/plane2 mV`,0
 k_pol_m4_mramp: db `M4 mclk level:MHz`,0

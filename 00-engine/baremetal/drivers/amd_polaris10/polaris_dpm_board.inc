@@ -6,6 +6,9 @@ POL_DPM_SOFT_REGS    equ 0x3fa24
 POL_DPM_TABLE        equ 0x3f294
 POL_DPM_SCLK_LEVELS  equ 8
 POL_DPM_MCLK_LEVELS  equ 3
+POL_DPM_AVFS_DROOP   equ 0x5  ; SetGBDroopSettings argument
+POL_DPM_AVFS_CKS_OFF equ 1  ; send ApplyAvfsCksOffVoltage
+POL_DPM_AVFS_ON      equ 1  ; AVFS was on under Linux
 pol_dpm_ix_regs:                       ; SMC address, value
     dd 0xc0200044, 0x000000c8  ; CG_STATIC_SCREEN_PARAMETER
     dd 0xc0200060, 0x01000000  ; CG_DISPLAY_GAP_CNTL
@@ -117,4 +120,8 @@ pol_dpm_regions:                       ; SMC address, dwords, data
     dd 0x00000324, 0xf802180c, 0x00001b69, 0x00000220, 0xfc98180c, 0x00000000, 0x00000000, 0x0000180c
     dd 0x00000000, 0xffffffeb, 0x008a180c, 0x00000677, 0x00000080, 0xfd31180c, 0x000020ac, 0x000004b6
     dd 0xee9f180c, 0x0000ea60, 0x0b706400, 0x001fffdf
+    dd 0x3fb88, 7  ; AVFS_MNS
+    dd 0x00000129, 0x000004a2, 0x000001be, 0x001b0bb8, 0x00000100, 0x00000000, 0x00000000
+    dd 0x3fb78, 4  ; AVFS_SCLK
+    dd 0x00000000, 0x00000000, 0x00000000, 0x00000000
     dd 0

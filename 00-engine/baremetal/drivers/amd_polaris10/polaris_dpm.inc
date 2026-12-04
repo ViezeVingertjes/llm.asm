@@ -7,7 +7,7 @@
 ; of that is captured from Linux (tools/polaris_dpm_capture.py ->
 ; polaris_dpm_board.inc) and replayed:
 ;   1. check the SMC image is the one the capture came from;
-;   2. smu7_enable_dpm_tasks minus AVFS, ULV, deep sleep, DIDT, CAC and power
+;   2. smu7_enable_dpm_tasks minus ULV, deep sleep, DIDT, CAC and power
 ;      containment: voltage control, voting clients, MC arb F0 -> F1, the
 ;      captured SRAM tables, SCLK control, SVI2, DPM start (SCLK + MCLK),
 ;      PCIe DPM off, thermal registers and SMC fan control;
@@ -33,6 +33,19 @@
 %define PPSMC_MSG_PkgPwrLimitEnable     0x185
 %define PPSMC_MSG_PkgPwrSetLimit        0x187
 %define PPSMC_MSG_GetCurrPkgPwr         0x282
+%define PPSMC_MSG_EnableAvfs            0x26a
+%define PPSMC_MSG_SetGBDroopSettings    0x305
+%define PPSMC_MSG_ApplyAvfsCksOffVoltage 0x415
+%define ixFEATURE_STATUS                0x3f010
+
+; AVFS (adaptive voltage), on unless -DPOL_M4_NO_AVFS. As
+; polaris10_thermal_avfs_enable: the GB droop settings from the VBIOS, then
+; EnableAvfs, then on P20/P21 parts ApplyAvfsCksOffVoltage. Its tables came
+; with the capture: BTCGB/AVFSGB and MaxVoltage in the DPM table, mean/sigma
+; and SCLK offsets in their own regions. No BTC: Linux leaves avfs_btc_param
+; at 0 on Polaris, so PerformBtc is never sent. Measured on this board:
+; levels 3-6 run 100-175 mV lower, level 7 at 1162 mV (1150 without), same
+; decode speed.
 ; -DPOL_M4_POWERTUNE enables PowerTune (CAC, TDC limit, package power limit).
 ; Off by default: the SMC accepts the messages and decode speed is the same
 ; (202 against 204 tok/s), but without the CAC/DIDT weights Linux programs
@@ -230,6 +243,13 @@ pol_m4_clocks:
     call puts
     call pol_query_telemetry
     mov eax,[hud_temp_c]
+    call print_dec
+    lea rdi,[k_pol_m4_avs]
+    call puts
+    mov edi,ixFEATURE_STATUS
+    call pol_smc_rd
+    shr eax,16                          ; FEATURE_STATUS.AVS_ON
+    and eax,1
     call print_dec
     lea rdi,[k_pol_m4_pwr]
     call puts
@@ -461,6 +481,23 @@ pol_run_m4:
     mov edi,PPSMC_MSG_EnableThermalInterrupt
     xor esi,esi
     call pol_m4_msg
+%ifndef POL_M4_NO_AVFS
+    ; 2h. AVFS, between the thermal alert and the fan table as in
+    ;     smu7_start_thermal_controller
+    mov edi,PPSMC_MSG_SetGBDroopSettings
+    mov esi,POL_DPM_AVFS_DROOP
+    call pol_m4_msg
+    mov edi,PPSMC_MSG_EnableAvfs
+    xor esi,esi
+    call pol_m4_msg
+    mov eax,POL_DPM_AVFS_CKS_OFF        ; an equ from the capture
+    test eax,eax
+    jz .avfs_done
+    mov edi,PPSMC_MSG_ApplyAvfsCksOffVoltage
+    xor esi,esi
+    call pol_m4_msg
+.avfs_done:
+%endif
     mov edi,PPSMC_StartFanControl
     mov esi,FAN_CONTROL_TABLE
     call pol_m4_msg
