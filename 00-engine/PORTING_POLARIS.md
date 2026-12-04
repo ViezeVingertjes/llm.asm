@@ -253,6 +253,16 @@ M2 RELEASE_MEM fence signaled rptr=...
   - Result with SCLK only: 1409 MHz, VDDC 1150 mV, 42 °C. M3a/M3b pass at that clock. The small kernels got 2-4x faster; the GEMVs did not, since the memory is still at its boot clock. Total: 37.5 tok/s.
   - With MCLK (`POL_M4_MCLK=1`, the default): arb F0 -> F1, `MCLKDPM_Enable`, then MCLK raised one level at a time (300 -> 1000 -> 2000 MHz). The GOP scanout survives the switches.
   - Result: **sclk 1411 MHz, mclk 2000 MHz**, 49 °C. M3a/M3b pass. Qwen3.5-0.8B decodes at **204 tok/s** (peak 210), up from 35. One token takes 4.6 ms. The Q8 GEMVs read at ~190-200 GB/s, ~75-80% of the 256 GB/s peak.
+- **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs the batched graph in chunks of up to 15 tokens; at 16 and above the graph asks for the HMMA/prefill kernels, which are not ported.
+  - The 128 threads of a workgroup load the x tile of the token group (8 tokens × 256 floats) in the same batch as the weights and share it through LDS, so each 256-column step waits on memory once.
+  - A 23-token prompt prefills in 30 ms, and a 15-token chunk takes 20.2 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
+  - The two `_bt` GEMVs take 18.5 ms of that chunk. They are bound by LDS reads and occupancy, not by weight reads:
+    - Groups of 16 tokens read the weights only once per chunk, yet measured slower (19.7 ms).
+    - The next step would be register blocking (several rows per lane on the same x) with split K, because the 1024-row matrices yield few workgroups.
+  - `/profb` profiles one batched chunk op by op.
+- **M4 pacing**:
+  - The bring-up pauses (5 s at start, 300 ms before each SMC message, 800 ms per clock level) now sit behind `-DPOL_M4_DEBUG`.
+  - By default, levels still go up one at a time, with 20 ms each to settle. M4 waits ~0.3 s in all, instead of ~18 s, and reaches the same 1411/2000 MHz (204 tok/s).
 - Still to do:
   - Batched prefill kernels.
   - Striped attention for positions at 1024 or more.

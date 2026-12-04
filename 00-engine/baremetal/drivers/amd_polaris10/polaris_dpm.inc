@@ -29,10 +29,19 @@
 %define PPSMC_MSG_API_GetMclkFrequency  0x201
 %define PPSMC_MSG_DisableEDCController  0x317
 %define FAN_CONTROL_TABLE               1
-; bring-up pacing: a pause before M4 and before each SMC message, so a photo
-; shows how far it got if the screen goes dark
-%define POL_M4_PAUSE_MS 5000
-%define POL_M4_STEP_MS  300
+; Pacing. -DPOL_M4_DEBUG restores the bring-up pacing: a pause before M4 and
+; before each SMC message, so a photo shows how far it got if the screen goes
+; dark. Either way the clock levels go up one at a time, each given
+; POL_M4_SETTLE_MS for the SMC to reach it (VDDC follows the level).
+%ifdef POL_M4_DEBUG
+%define POL_M4_PAUSE_MS  5000
+%define POL_M4_STEP_MS   300
+%define POL_M4_SETTLE_MS 500
+%else
+%define POL_M4_PAUSE_MS  0
+%define POL_M4_STEP_MS   0
+%define POL_M4_SETTLE_MS 20
+%endif
 ; POL_M4_MCLK 0: SCLK DPM only (memory stays at its boot clock).
 ; Levels are raised one at a time: jumping straight from the boot clock to
 ; the top SCLK level hung the card, stepping lets VDDC follow.
@@ -77,8 +86,15 @@
 %endmacro
 pol_m4_mark:
     call emit
+    ; fall through
+; the bring-up pause between steps (none unless POL_M4_DEBUG)
+pol_m4_step:
+%if POL_M4_STEP_MS
     mov edi,POL_M4_STEP_MS
     jmp pol_delay_ms
+%else
+    ret
+%endif
 
 ; eax -> short hex (no leading zeros)
 pol_hex_short:
@@ -121,8 +137,7 @@ pol_m4_msg:
     call emit
     mov eax,ebx
     call pol_hex_short                  ; id first: the last one shown is the one in flight
-    mov edi,POL_M4_STEP_MS
-    call pol_delay_ms
+    call pol_m4_step
     mov edi,ebx
     mov esi,r12d
     call pol_smc_msg
@@ -218,8 +233,10 @@ pol_run_m4:
     lea rdi,[k_pol_m4_start]
     call puts
     call pol_m4_clocks
+%if POL_M4_PAUSE_MS
     mov edi,POL_M4_PAUSE_MS
     call pol_delay_ms
+%endif
     lea rdi,[k_pol_m4_steps]
     call puts
     ; 1. the captured card (fused voltages are per chip), same SMC image
@@ -420,8 +437,7 @@ pol_run_m4:
     call print_dec
     mov al,':'
     call emit
-    mov edi,POL_M4_STEP_MS
-    call pol_delay_ms
+    call pol_m4_step
     mov edi,PPSMC_MSG_SCLKDPM_SetEnabledMask
     mov esi,1
     mov ecx,r13d
@@ -435,7 +451,7 @@ pol_run_m4:
     call pol_hex_short
     jmp .ramp_end
 .ramp_ok:
-    mov edi,500
+    mov edi,POL_M4_SETTLE_MS
     call pol_delay_ms
     call pol_m4_level
     inc r13d
@@ -455,8 +471,7 @@ pol_run_m4:
     call print_dec
     mov al,':'
     call emit
-    mov edi,POL_M4_STEP_MS
-    call pol_delay_ms
+    call pol_m4_step
     mov edi,PPSMC_MSG_MCLKDPM_SetEnabledMask
     mov esi,1
     mov ecx,r13d
@@ -470,7 +485,7 @@ pol_run_m4:
     call pol_hex_short
     jmp .mramp_end
 .mramp_ok:
-    mov edi,500
+    mov edi,POL_M4_SETTLE_MS
     call pol_delay_ms
     mov edi,PPSMC_MSG_API_GetMclkFrequency
     xor esi,esi
