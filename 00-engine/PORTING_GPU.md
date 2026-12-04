@@ -88,12 +88,13 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
   - One MEC HQD with a BAR2 doorbell and PM4 `DISPATCH_DIRECT`.
   - SDMA0 for sysmem↔VRAM copies.
   - The 8 `hal/gpu_ops.inc` entry points.
+  - SMU7 DPM from a Linux capture of the board's tables ([`tools/polaris_dpm_capture.py`](tools/polaris_dpm_capture.py)): SCLK 1411 MHz and MCLK 2000 MHz.
 - **Engine:**
   - The qwen35 engine runs on hand-written GCN3 kernels: [`kernels/gfx803/`](kernels/gfx803/), with [`host_device_gfx803.asm`](kernels/gfx803/host_device_gfx803.asm) in place of the CUDA host layer.
   - An M3b test pack checks every kernel against a Python reference before the engine starts.
-- **Measured on a real RX 580 8 GB (Qwen3.5-0.8B Q8_0)** at the VBIOS boot clocks (SCLK and MCLK 300 MHz):
-  - Decode: 29.2 ms a token (~34 tok/s); the GEMVs are bound by the boot memory clock.
-  - Prefill: batched GEMVs up to 63 tokens, Q8 GEMM from 64 tokens, up to 512 tokens per graph.
+- **Measured on a real RX 580 8 GB (Qwen3.5-0.8B Q8_0):**
+  - Decode: 204 tok/s.
+  - Prefill: ~770 tok/s, in batched chunks of up to 15 tokens.
   - Attention past 1024 tokens: striped kernels.
 - **Details:** [`PORTING_POLARIS.md`](PORTING_POLARIS.md).
 

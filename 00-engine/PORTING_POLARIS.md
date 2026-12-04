@@ -114,7 +114,7 @@ M3 k_argmax_fast_p1+p2 id=...7A69
 
 Each SASS warp becomes one 32-lane half of a wave64 (thread `t` is warp `t >> 5`, lane `t & 31`), so the grids and block sizes are unchanged. Warp reductions are `ds_swizzle` butterflies (`SWAP` 16 to 1). Data written by an earlier dispatch is read with `glc`. Q8_0 quants at any alignment are read with `buffer_load_dwordx3` plus `v_alignbyte_b32`.
 
-There is no readable reference for these kernels besides the SASS, so [`tools/gfx803_testpack.py`](tools/gfx803_testpack.py) implements one in float64 Python. It writes `build/gfx803_tests.bin`: 13 cases with deterministic inputs and expected outputs. The runner in `polaris_m3.inc` allocates each case's buffers (weights and KV caches in VRAM), launches it, and compares every checked buffer:
+There is no readable reference for these kernels besides the SASS, so [`tools/gfx803_testpack.py`](tools/gfx803_testpack.py) implements one in float64 Python. It writes `build/gfx803_tests.bin`: 13 cases at first, 20 now with the batched GEMV and striped attention cases. The inputs and expected outputs are deterministic. The runner in `polaris_m3.inc` allocates each case's buffers (weights and KV caches in VRAM), launches it, and compares every checked buffer:
 
 ```
 M3b k_embed_q8_fast  OK   maxerr=...0
@@ -153,8 +153,8 @@ Engine side (`baremetal/qwen35`, `GPU_ISA=gfx803`, NASM define `GPU_GFX803`):
   - `launch_ex` copies `args` into a 256-byte kernarg slot and calls `fill_launch` into a host IB. It then appends `EVENT_WRITE CS_PARTIAL_FLUSH` and `ACQUIRE_MEM (TCL1 | SH_KCACHE)`, 48 dwords per op.
   - `flush_graph` and `bake_decode_pool` upload the kargs and IB to a pool in BAR-visible VRAM. Submits go through `ENV_GPU_SUBMIT` and are synchronous.
 - `host_graph.asm`, under `GPU_GFX803`:
-  - `forward` with `batch > 1` loops over single tokens.
-  - Decode attention always takes the vector path.
+  - `forward` runs prompts in batched chunks of up to 15 tokens (see "Batched prefill" below). At first it looped over single tokens.
+  - Past position 1024, decode attention takes the striped path (see "Long-context attention" below). At first it always took the vector path.
   - The engine runs with `use_imma = 0`.
 
 EFI side (`drivers/amd_polaris10/polaris_qwen35.inc`):
@@ -243,7 +243,7 @@ M2 RELEASE_MEM fence signaled rptr=...
 ## Next milestones
 
 - **Optional**: a snooped GART (finding 8) for cached CPU access to the pool, and a larger pool or 64-bit `AllocatePages` placement for model staging.
-- **M3d** (in progress): the HUD and banners name the RX 580. The `/prof` chat command runs the baked decode graph one dispatch per submit and prints the time per kernel.
+- **M3d**: the HUD and banners name the RX 580. The `/prof` chat command runs the baked decode graph one dispatch per submit and prints the time per kernel.
   - First profile, one 0.8B token: the whole graph takes 29.2 ms. Of that, `k_gemv_q8_1w` takes 20.0 ms and `k_gemv_q8_swiglu_1w` takes 6.4 ms. The barrier between dispatches costs ~24 µs per submit and is not the bottleneck.
   - The GEMVs read ~30 GB/s because the card runs at its VBIOS boot clocks: **sclk 300 MHz, mclk 300 MHz** (~38 GB/s peak). Linux scales to 1411 and 2000 MHz.
 - **M4**: SMU DPM, so the card runs at its rated clocks. Building the DPM tables needs the VBIOS powerplay table and AtomBIOS command tables, so this uses state captured from Linux instead.
@@ -279,6 +279,7 @@ M2 RELEASE_MEM fence signaled rptr=...
   - M4 now prints the SMC's package power estimate (`pkg(W)`).
   - AVFS would raise the voltage by ~40 mV toward Linux's value, for margin, not savings. It needs `PerformBtc` at SMU start and the AVFS tables from the VBIOS (header fields 24–27).
 - Still to do:
-  - Batched prefill kernels.
-  - Striped attention for positions at 1024 or more.
+  - Faster batched GEMVs: register blocking with split K.
+  - AVFS, and PowerTune with calibrated CAC weights.
+  - Prompts of 16 tokens or more in one graph, which needs the HMMA/prefill kernels.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
