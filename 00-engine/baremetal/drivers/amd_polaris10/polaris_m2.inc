@@ -337,6 +337,25 @@ pol_query_telemetry:
     pop r15
     ret
 
+; pol_read_pkg_w - SMC package power estimate (PPSMC_MSG_GetCurrPkgPwr, W)
+; -> [hud_pkg_w], once M4 has the SMC running DPM (0 without EnableCac)
+pol_read_pkg_w:
+    push r15
+    mov r15,[pol_mmio]
+    test r15,r15
+    jz .out
+    cmp byte [pol_smc_dpm],0
+    je .out
+    mov edi,PPSMC_MSG_GetCurrPkgPwr
+    xor esi,esi
+    call pol_smc_msg
+    PRD mmSMC_MSG_ARG_0
+    shr eax,8                       ; 8.8 W
+    mov [hud_pkg_w],eax
+.out:
+    pop r15
+    ret
+
 ; edi = SMC indirect address -> eax (needs r15)
 pol_smc_rd:
     PWR mmSMC_IND_INDEX_11,edi

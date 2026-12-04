@@ -321,6 +321,7 @@ hud_pcie_gen:   resd 1
 hud_pcie_width: resd 1
 hud_pstate_num: resd 1
 hud_temp_c:     resd 1
+hud_pkg_w:      resd 1
 hud_pm_last:    resd 1
 hud_idle_pm:    resd 1
 hud_uptime_ticks: resq 1

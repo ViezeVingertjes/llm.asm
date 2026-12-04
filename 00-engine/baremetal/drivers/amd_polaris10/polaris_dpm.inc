@@ -33,6 +33,17 @@
 %define PPSMC_MSG_PkgPwrLimitEnable     0x185
 %define PPSMC_MSG_PkgPwrSetLimit        0x187
 %define PPSMC_MSG_GetCurrPkgPwr         0x282
+%define PPSMC_MSG_OverDriveSetTargetTdp 0x188
+%define PPSMC_MSG_Didt_Block_Function   0x301
+; Didt_Block_Function argument (smu7_enable_didt): SQ, TCP, TD and DB on,
+; with DIDTBlock_Info = SQ_IR | TCP_IR | TD_PCC
+%define POL_DIDT_BLOCKS                 0x01050303
+%define mmDIDT_IND_INDEX                0x3280
+%define mmDIDT_IND_DATA                 0x3281
+%define mmGC_CAC_IND_INDEX              0x129a
+%define mmGC_CAC_IND_DATA               0x129b
+%define ixGC_CAC_CNTL                   0x0000
+%define POL_NUM_SE                      4
 %define PPSMC_MSG_EnableAvfs            0x26a
 %define PPSMC_MSG_SetGBDroopSettings    0x305
 %define PPSMC_MSG_ApplyAvfsCksOffVoltage 0x415
@@ -46,12 +57,15 @@
 ; at 0 on Polaris, so PerformBtc is never sent. Measured on this board:
 ; levels 3-6 run 100-175 mV lower, level 7 at 1162 mV (1150 without), same
 ; decode speed.
-; -DPOL_M4_POWERTUNE enables PowerTune (CAC, TDC limit, package power limit).
-; Off by default: the SMC accepts the messages and decode speed is the same
-; (202 against 204 tok/s), but without the CAC/DIDT weights Linux programs
-; it estimates ~83 W at idle, so the limit would act on an uncalibrated
-; estimate. (API_GetSclkFrequency is an average: with POL_M4_SETTLE_MS 20
-; it reads below each level, ~1280 MHz at the top, with or without this.)
+; PowerTune is on by default (-DPOL_M4_NO_POWERTUNE turns it off): GC CAC
+; counter setup, the DIDT registers captured from Linux, Didt_Block_Function,
+; CAC, TDC limit, package power limit and the VBIOS target TDP. Its package
+; power estimate is calibrated: against Linux at the same forced top clocks
+; it reads 40 W more (96 against 56 W), and a wall meter shows 39 W more
+; (160 against 121 W). The extra power is real; bare metal has no clock
+; gating yet. Decode speed is the same (203.8 tok/s).
+; (API_GetSclkFrequency is an average: with POL_M4_SETTLE_MS 20 it reads
+; below each level, ~1280 MHz at the top, with or without PowerTune.)
 ; package power limit in W (Linux amdgpu power1_cap on this board: 175 W)
 %ifndef POL_M4_PWR_LIMIT_W
 %define POL_M4_PWR_LIMIT_W 175
@@ -460,10 +474,49 @@ pol_run_m4:
     mov edi,PPSMC_MSG_PCIeDPM_Disable
     xor esi,esi
     call pol_m4_msg
-%ifdef POL_M4_POWERTUNE
-    ; 2f. PowerTune, as smu7_enable_smc_cac / smu7_enable_power_containment:
-    ;     CAC power estimation, TDC limit, package power limit (W in 8.8).
-    ;     The BAPM/TDP parameters came with the captured DPM table and fuses.
+%ifndef POL_M4_NO_POWERTUNE
+    ; 2f. PowerTune. First smu7_enable_didt_config: the GC CAC counter setup
+    ;     (GCCACConfig_Polaris10, command writes to GC_CAC_CNTL in each shader
+    ;     engine), the captured DIDT registers (control register last), then
+    ;     Didt_Block_Function. Then smu7_enable_smc_cac,
+    ;     smu7_enable_power_containment and smu7_power_control_set_level: CAC
+    ;     power estimation, TDC limit, package power limit and target TDP
+    ;     (W in 8.8). The BAPM/TDP parameters came with the captured DPM
+    ;     table and fuses.
+    xor ecx,ecx
+.cac_se:
+    mov eax,ecx
+    shl eax,16
+    or eax,0x60000000                   ; instance + SH broadcast, SE ecx
+    PWR mmGRBM_GFX_INDEX,eax
+    lea rbx,[k_pol_gc_cac]
+.cac_w:
+    mov edx,[rbx]
+    test edx,edx
+    jz .cac_se_done
+    PWR mmGC_CAC_IND_INDEX,ixGC_CAC_CNTL
+    PWR mmGC_CAC_IND_DATA,edx
+    add rbx,4
+    jmp .cac_w
+.cac_se_done:
+    inc ecx
+    cmp ecx,POL_NUM_SE
+    jb .cac_se
+    PWR mmGRBM_GFX_INDEX,GRBM_GFX_INDEX_BROADCAST
+    lea rbx,[pol_dpm_didt]
+.didt:
+    mov eax,[rbx]
+    cmp eax,-1
+    je .didt_done
+    PWR mmDIDT_IND_INDEX,eax
+    mov eax,[rbx+4]
+    PWR mmDIDT_IND_DATA,eax
+    add rbx,8
+    jmp .didt
+.didt_done:
+    mov edi,PPSMC_MSG_Didt_Block_Function
+    mov esi,POL_DIDT_BLOCKS
+    call pol_m4_msg
     mov edi,PPSMC_MSG_EnableCac
     xor esi,esi
     call pol_m4_msg
@@ -475,6 +528,9 @@ pol_run_m4:
     call pol_m4_msg
     mov edi,PPSMC_MSG_PkgPwrSetLimit
     mov esi,POL_M4_PWR_LIMIT_W << 8
+    call pol_m4_msg
+    mov edi,PPSMC_MSG_OverDriveSetTargetTdp
+    mov esi,POL_DPM_TDP_W << 8
     call pol_m4_msg
 %endif
     ; 2g. thermal: SMC fan control from the captured fan table
@@ -584,6 +640,7 @@ pol_run_m4:
     lea rdi,[k_pol_m4_after]
     call puts
     call pol_m4_clocks
+    mov byte [pol_smc_dpm],1            ; pol_read_pkg_w may message the SMC
     xor eax,eax
     cmp dword [pol_m4_bad],0
     sete al

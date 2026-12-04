@@ -222,6 +222,13 @@ k_pol_m4_mclk: db ` mclk(MHz)=`,0
 k_pol_m4_temp: db ` temp(C)=`,0
 k_pol_m4_pwr: db ` pkg(W)=`,0
 k_pol_m4_avs: db ` avfs=`,0
+; GCCACConfig_Polaris10 (smu7_powertune.c): GC_CAC_CNTL command writes, 0-ended
+k_pol_gc_cac:
+    dd 0x00060013, 0x00860013, 0x01060013, 0x01860013, 0x02060013
+    dd 0x02860013, 0x03060013, 0x03860013, 0x04060013
+    dd 0x000E0013, 0x008E0013, 0x010E0013, 0x018E0013, 0x020E0013
+    dd 0x00100013, 0x00900013, 0x01100013, 0x01900013, 0x02100013, 0x02900013
+    dd 0
 k_pol_m4_steps: db `M4 steps 1-3 regs a-n tables A-F: `,0
 k_pol_m4_ramp: db `M4 sclk level:MHz/plane1 mV/plane2 mV`,0
 k_pol_m4_mramp: db `M4 mclk level:MHz`,0
@@ -285,6 +292,7 @@ pol_m3b_va:       times 16 dq 0         ; GPU VA of each buffer of a test case
 pol_m3b_cpu:      times 16 dq 0         ; and its CPU address
 pol_m3b_ok:       dd 0
 pol_m4_bad:       dd 0
+pol_smc_dpm:      db 0
 pol_q35_vram_cur: dq 0                  ; engine VRAM past the BAR (pol_q35_alloc)
 pol_q35_vram_end: dq 0
 pol_m3b_badbuf:   dd 0

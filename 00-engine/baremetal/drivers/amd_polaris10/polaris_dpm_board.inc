@@ -9,6 +9,7 @@ POL_DPM_MCLK_LEVELS  equ 3
 POL_DPM_AVFS_DROOP   equ 0x5  ; SetGBDroopSettings argument
 POL_DPM_AVFS_CKS_OFF equ 1  ; send ApplyAvfsCksOffVoltage
 POL_DPM_AVFS_ON      equ 1  ; AVFS was on under Linux
+POL_DPM_TDP_W        equ 145  ; VBIOS PowerTune usTDP
 pol_dpm_ix_regs:                       ; SMC address, value
     dd 0xc0200044, 0x000000c8  ; CG_STATIC_SCREEN_PARAMETER
     dd 0xc0200060, 0x01000000  ; CG_DISPLAY_GAP_CNTL
@@ -25,6 +26,44 @@ pol_dpm_ix_regs:                       ; SMC address, value
     dd 0xc02001c0, 0x00c00033  ; CG_FREQ_TRAN_VOTING_6
     dd 0xc02001c4, 0x3fffc000  ; CG_FREQ_TRAN_VOTING_7
     dd 0
+pol_dpm_didt:                          ; DIDT index, value (CTRL0 last)
+    dd 0x01, 0xffff0000
+    dd 0x02, 0x005a3853
+    dd 0x03, 0xffff0000
+    dd 0x04, 0x01d76083
+    dd 0x05, 0x18a9f0a7
+    dd 0x10, 0x5a84ab73
+    dd 0x11, 0x46278467
+    dd 0x12, 0x000000aa
+    dd 0x00, 0x00010401
+    dd 0x21, 0x00ff00ff
+    dd 0x22, 0x18800004
+    dd 0x23, 0x00ff0000
+    dd 0x24, 0x00100000
+    dd 0x25, 0x00020008
+    dd 0x30, 0x00000000
+    dd 0x31, 0x00000000
+    dd 0x32, 0x00000000
+    dd 0x20, 0x0003ffc1
+    dd 0x41, 0xffff0000
+    dd 0x42, 0x000f3fff
+    dd 0x43, 0x00ff0000
+    dd 0x44, 0x00354083
+    dd 0x45, 0x06ef1bbc
+    dd 0x50, 0x2f17100a
+    dd 0x51, 0x00005d46
+    dd 0x52, 0x00000000
+    dd 0x40, 0x00009241
+    dd 0x61, 0xffff0000
+    dd 0x62, 0x00323dde
+    dd 0x63, 0xffff0000
+    dd 0x64, 0x00354083
+    dd 0x65, 0x1eef7bbd
+    dd 0x70, 0xff013704
+    dd 0x71, 0x00000054
+    dd 0x72, 0x00000000
+    dd 0x60, 0x00010401
+    dd -1
 pol_dpm_regions:                       ; SMC address, dwords, data
     dd 0x3f018, 63  ; VFT
     dd 0x02b7029d, 0x02d60343, 0x036c0387, 0x03a403f7, 0x02a50292, 0x02d20344, 0x036e038a, 0x03a803fc
