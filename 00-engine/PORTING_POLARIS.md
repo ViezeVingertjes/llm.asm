@@ -260,6 +260,17 @@ M2 RELEASE_MEM fence signaled rptr=...
     - Groups of 16 tokens read the weights only once per chunk, yet measured slower (19.7 ms).
     - The next step would be register blocking (several rows per lane on the same x) with split K, because the 1024-row matrices yield few workgroups.
   - `/profb` profiles one batched chunk op by op.
+- **M4 pacing**:
+  - The bring-up pauses (5 s at start, 300 ms before each SMC message, 800 ms per clock level) now sit behind `-DPOL_M4_DEBUG`.
+  - By default, levels still go up one at a time, with 20 ms each to settle. M4 waits ~0.3 s in all, instead of ~18 s, and reaches the same 1411/2000 MHz (204 tok/s).
+- **Long-context attention**:
+  - The vector kernel (`k_attn_gate_256_half`) is correct at any length, but it runs one workgroup per head, so its cost grows with the context. At 1134 tokens it takes 1.39 ms of a 5.9 ms token.
+  - From position 1024, decode now uses `k_attn_gate_256_stripes` and `k_attn_merge_stripes`, as on NVIDIA:
+    - The stripes kernel spreads each head's tokens over 8 workgroups (grid z), each writing its partial softmax (m, l, unnormalised O) to the scratch at `+0x40`.
+    - The merge kernel combines the partials and applies the gate.
+  - At ~1100 tokens: 227.5 tok/s with stripes, 184.1 tok/s with the vector kernel. Both answers are correct.
+  - M3b has cases for both kernels and now takes `grid_z` (packed as `grid_y | grid_z << 16`).
+  - Test commands: `/fill` adds ~1035 filler tokens to the context; `/stripes` switches between the striped and vector paths.
 - Still to do:
   - Batched prefill kernels.
   - Striped attention for positions at 1024 or more.

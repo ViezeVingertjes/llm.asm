@@ -47,6 +47,7 @@ g8_profb_ids: dd 9707,11,1052,1879,264,1273,1467,4400,12,3555,320,1052,1879,264,
 section .data
 g8_max_batch: dd 15                     ; prefill tokens per batched graph (/pfone: 1)
 g8_prof_dyn: db 0                       ; flush_graph times op by op (/profb)
+g8_no_stripes: db 0                     ; /stripes: 1 = vector attention past 1024
 section .bss
 ctrl: resq 1
 qmd_pool: resq 1

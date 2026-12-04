@@ -883,9 +883,13 @@ QK_NORM_ROPE_KV k_qk_norm_rope_kv_half, 2
     v_cvt_f32_f16 \r0, \r0
 .endm
 
-.macro ATTN_GATE name, hd, es
+.macro ATTN_GATE name, hd, es, st=0
 .p2align 8
 \name:
+.if \st
+    s_mov_b32 s47, s4                           // stripe (group id z)
+    s_load_dwordx2 s[48:49], s[0:1], 0x40       // stripe scratch
+.endif
     s_load_dwordx16 s[24:39], s[0:1], 0x0
     s_waitcnt lgkmcnt(0)
     s_mov_b32 m0, -1
@@ -903,6 +907,18 @@ QK_NORM_ROPE_KV k_qk_norm_rope_kv_half, 2
     s_mul_i32 s44, s43, \hd*4
     MKVO s4, s5, s6, s7, s24, s25, s44          // q
     MKVO s20, s21, s22, s23, s32, s33, s44      // out
+.if \st
+    s_lshl_b32 s52, s2, 3
+    s_add_u32 s52, s52, s47                     // h * 8 + stripe
+    s_mul_i32 s53, s52, \hd*4
+    MKVO s20, s21, s22, s23, s48, s49, s53      // O of this stripe
+    s_lshl_b32 s52, s52, 3
+    s_mul_i32 s53, s36, 8*\hd*4
+    s_add_u32 s52, s52, s53                     // its (m, l) offset
+    s_mov_b32 s60, s48
+    s_mov_b32 s61, s49
+    MKV s61, s62, s63
+.endif
     s_mul_i32 s44, s43, \hd*8
     s_add_u32 s44, s44, \hd*4
     MKVO s16, s17, s18, s19, s30, s31, s44      // gate
@@ -910,7 +926,11 @@ QK_NORM_ROPE_KV k_qk_norm_rope_kv_half, 2
     MKVO s8, s9, s10, s11, s26, s27, s44        // k_cache head
     MKVO s12, s13, s14, s15, s28, s29, s44      // v_cache head
     s_mul_i32 s45, s37, \hd*\es                 // token stride
+.if \st
+    s_lshl_b32 s46, s45, 5                      // 32 tokens (8 stripes x 4 warps)
+.else
     s_lshl_b32 s46, s45, 2                      // 4 tokens
+.endif
     v_lshrrev_b32 v2, 5, v0
     v_and_b32 v1, 31, v0
     v_lshlrev_b32 v3, 4, v1                     // lane * 16
@@ -928,8 +948,13 @@ QK_NORM_ROPE_KV k_qk_norm_rope_kv_half, 2
     v_mov_b32 v47, 0
     v_mov_b32 v48, 0xf149f2ca                   // m = -1e30
     v_mov_b32 v49, 0                            // l
+.if \st
+    s_lshl_b32 s54, s47, 2
+    v_add_u32 v50, vcc, s54, v2                 // t = stripe * 4 + warp
+.else
     v_mov_b32 v50, v2                           // t = warp
-    v_mul_lo_u32 v51, v2, s45
+.endif
+    v_mul_lo_u32 v51, v50, s45
     v_mul_u32_u24 v4, \es*4, v1
     v_add_u32 v51, vcc, v51, v4                 // KV byte offset
     s_waitcnt vmcnt(0)
@@ -1001,7 +1026,11 @@ QK_NORM_ROPE_KV k_qk_norm_rope_kv_half, 2
     v_mac_f32 v46, v30, v55
     v_mac_f32 v47, v31, v55
 .endif
+.if \st
+    v_add_u32 v50, vcc, 32, v50
+.else
     v_add_u32 v50, vcc, 4, v50
+.endif
     v_add_u32 v51, vcc, s46, v51
     s_branch .La_lp\@
 .La_done\@:
@@ -1049,12 +1078,36 @@ QK_NORM_ROPE_KV k_qk_norm_rope_kv_half, 2
     v_mac_f32 v25, v21, v29
     v_mac_f32 v25, v22, v30
     v_mac_f32 v25, v23, v31
+    v_lshlrev_b32 v6, 2, v0                     // element tid
+.if \st
+    // the stripe's partial: m = v24, l = v25, O[e] unnormalised
+    .irp o, 0, 512
+    .if \o == 0 || \hd == 256
+    ds_read_b32 v10, v6 offset:256+\o
+    ds_read_b32 v11, v6 offset:1280+\o
+    ds_read_b32 v12, v6 offset:2304+\o
+    ds_read_b32 v13, v6 offset:3328+\o
+    s_waitcnt lgkmcnt(0)
+    v_mul_f32 v14, v10, v28
+    v_mac_f32 v14, v11, v29
+    v_mac_f32 v14, v12, v30
+    v_mac_f32 v14, v13, v31
+    buffer_store_dword v14, v6, s[20:23], 0 offen offset:\o
+    s_waitcnt expcnt(0)
+    .endif
+    .endr
+    v_cmp_eq_u32 vcc, 0, v0
+    s_and_b64 exec, exec, vcc
+    v_mov_b32 v6, 0
+    buffer_store_dwordx2 v[24:25], v6, s[60:63], s52 offen
+    s_waitcnt vmcnt(0) expcnt(0)
+    s_endpgm
+.else
     v_rcp_f32 v25, v25
     v_mul_f32 v28, v28, v25
     v_mul_f32 v29, v29, v25
     v_mul_f32 v30, v30, v25
     v_mul_f32 v31, v31, v25
-    v_lshlrev_b32 v6, 2, v0                     // element tid
     buffer_load_dword v8, v6, s[16:19], 0 offen glc
     ds_read_b32 v10, v6 offset:256
     ds_read_b32 v11, v6 offset:1280
@@ -1086,6 +1139,7 @@ QK_NORM_ROPE_KV k_qk_norm_rope_kv_half, 2
 .endif
     s_waitcnt vmcnt(0)
     s_endpgm
+.endif
 .endm
 
 // @k k_attn_gate_128 vgpr=64 sgpr=64 lds=4352 block=128
@@ -1096,6 +1150,75 @@ ATTN_GATE k_attn_gate_256, 256, 4
 ATTN_GATE k_attn_gate_128_half, 128, 2
 // @k k_attn_gate_256_half vgpr=64 sgpr=64 lds=4352 block=128
 ATTN_GATE k_attn_gate_256_half, 256, 2
+
+// ----------------------------------------------------------------------------
+// Long-context decode attention (position >= 1024, T = 1, hdim 256, f16 KV):
+// k_attn_gate_256_stripes spreads the tokens of a head over 8 workgroups
+// (grid z = stripe; stripe z takes t = z*4 + warp + 32k) and writes each
+// stripe's partial softmax (m, l, unnormalised O) to the scratch at +0x40:
+// O at ((h*8 + z) * 256 + e) * 4, (m, l) at nhead*8*1024 + (h*8 + z) * 8.
+// k_attn_merge_stripes combines the 8 partials and applies the gate.
+// grid = (nhead, 1, 8) / (nhead, 1, 1)
+// @k k_attn_gate_256_stripes vgpr=64 sgpr=72 lds=4352 block=128
+ATTN_GATE k_attn_gate_256_stripes, 256, 2, 1
+
+// @k k_attn_merge_stripes vgpr=64 sgpr=64 lds=0 block=256
+.p2align 8
+k_attn_merge_stripes:
+    s_load_dwordx16 s[24:39], s[0:1], 0x0
+    s_load_dwordx2 s[48:49], s[0:1], 0x40
+    s_waitcnt lgkmcnt(0)
+    s_mov_b32 s8, s48
+    s_mov_b32 s9, s49
+    MKV s9, s10, s11                            // scratch
+    s_lshl_b32 s44, s2, 11                      // h * 256 * 8
+    MKVO s16, s17, s18, s19, s30, s31, s44
+    s_lshl_b32 s44, s2, 10                      // h * 256 * 4
+    MKVO s20, s21, s22, s23, s32, s33, s44      // out
+    s_mul_i32 s52, s36, 8*1024
+    s_lshl_b32 s53, s2, 6
+    s_add_u32 s52, s52, s53                     // (m, l) of head h
+    s_lshl_b32 s53, s2, 13                      // O of head h, stripe 0
+    s_add_u32 s54, s53, 4096                    // stripe 4
+    v_mov_b32 v1, 0
+    buffer_load_dwordx4 v[16:19], v1, s[8:11], s52 offen glc
+    buffer_load_dwordx4 v[20:23], v1, s[8:11], s52 offen offset:16 glc
+    buffer_load_dwordx4 v[24:27], v1, s[8:11], s52 offen offset:32 glc
+    buffer_load_dwordx4 v[28:31], v1, s[8:11], s52 offen offset:48 glc
+    v_lshlrev_b32 v6, 2, v0
+    buffer_load_dword v40, v6, s[8:11], s53 offen glc
+    buffer_load_dword v41, v6, s[8:11], s53 offen offset:1024 glc
+    buffer_load_dword v42, v6, s[8:11], s53 offen offset:2048 glc
+    buffer_load_dword v43, v6, s[8:11], s53 offen offset:3072 glc
+    buffer_load_dword v44, v6, s[8:11], s54 offen glc
+    buffer_load_dword v45, v6, s[8:11], s54 offen offset:1024 glc
+    buffer_load_dword v46, v6, s[8:11], s54 offen offset:2048 glc
+    buffer_load_dword v47, v6, s[8:11], s54 offen offset:3072 glc
+    buffer_load_dword v8, v6, s[16:19], 0 offen offset:1024 glc   // gate
+    s_waitcnt vmcnt(0)
+    // m_s = v[16 + 2s], l_s = v[17 + 2s]
+    v_max_f32 v2, v16, v18
+    .irp i, 20, 22, 24, 26, 28, 30
+    v_max_f32 v2, v2, v[\i]
+    .endr
+    v_mov_b32 v3, 0                             // sum w * l
+    v_mov_b32 v4, 0                             // sum w * O
+    .irp s, 0, 1, 2, 3, 4, 5, 6, 7
+    v_sub_f32 v5, v[16+2*\s], v2
+    v_mul_f32 v5, 0x3fb8aa3b, v5
+    v_exp_f32 v5, v5
+    v_cmp_lt_f32 vcc, 0, v[17+2*\s]
+    v_cndmask_b32 v5, 0, v5, vcc
+    v_mac_f32 v3, v5, v[17+2*\s]
+    v_mac_f32 v4, v5, v[40+\s]
+    .endr
+    v_rcp_f32 v3, v3
+    v_mul_f32 v4, v4, v3
+    SIGMOID v8
+    v_mul_f32 v4, v4, v8
+    buffer_store_dword v4, v6, s[20:23], 0 offen
+    s_waitcnt vmcnt(0) expcnt(0)
+    s_endpgm
 
 // ============================================================================
 // Batched Q8_0 GEMVs for prefill: each Q8_0 block is read and dequantised

@@ -189,7 +189,12 @@ pol_m3_launch:
     call pol_hal_fill_launch
     mov [rbx+POL_LAUNCH_THREADS_X*4],r12d
     mov [rbx+POL_LAUNCH_GRID_X*4],r13d
-    mov [rbx+(POL_LAUNCH_GRID_X+1)*4],r14d
+    movzx ecx,r14w                      ; grid y | grid z << 16 (z 0 = 1)
+    mov [rbx+(POL_LAUNCH_GRID_X+1)*4],ecx
+    shr r14d,16
+    jz .z1
+    mov [rbx+(POL_LAUNCH_GRID_X+2)*4],r14d
+.z1:
     mov rdi,rbx
     mov esi,eax
     call pol_hal_submit

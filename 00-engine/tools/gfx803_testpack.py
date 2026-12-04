@@ -112,8 +112,9 @@ class Pack:
         recs = bytearray()
         for name, k, grid, tol, ka, bufs in self.cases:
             recs += name.encode().ljust(32, b"\0")[:32]
+            gz = grid[2] if len(grid) > 2 else 1    # M3b: grid y | grid z << 16
             recs += struct.pack("<6If", k[""], k["_RES"], k["_LDS"], k["_BLK"],
-                                grid[0], grid[1], tol)
+                                grid[0], grid[1] | gz << 16, tol)
             recs += struct.pack("<I", len(bufs)) + ka
             for b in bufs:
                 init, exp = b.get("init"), b.get("expect")
@@ -390,6 +391,63 @@ def t_attn(p, half, nhead, nkv, hd, t, start):
             dict(expect=pf(out), arg=0x20), dict(init=pu([0, start, 0, 0]), arg=0x28)])
 
 
+def t_attn_stripes(p, nhead, nkv, start):
+    """k_attn_gate_256_stripes (f16 KV, T = 1): each stripe's partial softmax."""
+    hd, st = 256, 8
+    gqa = (nhead // nkv).bit_length() - 1
+    seq = start + 1
+    kvw = nkv * hd
+    scale = 1.0 / math.sqrt(hd)
+    kc = [f16(v) for v in p.u(seq * kvw)]
+    vc = [f16(v) for v in p.u(seq * kvw)]
+    sq = p.u(nhead * hd, -0.5, 0.5)
+    sqkv = p.u(nhead * 2 * hd, -3, 3)
+    o_part, ml = [], []
+    for h in range(nhead):
+        kh = h >> gqa
+        q = sq[h * hd:][:hd]
+        for z in range(st):
+            ts = [t for t in range(seq) if (t % 32) // 4 == z]
+            sc = [sum(qi * ki for qi, ki in zip(q, kc[t * kvw + kh * hd:][:hd])) * scale
+                  for t in ts]
+            m = max(sc)
+            pr = [math.exp(s - m) for s in sc]
+            o_part += [sum(pr[i] * vc[t * kvw + kh * hd + e] for i, t in enumerate(ts))
+                       for e in range(hd)]
+            ml += [m, sum(pr)]
+    p.case(f"k_attn_gate_256_stripes pos={start}", "k_attn_gate_256_stripes", (nhead, 1, st),
+           [(0x30, "I", nhead), (0x34, "I", nkv), (0x38, "I", gqa), (0x3c, "f", scale)],
+           [dict(init=pf(sq), arg=0x0), dict(init=ph(kc), arg=0x8, flags=VRAM),
+            dict(init=ph(vc), arg=0x10, flags=VRAM), dict(init=pf(sqkv), arg=0x18),
+            dict(init=pu([0, start, 0, 0]), arg=0x28),
+            dict(expect=pf(o_part + ml), arg=0x40)], tol=1e-3)
+
+
+def t_attn_merge(p, nhead):
+    hd, st = 256, 8
+    o_part = p.u(nhead * st * hd, -20, 20)
+    ml = []
+    for h in range(nhead):
+        for z in range(st):
+            ml += [f32(p.rng.uniform(-4, 4)), 0.0 if (h, z) == (1, 5) else f32(p.rng.uniform(1, 40))]
+    sqkv = p.u(nhead * 2 * hd, -3, 3)
+    out = []
+    for h in range(nhead):
+        ms = [ml[(h * st + z) * 2] for z in range(st)]
+        ls = [ml[(h * st + z) * 2 + 1] for z in range(st)]
+        mx = max(ms)
+        w = [math.exp(m - mx) if l > 0 else 0.0 for m, l in zip(ms, ls)]
+        den = sum(wi * li for wi, li in zip(w, ls))
+        g = sqkv[h * 2 * hd + hd:][:hd]
+        for e in range(hd):
+            num = sum(w[z] * o_part[(h * st + z) * hd + e] for z in range(st))
+            out.append(num / den * sigmoid(g[e]))
+    p.case("k_attn_merge_stripes", "k_attn_merge_stripes", (nhead, 1),
+           [(0x30, "I", nhead)],
+           [dict(init=pf(o_part + ml), arg=0x40), dict(init=pf(sqkv), arg=0x18),
+            dict(expect=pf(out), arg=0x20)])
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
@@ -411,7 +469,9 @@ def main():
     t_qk(p, False, 2, 1, 128, 32, 1, 3)
     t_attn(p, True, 4, 2, 256, 2, 300)
     t_attn(p, False, 2, 2, 128, 1, 2)
-    t_gemv_denorm(p)                    # last: earlier cases keep their RNG draws
+    t_gemv_denorm(p)                    # after the cases above: they keep their RNG draws
+    t_attn_stripes(p, 4, 2, 500)
+    t_attn_merge(p, 3)
     size = p.write(sys.argv[2])
     print(f"{sys.argv[2]}: {size} bytes, {len(p.cases)} cases")
 
