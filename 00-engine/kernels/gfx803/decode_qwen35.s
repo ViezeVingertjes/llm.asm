@@ -1232,7 +1232,9 @@ k_attn_merge_stripes:
 // 8 columns per token from LDS: one memory wait per step instead of one per
 // token. Groups of 16 tokens (weights read once per 15-token chunk) measured
 // slower on the RX 580: the extra VGPRs cost occupancy, and LDS reads, not
-// weight reads, bound these kernels. Rows past M are
+// weight reads, bound these kernels. k_gemv_q8_1w_bt therefore computes two
+// rows per half (each x read feeds both); swiglu stays at one row, since two
+// need 124 VGPRs and measured slower at 2 waves per SIMD. Rows past M are
 // clamped for loads (all threads take part in the tile and barriers) and
 // masked at the store. LDS: token t, column c at (t * 256 + c) * 4.
 // ============================================================================
@@ -1348,52 +1350,57 @@ k_attn_merge_stripes:
     s_cmp_lg_u32 s39, 0
 .endm
 
-// Store lanes: lane 0 of each half whose row < M (exec saved in s[58:59])
-.macro BT_STORE_EXEC
+// Store lanes: lane 0 of each half whose row \row < M (exec saved in s[58:59])
+.macro BT_STORE_EXEC row=v3
     s_mov_b64 s[58:59], exec
     v_cmp_eq_u32 vcc, 0, v1
     s_and_b64 exec, exec, vcc
-    v_cmp_gt_u32 vcc, s30, v3
+    v_cmp_gt_u32 vcc, s30, \row
     s_and_b64 exec, exec, vcc
 .endm
 
-// Token \t's result of k_gemv_q8_1w_bt: reduce v[48+\t], apply flags, store.
-.macro BT1_ST t, skip
+// Token \t's result of k_gemv_q8_1w_bt for the row in \row: reduce
+// v[\acc+\t], apply flags, store. \g tags the labels.
+.macro BT1_ST t, skip, acc, row, g
     s_cmp_le_u32 s40, \t
     s_cbranch_scc1 \skip
-    HSUM32 v[48+\t], v31
+    HSUM32 v[\acc+\t], v31
     s_add_u32 s45, s44, \t
     s_mul_i32 s46, s45, s30
-    v_add_u32 v14, vcc, s46, v3
+    v_add_u32 v14, vcc, s46, \row
     v_lshlrev_b32 v14, 2, v14
-    BT_STORE_EXEC
-    s_cbranch_execz .Lbt1_skip_\t
+    BT_STORE_EXEC \row
+    s_cbranch_execz .Lbt1_skip_\g\t
     s_bitcmp1_b32 s33, 1
-    s_cbranch_scc0 .Lbt1_nosig_\t
+    s_cbranch_scc0 .Lbt1_nosig_\g\t
     s_lshl_b32 s46, s45, 2
     v_mov_b32 v15, 0
     buffer_load_dword v15, v15, s[16:19], s46 offen glc
     s_waitcnt vmcnt(0)
     SIGMOID v15
-    v_mul_f32 v[48+\t], v[48+\t], v15
-.Lbt1_nosig_\t:
+    v_mul_f32 v[\acc+\t], v[\acc+\t], v15
+.Lbt1_nosig_\g\t:
     s_bitcmp1_b32 s33, 0
-    s_cbranch_scc0 .Lbt1_store_\t
+    s_cbranch_scc0 .Lbt1_store_\g\t
     buffer_load_dword v15, v14, s[12:15], 0 offen glc
     s_waitcnt vmcnt(0)
-    v_add_f32 v[48+\t], v[48+\t], v15
-.Lbt1_store_\t:
-    buffer_store_dword v[48+\t], v14, s[12:15], 0 offen
+    v_add_f32 v[\acc+\t], v[\acc+\t], v15
+.Lbt1_store_\g\t:
+    buffer_store_dword v[\acc+\t], v14, s[12:15], 0 offen
     s_waitcnt expcnt(0)
-.Lbt1_skip_\t:
+.Lbt1_skip_\g\t:
     s_mov_b64 exec, s[58:59]
 .endm
 
 // ----------------------------------------------------------------------------
 // k_gemv_q8_1w_bt: k_gemv_q8_1w for T tokens (flags bit0 add_res,
-// bit1 *sigmoid(scale[b]); no multi_proj). grid = ((M + 3) / 4, 1, 1)
-// VGPRs: x v18-25, w v40-47, acc v48-55, tile staging v56-71
-// @k k_gemv_q8_1w_bt vgpr=72 sgpr=80 lds=8192 block=128
+// bit1 *sigmoid(scale[b]); no multi_proj). Each 32-lane half computes two
+// consecutive rows, so every x value read from LDS feeds two rows and a
+// workgroup's x tile serves 8 rows. grid = ((M + 7) / 8, 1, 1)
+// VGPRs: row 0: offsets v11/v12, raw v14-17, w v40-47, acc v48-55;
+// row 1: clamped row * stride v28, offsets v29/v30, raw v72-75, w v32-39,
+// acc v76-83; x v18-25, tile staging v56-71
+// @k k_gemv_q8_1w_bt vgpr=84 sgpr=80 lds=8192 block=128
 .p2align 8
 k_gemv_q8_1w_bt:
     s_load_dwordx8 s[24:31], s[0:1], 0x0        // w x y M K
@@ -1402,8 +1409,9 @@ k_gemv_q8_1w_bt:
     s_waitcnt lgkmcnt(0)
     s_mov_b32 m0, -1
     v_lshrrev_b32 v2, 5, v0
-    s_lshl_b32 s36, s2, 2
-    v_add_u32 v3, vcc, s36, v2                  // row
+    v_lshlrev_b32 v2, 1, v2
+    s_lshl_b32 s36, s2, 3
+    v_add_u32 v3, vcc, s36, v2                  // row 0 (row 1 = row 0 + 1)
     Q8_LANE_SETUP
     s_mov_b32 s4, s24
     s_mov_b32 s5, s25
@@ -1415,25 +1423,40 @@ k_gemv_q8_1w_bt:
     s_mov_b32 s17, s35
     MKV s17, s18, s19
     BT_SETUP
+    v_add_u32 v28, vcc, 1, v3
+    v_min_u32 v28, s37, v28                     // s37 = M - 1
+    v_mul_lo_u32 v28, v28, s32
 .Lb1_group:
     BT_GROUP
-    .irp i, 48, 49, 50, 51, 52, 53, 54, 55
+    v_add_u32 v29, vcc, v28, v6
+    v_add_u32 v30, vcc, v28, v7
+    .irp i, 48, 49, 50, 51, 52, 53, 54, 55, 76, 77, 78, 79, 80, 81, 82, 83
     v_mov_b32 v[\i], 0
     .endr
 .Lb1_k:
     BT_TILE_LD 56
     Q8LD s[4:7], v12, v11, 14
+    Q8LD s[4:7], v30, v29, 72
     BT_TILE_ST 56
     Q8DQ v12, 14, 40
+    Q8DQ v30, 72, 32
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
     BTX \t, .Lb1_kn
     DOT8 48+\t, 40, 18
+    DOT8 76+\t, 32, 18
     .endr
 .Lb1_kn:
+    v_add_u32 v29, vcc, 0x110, v29
+    v_add_u32 v30, vcc, 0x110, v30
     BT_ADVANCE
     s_cbranch_scc1 .Lb1_k
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
-    BT1_ST \t, .Lb1_gn
+    BT1_ST \t, .Lb1_r1, 48, v3, a
+    .endr
+.Lb1_r1:
+    v_add_u32 v16, vcc, 1, v3                   // row 1 (raw regs are free)
+    .irp t, 0, 1, 2, 3, 4, 5, 6, 7
+    BT1_ST \t, .Lb1_gn, 76, v16, b
     .endr
 .Lb1_gn:
     s_add_u32 s44, s44, 8

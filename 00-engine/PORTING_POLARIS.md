@@ -114,7 +114,7 @@ M3 k_argmax_fast_p1+p2 id=...7A69
 
 Each SASS warp becomes one 32-lane half of a wave64 (thread `t` is warp `t >> 5`, lane `t & 31`), so the grids and block sizes are unchanged. Warp reductions are `ds_swizzle` butterflies (`SWAP` 16 to 1). Data written by an earlier dispatch is read with `glc`. Q8_0 quants at any alignment are read with `buffer_load_dwordx3` plus `v_alignbyte_b32`.
 
-There is no readable reference for these kernels besides the SASS, so [`tools/gfx803_testpack.py`](tools/gfx803_testpack.py) implements one in float64 Python. It writes `build/gfx803_tests.bin`: 13 cases with deterministic inputs and expected outputs. The runner in `polaris_m3.inc` allocates each case's buffers (weights and KV caches in VRAM), launches it, and compares every checked buffer:
+There is no readable reference for these kernels besides the SASS, so [`tools/gfx803_testpack.py`](tools/gfx803_testpack.py) implements one in float64 Python. It writes `build/gfx803_tests.bin`: 13 cases at first, 20 now with the batched GEMV and striped attention cases. The inputs and expected outputs are deterministic. The runner in `polaris_m3.inc` allocates each case's buffers (weights and KV caches in VRAM), launches it, and compares every checked buffer:
 
 ```
 M3b k_embed_q8_fast  OK   maxerr=...0
@@ -153,8 +153,8 @@ Engine side (`baremetal/qwen35`, `GPU_ISA=gfx803`, NASM define `GPU_GFX803`):
   - `launch_ex` copies `args` into a 256-byte kernarg slot and calls `fill_launch` into a host IB. It then appends `EVENT_WRITE CS_PARTIAL_FLUSH` and `ACQUIRE_MEM (TCL1 | SH_KCACHE)`, 48 dwords per op.
   - `flush_graph` and `bake_decode_pool` upload the kargs and IB to a pool in BAR-visible VRAM. Submits go through `ENV_GPU_SUBMIT` and are synchronous.
 - `host_graph.asm`, under `GPU_GFX803`:
-  - `forward` with `batch > 1` loops over single tokens.
-  - Decode attention always takes the vector path.
+  - `forward` runs prompts in batched chunks of up to 15 tokens (see "Batched prefill" below). At first it looped over single tokens.
+  - Past position 1024, decode attention takes the striped path (see "Long-context attention" below). At first it always took the vector path.
   - The engine runs with `use_imma = 0`.
 
 EFI side (`drivers/amd_polaris10/polaris_qwen35.inc`):
@@ -243,22 +243,23 @@ M2 RELEASE_MEM fence signaled rptr=...
 ## Next milestones
 
 - **Optional**: a snooped GART (finding 8) for cached CPU access to the pool, and a larger pool or 64-bit `AllocatePages` placement for model staging.
-- **M3d** (in progress): the HUD and banners name the RX 580. The `/prof` chat command runs the baked decode graph one dispatch per submit and prints the time per kernel.
+- **M3d**: the HUD and banners name the RX 580. The `/prof` chat command runs the baked decode graph one dispatch per submit and prints the time per kernel.
   - First profile, one 0.8B token: the whole graph takes 29.2 ms. Of that, `k_gemv_q8_1w` takes 20.0 ms and `k_gemv_q8_swiglu_1w` takes 6.4 ms. The barrier between dispatches costs ~24 µs per submit and is not the bottleneck.
   - The GEMVs read ~30 GB/s because the card runs at its VBIOS boot clocks: **sclk 300 MHz, mclk 300 MHz** (~38 GB/s peak). Linux scales to 1411 and 2000 MHz.
 - **M4**: SMU DPM, so the card runs at its rated clocks. Building the DPM tables needs the VBIOS powerplay table and AtomBIOS command tables, so this uses state captured from Linux instead.
   - `tools/polaris_dpm_capture.py` runs on Linux with amdgpu loaded. It reads the SMC SRAM tables the driver uploaded (VFT, MC arb timings, DPM table from `SystemFlags`, fan table, driver soft registers, PM fuses) and the power registers, and writes `polaris_dpm_board.inc`.
   - The tables hold per-chip fused voltages. The two RX 580s in the test box differ, so M4 checks the PCI address, the SMC image digest and the table addresses before it uses the capture.
-  - `polaris_dpm.inc` (`pol_run_m4`, between M2c and M3) replays `smu7_enable_dpm_tasks` without AVFS, ULV, deep sleep, DIDT, CAC and power containment. Then it raises SCLK **one level at a time**. Jumping straight from the boot clock to the top level hung the card; stepping lets VDDC follow.
+  - `polaris_dpm.inc` (`pol_run_m4`, between M2c and M3) replays `smu7_enable_dpm_tasks` without ULV, deep sleep, DIDT, CAC and power containment. Then it raises SCLK **one level at a time**. Jumping straight from the boot clock to the top level hung the card; stepping lets VDDC follow.
   - Result with SCLK only: 1409 MHz, VDDC 1150 mV, 42 °C. M3a/M3b pass at that clock. The small kernels got 2-4x faster; the GEMVs did not, since the memory is still at its boot clock. Total: 37.5 tok/s.
   - With MCLK (`POL_M4_MCLK=1`, the default): arb F0 -> F1, `MCLKDPM_Enable`, then MCLK raised one level at a time (300 -> 1000 -> 2000 MHz). The GOP scanout survives the switches.
   - Result: **sclk 1411 MHz, mclk 2000 MHz**, 49 °C. M3a/M3b pass. Qwen3.5-0.8B decodes at **204 tok/s** (peak 210), up from 35. One token takes 4.6 ms. The Q8 GEMVs read at ~190-200 GB/s, ~75-80% of the 256 GB/s peak.
 - **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs the batched graph in chunks of up to 15 tokens; at 16 and above the graph asks for the HMMA/prefill kernels, which are not ported.
   - The 128 threads of a workgroup load the x tile of the token group (8 tokens × 256 floats) in the same batch as the weights and share it through LDS, so each 256-column step waits on memory once.
-  - A 23-token prompt prefills in 30 ms, and a 15-token chunk takes 20.2 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
-  - The two `_bt` GEMVs take 18.5 ms of that chunk. They are bound by LDS reads and occupancy, not by weight reads:
-    - Groups of 16 tokens read the weights only once per chunk, yet measured slower (19.7 ms).
-    - The next step would be register blocking (several rows per lane on the same x) with split K, because the 1024-row matrices yield few workgroups.
+  - A 23-token prompt prefills in 24 ms (~960 tok/s), and a 15-token chunk's kernels take 16.3 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
+  - The two `_bt` GEMVs are bound by LDS reads and occupancy, not by weight reads:
+    - Groups of 16 tokens read the weights only once per chunk, yet measured slower (19.7 ms against 18.5 ms for both kernels).
+    - Register blocking: in `k_gemv_q8_1w_bt` each 32-lane half computes two consecutive rows. Every x value read from LDS feeds two rows, and a workgroup's x tile serves 8 rows (grid `(M + 7) / 8`; `launch_ex` halves the grid). 84 VGPRs, still 3 waves per SIMD. The kernel went from 14.3 to 10.4 ms per chunk, and the 23-token prefill from 30 to 24 ms.
+    - The same for `k_gemv_q8_swiglu_1w_bt` (gate and up weights for two rows) needs 124 VGPRs, so 2 waves per SIMD. It measured slightly slower (4.23 against 4.09 ms), so swiglu keeps one row per half.
   - `/profb` profiles one batched chunk op by op.
 - **M4 pacing**:
   - The bring-up pauses (5 s at start, 300 ms before each SMC message, 800 ms per clock level) now sit behind `-DPOL_M4_DEBUG`.
@@ -271,7 +272,22 @@ M2 RELEASE_MEM fence signaled rptr=...
   - At ~1100 tokens: 227.5 tok/s with stripes, 184.1 tok/s with the vector kernel. Both answers are correct.
   - M3b has cases for both kernels and now takes `grid_z` (packed as `grid_y | grid_z << 16`).
   - Test commands: `/fill` adds ~1035 filler tokens to the context; `/stripes` switches between the striped and vector paths.
+- **PowerTune (measured, not enabled) and AVFS (enabled)**:
+  - On Linux this board caps package power at 175 W (`power1_cap`). With AVFS it runs level 7 (1411 MHz) at 1193 mV VDDGFX. Bare metal uses the DPM table's base voltage, 1150 mV.
+  - `-DPOL_M4_POWERTUNE` sends Linux's PowerTune sequence after DPM: `EnableCac` 0x53, `TDCLimitEnable` 0x169, `PkgPwrLimitEnable` 0x185, then `PkgPwrSetLimit` 0x187 at 175 W in 8.8.
+  - The SMC accepts all four, and decode speed holds (202 against 204 tok/s). But without the CAC/DIDT weights Linux programs, it estimates ~83 W at idle (0 W without `EnableCac`). The limit would act on an uncalibrated estimate, so the sequence stays off by default.
+  - `API_GetSclkFrequency` returns an average. With the 20 ms settle of M4c it reads below each level (~1280 MHz at the top), with or without PowerTune. Decode confirms the clock is at full speed.
+  - M4 now prints the SMC's package power estimate (`pkg(W)`).
+  - AVFS is on by default (`-DPOL_M4_NO_AVFS` turns it off). It follows `polaris10_thermal_avfs_enable`, between the thermal alert and the fan table:
+    1. `SetGBDroopSettings` 0x305 with the VBIOS `ASIC_ProfilingInfo` v3.6 enables (0x5 here);
+    2. `EnableAvfs` 0x26A;
+    3. `ApplyAvfsCksOffVoltage` 0x415, which Linux always sends on P20/P21 parts (this card is 67DF rev E7).
+  - Its tables come with the capture. BTCGB/AVFSGB and `MaxVoltage` are inside the DPM table, already captured. `AvfsMeanNSigma` and `AvfsSclkOffsetTable` (header fields 26 and 27) are now their own regions. `tools/polaris_dpm_capture.py` also emits the droop argument and the CKS-off flag.
+  - No `PerformBtc`: Linux leaves `avfs_btc_param` at 0 on Polaris, so it never sends it.
+  - Result: M4 reads `FEATURE_STATUS.AVS_ON` = 1 (printed as `avfs=`). Levels 3–6 run 100–175 mV lower (level 4: 1006 against 1181 mV), and level 7 runs at 1162 mV (1150 without; Linux 1193). M3a/M3b pass, decode stays at 203.8 tok/s, and `/prof` is unchanged (4.6 ms per token).
+  - The SMC's `GetCurrPkgPwr` still reads 0 W without `EnableCac`, so the power saving is not measured.
 - Still to do:
-  - Batched prefill kernels.
-  - Striped attention for positions at 1024 or more.
+  - Faster batched GEMVs: split K for the 1024-row matrices (few workgroups), or fewer VGPRs per row so swiglu can take two rows.
+  - PowerTune with calibrated CAC weights.
+  - Prompts of 16 tokens or more in one graph, which needs the HMMA/prefill kernels.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.

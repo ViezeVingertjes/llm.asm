@@ -208,7 +208,7 @@ def t_gemv_bt(p, nb, flags):
         for r in range(m):
             v = dots[r] * (sigmoid(sc[b]) if flags & 2 else 1.0)
             exp.append(v + (y0[b * m + r] if flags & 1 else 0.0))
-    p.case(f"k_gemv_q8_1w_bt T={nb} f={flags}", "k_gemv_q8_1w_bt", ((m + 3) // 4, 1),
+    p.case(f"k_gemv_q8_1w_bt T={nb} f={flags}", "k_gemv_q8_1w_bt", ((m + 7) // 8, 1),
            [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0x24, "I", flags),
             (0xf8, "I", nb)],
            [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),

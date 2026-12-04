@@ -81,8 +81,22 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 - **Boot & GSP:** Uses **GSP-FMC** (direct RISC-V boot on GSP without SEC2 `BooterLoad`), compute class `0xCEC0` (`BLACKWELL_COMPUTE_B`; `0xCD97` is the 3D class), copy class `0xCAB5`, and QMD v05_00.
 - **ISA (`SM120`):** New Blackwell SASS encodings + warp-level `mma.sync` FP4/FP6/FP8 Tensor Core instructions (`tcgen05` is `sm_100a`/`sm_103a` only). Linux-static port: [`PORTING_SM120.md`](PORTING_SM120.md).
 
-### AMD Polaris (`gfx803` — RX 470/480/570/580/590) — Bare-Metal M2 Bring-Up
-- `make TARGET=amd-polaris10` builds `BOOTX64.EFI` with [`baremetal/drivers/amd_polaris10/`](baremetal/drivers/amd_polaris10/): SMC firmware start + SMU `LoadUcodes` (RLC/CE/PFP/ME/MEC/SDMA via a VRAM TOC), one MEC HQD programmed through `SRBM_GFX_CNTL` with a BAR2 doorbell, PM4 `DISPATCH_DIRECT` of a hand-encoded GCN3 smoke kernel. **M2 PASS on a real RX 580**, plus M2b (SDMA0 sysmem↔VRAM, compute writes to system RAM through the AGP aperture, pool mapped WC) and M2c (the `hal/gpu_ops.inc` entry points, verified by a 1024-thread dispatch). See [`PORTING_POLARIS.md`](PORTING_POLARIS.md).
+### AMD Polaris (`gfx803`: RX 470/480/570/580/590): Qwen3.5-0.8B runs bare-metal
+- **Build:** `make TARGET=amd-polaris10` builds `BOOTX64.EFI` with [`baremetal/drivers/amd_polaris10/`](baremetal/drivers/amd_polaris10/).
+- **Bring-up:**
+  - SMC firmware start and SMU `LoadUcodes`.
+  - One MEC HQD with a BAR2 doorbell and PM4 `DISPATCH_DIRECT`.
+  - SDMA0 for sysmem↔VRAM copies.
+  - The 8 `hal/gpu_ops.inc` entry points.
+  - SMU7 DPM from a Linux capture of the board's tables ([`tools/polaris_dpm_capture.py`](tools/polaris_dpm_capture.py)): SCLK 1411 MHz and MCLK 2000 MHz.
+- **Engine:**
+  - The qwen35 engine runs on hand-written GCN3 kernels: [`kernels/gfx803/`](kernels/gfx803/), with [`host_device_gfx803.asm`](kernels/gfx803/host_device_gfx803.asm) in place of the CUDA host layer.
+  - An M3b test pack checks every kernel against a Python reference before the engine starts.
+- **Measured on a real RX 580 8 GB (Qwen3.5-0.8B Q8_0):**
+  - Decode: 204 tok/s.
+  - Prefill: ~960 tok/s, in batched chunks of up to 15 tokens.
+  - Attention past 1024 tokens: striped kernels.
+- **Details:** [`PORTING_POLARIS.md`](PORTING_POLARIS.md).
 
 ### AMD RDNA 3 / CDNA (`gfx1100` / `gfx942`)
 - **Boot:** Load AMD firmware blobs (`psp`, `me`, `mec`, `sdma`, `rlc`) from ESP, initialize GART/GPUVM page tables, and dispatch AQL/PM4 compute packets directly to MEC ring + SDMA for weight uploads.

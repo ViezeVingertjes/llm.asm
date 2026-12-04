@@ -204,6 +204,11 @@ launch_ex:
     jne .not_bt
 .bt:
     mov edi,eax
+    cmp eax,k_gemv_q8_1w_bt
+    jne .bt_grid
+    inc r12d                        ; 8 rows per workgroup, not 4
+    shr r12d,1
+.bt_grid:
     mov eax,[grid_y]
     mov [args+0xf8],eax
     mov dword [grid_y],1
