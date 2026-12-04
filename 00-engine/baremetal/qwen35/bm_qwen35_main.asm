@@ -855,6 +855,10 @@ bm_json_advance:
 bm_prefill_ids:
     mov [bm_chunk_in],rsi
     mov [bm_chunk_rem],rdx
+%ifdef GPU_GFX803
+    mov [bm_pf_tok],rdx
+    mov qword [bm_pf_ticks],0
+%endif
 .lp:
     mov rdx,[bm_chunk_rem]
     test rdx,rdx
@@ -865,7 +869,20 @@ bm_prefill_ids:
     mov [bm_chunk_sz],rdx
     mov rsi,[bm_chunk_in]
     call bm_hist_put
+%ifdef GPU_GFX803
+    call bm_pm_now
+    mov [bm_pf_t0],eax
+    mov rdx,[bm_chunk_sz]
+    mov rsi,[bm_chunk_in]
     call forward
+    call flush_graph                    ; the chunk's work done before timing
+    call bm_pm_now
+    sub eax,[bm_pf_t0]
+    and eax,0xffffff
+    add [bm_pf_ticks],rax
+%else
+    call forward
+%endif
     mov rax,[bm_env_ptr]
     call [rax+ENV_NET_POLL_RX]
     mov rax,[bm_chunk_sz]
@@ -990,6 +1007,16 @@ sys_write_str:
     mov edi,1
     jmp sys_write_all
 
+%ifdef GPU_GFX803
+; eax = ACPI PM timer (24 bits)
+bm_pm_now:
+    mov rax,[bm_env_ptr]
+    mov dx,[rax+ENV_TIMER_PORT]
+    in eax,dx
+    and eax,0xffffff
+    ret
+%endif
+
 sys_print_u64:
     push rbx
     push rcx
@@ -1079,6 +1106,11 @@ bm_chunk_sz:    resq 1
 bm_wts_mb:      resq 1
 bm_kv_mb:       resq 1
 bm_last_tok:    resd 1
+%ifdef GPU_GFX803
+bm_pf_tok:      resq 1              ; last prompt: tokens and PM-timer ticks of its prefill
+bm_pf_ticks:    resq 1
+bm_pf_t0:       resd 1
+%endif
 bm_tok_tr_open: resd 1
 bm_tok_tr_close: resd 1
 first_id:       resd 1

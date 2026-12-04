@@ -15,6 +15,7 @@
 ; ============================================================================
 
 extern sass_begin,sass_end,g803_ktab,g803_kcount,g803_stub_names,g803_knames
+extern k_gemv_q8_1w_bt,k_gemv_q8_swiglu_1w_bt
 
 %define G8_MAXOPS       4096
 %define G8_OP_DW        48              ; 39 dispatch + 2 flush + 7 acquire
@@ -38,6 +39,8 @@ g8_p_whole: db 'whole graph in one submit us=',0
 g8_p_sum: db 'sum of per-op kernel us=',0
 g8_p_note: db 'state advanced by 2 tokens: /clear before chatting',10,0
 
+section .data
+g8_max_batch: dd 15                     ; prefill tokens per batched graph (/pfone: 1)
 section .bss
 ctrl: resq 1
 qmd_pool: resq 1
@@ -182,6 +185,22 @@ launch_ex:
     push r13
     push r14
     mov r12d,esi                    ; grid x
+    ; batched prefill: the Q8 GEMVs read each weight block once for all
+    ; grid_y tokens (+0xf8 = T, grid y 1) instead of once per token
+    cmp dword [grid_y],1
+    jbe .not_bt
+    mov eax,k_gemv_q8_1w_bt
+    cmp edi,k_gemv_q8_1w
+    je .bt
+    mov eax,k_gemv_q8_swiglu_1w_bt
+    cmp edi,k_gemv_q8_swiglu_1w
+    jne .not_bt
+.bt:
+    mov edi,eax
+    mov eax,[grid_y]
+    mov [args+0xf8],eax
+    mov dword [grid_y],1
+.not_bt:
     cmp edi,sass_end
     jae .unported
     mov ebx,[pending]

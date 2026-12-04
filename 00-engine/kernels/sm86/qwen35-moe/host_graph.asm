@@ -6809,20 +6809,26 @@ forward:
     pop rsi
 .fwd_no_ple:
 %ifdef GPU_GFX803
-    ; gfx803 has no batched prefill kernels yet: one token at a time.
+    ; gfx803 runs the batched graph only below 16 tokens (the >= 16 path
+    ; needs the HMMA/prefill kernels): longer prompts go in chunks of 15.
     cmp edx,1
     je .single
+    cmp edx,[g8_max_batch]
+    jbe .dynamic_batch
     push rbx
     push r12
     mov rbx,rsi
     mov r12d,edx
-.gfx803_token:
+.gfx803_chunk:
     mov rsi,rbx
-    mov edx,1
+    mov edx,[g8_max_batch]
+    cmp r12d,edx
+    cmovb edx,r12d
+    sub r12d,edx
+    lea rbx,[rbx+rdx*4]
     call forward
-    add rbx,4
-    dec r12d
-    jnz .gfx803_token
+    test r12d,r12d
+    jnz .gfx803_chunk
     pop r12
     pop rbx
     ret
