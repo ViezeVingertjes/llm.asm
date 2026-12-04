@@ -37,7 +37,7 @@
 ; Levels are raised one at a time: jumping straight from the boot clock to
 ; the top SCLK level hung the card, stepping lets VDDC follow.
 %ifndef POL_M4_MCLK
-%define POL_M4_MCLK 0
+%define POL_M4_MCLK 1
 %endif
 
 %define ixGENERAL_PWRMGT                0xc0200000
