@@ -1,0 +1,509 @@
+; ============================================================================
+; drivers/amd_polaris10/polaris_dpm.inc - M4: SMU DPM at the rated clocks
+;
+; After M2 the SMC runs its firmware but DPM is off, so the card stays at its
+; VBIOS boot clocks (sclk 300 MHz, mclk 300 MHz). Linux builds the DPM state
+; from the VBIOS powerplay table with AtomBIOS command tables; here the result
+; of that is captured from Linux (tools/polaris_dpm_capture.py ->
+; polaris_dpm_board.inc) and replayed:
+;   1. check the SMC image is the one the capture came from;
+;   2. smu7_enable_dpm_tasks minus AVFS, ULV, deep sleep, DIDT, CAC and power
+;      containment: voltage control, voting clients, MC arb F0 -> F1, the
+;      captured SRAM tables, SCLK control, SVI2, DPM start (SCLK + MCLK),
+;      PCIe DPM off, thermal registers and SMC fan control;
+;   3. force the top SCLK and MCLK levels (SetEnabledMask) and read back the
+;      clocks with PPSMC_MSG_API_Get{Sclk,Mclk}Frequency (10 kHz units).
+; ============================================================================
+
+%define PPSMC_MSG_EnableThermalInterrupt 0x016
+%define PPSMC_StartFanControl           0x05b
+%define PPSMC_HasDisplay                0x05e
+%define PPSMC_MSG_Voltage_Cntl_Enable   0x109
+%define PPSMC_MSG_PCIeDPM_Disable       0x13d
+%define PPSMC_MSG_SCLKDPM_SetEnabledMask 0x145
+%define PPSMC_MSG_MCLKDPM_SetEnabledMask 0x146
+%define PPSMC_MSG_DPM_Enable            0x14e
+%define PPSMC_MSG_MCLKDPM_Enable        0x150
+%define PPSMC_MSG_MASTER_DeepSleep_OFF  0x190
+%define PPSMC_MSG_API_GetSclkFrequency  0x200
+%define PPSMC_MSG_API_GetMclkFrequency  0x201
+%define PPSMC_MSG_DisableEDCController  0x317
+%define FAN_CONTROL_TABLE               1
+; bring-up pacing: a pause before M4 and before each SMC message, so a photo
+; shows how far it got if the screen goes dark
+%define POL_M4_PAUSE_MS 5000
+%define POL_M4_STEP_MS  300
+; POL_M4_MCLK 0: SCLK DPM only (memory stays at its boot clock).
+; Levels are raised one at a time: jumping straight from the boot clock to
+; the top SCLK level hung the card, stepping lets VDDC follow.
+%ifndef POL_M4_MCLK
+%define POL_M4_MCLK 0
+%endif
+
+%define ixGENERAL_PWRMGT                0xc0200000
+%define GENERAL_PWRMGT_GLOBAL_PWRMGT_EN 0x1
+%define GENERAL_PWRMGT_STATIC_PM_EN     0x2
+%define GENERAL_PWRMGT_VOLT_PWRMGT_EN   0x400
+%define ixSCLK_PWRMGT_CNTL              0xc0200008
+%define SCLK_PWRMGT_OFF                 0x1
+%define SCLK_RESET_BUSY_CNT             0x10
+%define SCLK_RESET_SCLK_CNT             0x20
+%define SCLK_DYNAMIC_PM_EN              0x200000
+%define ixPWR_SVI2_PLANE1_LOAD          0xc0200280
+%define ixPWR_SVI2_STATUS               0xc0200294
+%define SVI2_PSI1                       0x20
+%define SVI2_PSI0_EN                    0x40
+%define ixLCAC_MC0_CNTL                 0xc0400130
+%define ixLCAC_MC1_CNTL                 0xc040013c
+%define ixLCAC_CPL_CNTL                 0xc0400160
+%define mmMC_CG_CONFIG                  0x96f
+%define mmMC_ARB_DRAM_TIMING            0x9dd
+%define mmMC_ARB_DRAM_TIMING2           0x9de
+%define mmMC_ARB_CG                     0x9fa
+%define mmMC_ARB_DRAM_TIMING_1          0x9fc
+%define mmMC_ARB_DRAM_TIMING2_1         0x9ff
+%define mmMC_ARB_BURST_TIME             0xa02
+%define mmMC_SEQ_CNTL_3                 0xd80
+%define MC_SEQ_CNTL_3_CAC_EN            0x80000000
+%define MC_CG_ARB_FREQ_F1               0x0b
+%define SMU_HDR_SOFT_REGS               (0x20000 + 12*4)
+%define SMU_HDR_DPM_TABLE               (0x20000 + 13*4)
+%define SOFT_VOLTAGE_CHANGE_TIMEOUT     44
+
+; bring-up step marker: print one character, then wait POL_M4_STEP_MS
+%macro M4MARK 1
+    mov al,%1
+    call pol_m4_mark
+%endmacro
+pol_m4_mark:
+    call emit
+    mov edi,POL_M4_STEP_MS
+    jmp pol_delay_ms
+
+; eax -> short hex (no leading zeros)
+pol_hex_short:
+    push rbx
+    push rcx
+    mov ebx,eax
+    mov ecx,8
+.skip:
+    cmp ecx,1
+    je .dig
+    test ebx,0xf0000000
+    jnz .dig
+    shl ebx,4
+    dec ecx
+    jmp .skip
+.dig:
+    rol ebx,4
+    mov eax,ebx
+    and eax,15
+    add al,'0'
+    cmp al,'9'
+    jbe .e
+    add al,7
+.e:
+    call emit
+    dec ecx
+    jnz .dig
+    pop rcx
+    pop rbx
+    ret
+
+; edi = message, esi = argument -> eax = response; prints " id:resp" and
+; counts responses other than 1 in [pol_m4_bad]
+pol_m4_msg:
+    push rbx
+    push r12
+    mov ebx,edi
+    mov r12d,esi
+    mov al,' '
+    call emit
+    mov eax,ebx
+    call pol_hex_short                  ; id first: the last one shown is the one in flight
+    mov edi,POL_M4_STEP_MS
+    call pol_delay_ms
+    mov edi,ebx
+    mov esi,r12d
+    call pol_smc_msg
+    mov r12d,eax
+    cmp eax,1
+    je .ok
+    inc dword [pol_m4_bad]
+.ok:
+    mov al,':'
+    call emit
+    mov eax,r12d
+    call pol_hex_short
+    mov eax,r12d
+    pop r12
+    pop rbx
+    ret
+
+; Print "sclk/plane1 mV/plane2 mV" for the current level.
+pol_m4_level:
+    mov edi,PPSMC_MSG_API_GetSclkFrequency
+    xor esi,esi
+    call pol_smc_msg
+    PRD mmSMC_MSG_ARG_0
+    xor edx,edx
+    mov ecx,100
+    div ecx
+    call print_dec
+    mov edi,ixPWR_SVI2_STATUS
+    call pol_smc_rd
+    push rax
+    and eax,0xff
+    call pol_m4_vid_mv
+    pop rax
+    shr eax,8
+    and eax,0xff
+    call pol_m4_vid_mv
+    ret
+; eax = SVI2 VID -> prints "/mV" (1550 - 6.25 * vid)
+pol_m4_vid_mv:
+    imul eax,eax,25
+    mov ecx,6200
+    sub ecx,eax
+    mov eax,ecx
+    shr eax,2
+    push rax
+    mov al,'/'
+    call emit
+    pop rax
+    jmp print_dec
+
+; Print "sclk=N mclk=N MHz temp=N C" from the SMC.
+pol_m4_clocks:
+    push rbx
+    lea rdi,[k_pol_m4_sclk]
+    call puts
+    mov edi,PPSMC_MSG_API_GetSclkFrequency
+    xor esi,esi
+    call pol_smc_msg
+    PRD mmSMC_MSG_ARG_0
+    xor edx,edx
+    mov ecx,100
+    div ecx
+    call print_dec
+    lea rdi,[k_pol_m4_mclk]
+    call puts
+    mov edi,PPSMC_MSG_API_GetMclkFrequency
+    xor esi,esi
+    call pol_smc_msg
+    PRD mmSMC_MSG_ARG_0
+    xor edx,edx
+    mov ecx,100
+    div ecx
+    call print_dec
+    lea rdi,[k_pol_m4_temp]
+    call puts
+    call pol_query_telemetry
+    mov eax,[hud_temp_c]
+    call print_dec
+    call nl
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; pol_run_m4 -> eax = 1 when DPM runs at the top levels, 0 otherwise
+; ----------------------------------------------------------------------------
+pol_run_m4:
+    push rbx
+    push r12
+    push r13
+    push r15
+    mov r15,[pol_mmio]
+    mov dword [pol_m4_bad],0
+    lea rdi,[k_pol_m4_start]
+    call puts
+    call pol_m4_clocks
+    mov edi,POL_M4_PAUSE_MS
+    call pol_delay_ms
+    lea rdi,[k_pol_m4_steps]
+    call puts
+    ; 1. the captured card (fused voltages are per chip), same SMC image
+    mov rax,[gpu_pci_record]
+    cmp byte [rax+1],POL_DPM_PCI_BUS
+    jne .mismatch
+    cmp byte [rax],POL_DPM_PCI_DEVFN
+    jne .mismatch
+    mov edi,0x20000
+    call pol_smc_rd
+    cmp eax,POL_DPM_FW_DIGEST0
+    jne .mismatch
+    mov edi,SMU_HDR_SOFT_REGS
+    call pol_smc_rd
+    cmp eax,POL_DPM_SOFT_REGS
+    jne .mismatch
+    mov edi,SMU_HDR_DPM_TABLE
+    call pol_smc_rd
+    cmp eax,POL_DPM_TABLE
+    jne .mismatch
+
+    ; 2a. ACPI power management + voltage control
+    M4MARK '1'
+    mov edi,ixGENERAL_PWRMGT
+    mov esi,GENERAL_PWRMGT_STATIC_PM_EN
+    mov edx,1
+    call pol_smc_setbit
+    M4MARK '2'
+    mov edi,ixGENERAL_PWRMGT
+    mov esi,GENERAL_PWRMGT_VOLT_PWRMGT_EN
+    mov edx,1
+    call pol_smc_setbit
+    ; 2b. voting clients out of reset; captured indirect registers
+    M4MARK '3'
+    mov edi,ixSCLK_PWRMGT_CNTL
+    mov esi,SCLK_RESET_SCLK_CNT
+    xor edx,edx
+    call pol_smc_setbit
+    mov edi,ixSCLK_PWRMGT_CNTL
+    mov esi,SCLK_RESET_BUSY_CNT
+    xor edx,edx
+    call pol_smc_setbit
+    lea rbx,[pol_dpm_ix_regs]
+    mov r13b,'a'
+.ix:
+    mov edi,[rbx]
+    test edi,edi
+    jz .ix_done
+    mov al,r13b
+    call pol_m4_mark
+    inc r13b
+    mov edi,[rbx]
+    mov esi,[rbx+4]
+    call pol_smc_wr
+    add rbx,8
+    jmp .ix
+.ix_done:
+%if POL_M4_MCLK
+    ; 2c. MC arbiter: copy set F0 to F1 and switch to F1
+    PRD mmMC_ARB_DRAM_TIMING
+    PWR mmMC_ARB_DRAM_TIMING_1,eax
+    PRD mmMC_ARB_DRAM_TIMING2
+    PWR mmMC_ARB_DRAM_TIMING2_1,eax
+    PRD mmMC_ARB_BURST_TIME
+    mov ecx,eax
+    and ecx,0x1f                        ; STATE0
+    shl ecx,5
+    and eax,~0x3e0
+    or eax,ecx                          ; STATE1 = STATE0
+    PWR mmMC_ARB_BURST_TIME,eax
+    PRD mmMC_CG_CONFIG
+    or eax,0xf
+    PWR mmMC_CG_CONFIG,eax
+    PRD mmMC_ARB_CG
+    and eax,~0xff
+    or eax,MC_CG_ARB_FREQ_F1
+    PWR mmMC_ARB_CG,eax
+%endif
+    ; 2d. SRAM tables (VFT, arb timings, DPM, fan, soft registers, fuses)
+    lea rbx,[pol_dpm_regions]
+    mov r13b,'A'
+.region:
+    mov edi,[rbx]
+    test edi,edi
+    jz .regions_done
+    mov al,r13b
+    call pol_m4_mark
+    inc r13b
+    mov edi,[rbx]
+    mov r12d,[rbx+4]
+    add rbx,8
+    PWR mmSMC_IND_INDEX_11,edi
+    PRD mmSMC_IND_ACCESS_CNTL
+    or eax,SMC_IND_ACCESS_AUTO_INC_11
+    PWR mmSMC_IND_ACCESS_CNTL,eax
+.word:
+    mov eax,[rbx]
+    PWR mmSMC_IND_DATA_11,eax
+    add rbx,4
+    dec r12d
+    jnz .word
+    PRD mmSMC_IND_ACCESS_CNTL
+    and eax,~SMC_IND_ACCESS_AUTO_INC_11
+    PWR mmSMC_IND_ACCESS_CNTL,eax
+    jmp .region
+.regions_done:
+    call nl
+    lea rdi,[k_pol_m4_msgs]
+    call puts
+    ; 2e. display, EDC, SCLK control, SVI2, voltage controller, deep sleep
+    mov edi,PPSMC_HasDisplay
+    xor esi,esi
+    call pol_m4_msg
+    mov edi,PPSMC_MSG_DisableEDCController
+    xor esi,esi
+    call pol_m4_msg
+    mov edi,ixSCLK_PWRMGT_CNTL
+    mov esi,SCLK_PWRMGT_OFF
+    xor edx,edx
+    call pol_smc_setbit
+    mov edi,ixPWR_SVI2_PLANE1_LOAD
+    mov esi,SVI2_PSI1
+    xor edx,edx
+    call pol_smc_setbit
+    mov edi,ixPWR_SVI2_PLANE1_LOAD
+    mov esi,SVI2_PSI0_EN
+    xor edx,edx
+    call pol_smc_setbit
+    mov edi,PPSMC_MSG_Voltage_Cntl_Enable
+    xor esi,esi
+    call pol_m4_msg
+    mov edi,PPSMC_MSG_MASTER_DeepSleep_OFF
+    xor esi,esi
+    call pol_m4_msg
+    ; 2f. smu7_start_dpm
+    mov edi,ixGENERAL_PWRMGT
+    mov esi,GENERAL_PWRMGT_GLOBAL_PWRMGT_EN
+    mov edx,1
+    call pol_smc_setbit
+    mov edi,ixSCLK_PWRMGT_CNTL
+    mov esi,SCLK_DYNAMIC_PM_EN
+    mov edx,1
+    call pol_smc_setbit
+    mov edi,POL_DPM_SOFT_REGS+SOFT_VOLTAGE_CHANGE_TIMEOUT
+    mov esi,0x1000
+    call pol_smc_wr
+    mov edi,PPSMC_MSG_DPM_Enable
+    xor esi,esi
+    call pol_m4_msg
+%if POL_M4_MCLK
+    mov edi,PPSMC_MSG_MCLKDPM_Enable
+    xor esi,esi
+    call pol_m4_msg
+    PRD mmMC_SEQ_CNTL_3
+    or eax,MC_SEQ_CNTL_3_CAC_EN
+    PWR mmMC_SEQ_CNTL_3,eax
+    mov edi,ixLCAC_MC0_CNTL
+    mov esi,0x5
+    call pol_smc_wr
+    mov edi,ixLCAC_MC1_CNTL
+    mov esi,0x5
+    call pol_smc_wr
+    mov edi,ixLCAC_CPL_CNTL
+    mov esi,0x100005
+    call pol_smc_wr
+    mov edi,1
+    call pol_delay_ms
+    mov edi,ixLCAC_MC0_CNTL
+    mov esi,0x400005
+    call pol_smc_wr
+    mov edi,ixLCAC_MC1_CNTL
+    mov esi,0x400005
+    call pol_smc_wr
+    mov edi,ixLCAC_CPL_CNTL
+    mov esi,0x500005
+    call pol_smc_wr
+%endif
+    mov edi,PPSMC_MSG_PCIeDPM_Disable
+    xor esi,esi
+    call pol_m4_msg
+    ; 2g. thermal: SMC fan control from the captured fan table
+    mov edi,PPSMC_MSG_EnableThermalInterrupt
+    xor esi,esi
+    call pol_m4_msg
+    mov edi,PPSMC_StartFanControl
+    mov esi,FAN_CONTROL_TABLE
+    call pol_m4_msg
+    call nl
+    ; 3. SCLK: one level at a time up to the top, printing what the SMC
+    ;    reports (MHz) and the SVI2 plane voltages (mV) at each step
+    lea rdi,[k_pol_m4_ramp]
+    call puts
+    xor r13d,r13d
+.ramp:
+    mov al,' '
+    call emit
+    mov eax,r13d
+    call print_dec
+    mov al,':'
+    call emit
+    mov edi,POL_M4_STEP_MS
+    call pol_delay_ms
+    mov edi,PPSMC_MSG_SCLKDPM_SetEnabledMask
+    mov esi,1
+    mov ecx,r13d
+    shl esi,cl
+    call pol_smc_msg
+    cmp eax,1
+    je .ramp_ok
+    inc dword [pol_m4_bad]
+    mov al,'!'
+    call emit
+    call pol_hex_short
+    jmp .ramp_end
+.ramp_ok:
+    mov edi,500
+    call pol_delay_ms
+    call pol_m4_level
+    inc r13d
+    cmp r13d,POL_DPM_SCLK_LEVELS
+    jb .ramp
+.ramp_end:
+    call nl
+%if POL_M4_MCLK
+    ; 4. MCLK, one level at a time
+    lea rdi,[k_pol_m4_mramp]
+    call puts
+    xor r13d,r13d
+.mramp:
+    mov al,' '
+    call emit
+    mov eax,r13d
+    call print_dec
+    mov al,':'
+    call emit
+    mov edi,POL_M4_STEP_MS
+    call pol_delay_ms
+    mov edi,PPSMC_MSG_MCLKDPM_SetEnabledMask
+    mov esi,1
+    mov ecx,r13d
+    shl esi,cl
+    call pol_smc_msg
+    cmp eax,1
+    je .mramp_ok
+    inc dword [pol_m4_bad]
+    mov al,'!'
+    call emit
+    call pol_hex_short
+    jmp .mramp_end
+.mramp_ok:
+    mov edi,500
+    call pol_delay_ms
+    mov edi,PPSMC_MSG_API_GetMclkFrequency
+    xor esi,esi
+    call pol_smc_msg
+    PRD mmSMC_MSG_ARG_0
+    xor edx,edx
+    mov ecx,100
+    div ecx
+    call print_dec
+    inc r13d
+    cmp r13d,POL_DPM_MCLK_LEVELS
+    jb .mramp
+.mramp_end:
+    call nl
+%endif
+    call nl
+    mov edi,100
+    call pol_delay_ms
+    lea rdi,[k_pol_m4_after]
+    call puts
+    call pol_m4_clocks
+    xor eax,eax
+    cmp dword [pol_m4_bad],0
+    sete al
+    jmp .out
+.mismatch:
+    lea rdi,[k_pol_m4_mismatch]
+    call puts
+    call nl
+    xor eax,eax
+.out:
+    pop r15
+    pop r13
+    pop r12
+    pop rbx
+    ret

@@ -215,6 +215,16 @@ k_pol_q35_missing: db 'No \EFI\llmasm\QWEN35.GGUF on the boot volume: the qwen35
 k_pol_q35_overlap: db 'GGUF or sysmem pool overlaps the engine arena VA 0x400000-0x2400000: engine skipped',13,10,0
 k_pol_q35_vram: db `M3c engine VRAM past the BAR window: bytes=`,0
 k_pol_q35_go:  db `M3c starting the qwen35 engine (gfx803 kernels) at 0x400000`,0
+k_pol_m4_start: db `M4 SMC DPM  boot: `,0
+k_pol_m4_after: db `M4 forced top levels: `,0
+k_pol_m4_sclk: db `sclk(MHz)=`,0
+k_pol_m4_mclk: db ` mclk(MHz)=`,0
+k_pol_m4_temp: db ` temp(C)=`,0
+k_pol_m4_steps: db `M4 steps 1-3 regs a-n tables A-F: `,0
+k_pol_m4_ramp: db `M4 sclk level:MHz/plane1 mV/plane2 mV`,0
+k_pol_m4_mramp: db `M4 mclk level:MHz`,0
+k_pol_m4_msgs: db `M4 SMC msgs (id:resp)`,0
+k_pol_m4_mismatch: db `M4 PCI address, SMC image or table addresses differ from polaris_dpm_board.inc: DPM skipped`,0
 k_pol_m3_oom:  db `M3 out of HAL memory`,0
 k_pol_m3_pass: db `*** M3a PASS: 5 gfx803 decode kernels match the CPU reference on Polaris ***`,0
 k_pol_wbr:     db `rptr_report=`,0
@@ -272,6 +282,7 @@ align 8, db 0
 pol_m3b_va:       times 16 dq 0         ; GPU VA of each buffer of a test case
 pol_m3b_cpu:      times 16 dq 0         ; and its CPU address
 pol_m3b_ok:       dd 0
+pol_m4_bad:       dd 0
 pol_q35_vram_cur: dq 0                  ; engine VRAM past the BAR (pol_q35_alloc)
 pol_q35_vram_end: dq 0
 pol_m3b_badbuf:   dd 0
@@ -281,3 +292,6 @@ align 16, db 0
 pol_sdma_pkt:     times 512 dd 0
 align 16, db 0
 pol_pm4:          times 128 dd 0
+
+align 4, db 0
+%include "drivers/amd_polaris10/polaris_dpm_board.inc"

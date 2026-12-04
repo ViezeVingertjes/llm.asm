@@ -101,6 +101,7 @@ pol_vram_peek:
 %include "drivers/amd_polaris10/polaris_sdma.inc"
 %include "drivers/amd_polaris10/polaris_hal.inc"
 %include "drivers/amd_polaris10/polaris_m3.inc"
+%include "drivers/amd_polaris10/polaris_dpm.inc"
 
 ; ----------------------------------------------------------------------------
 ; pol_fixup_bar_lengths - runs before build_tables. Some board firmware only
@@ -289,6 +290,7 @@ gpu_probe:
     call pol_run_m2c
     test eax,eax
     jz .done
+    call pol_run_m4                     ; rated clocks (failure: stay at boot clocks)
     call pol_run_m3
     test eax,eax
     jz .done
