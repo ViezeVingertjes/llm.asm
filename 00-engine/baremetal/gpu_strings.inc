@@ -9,7 +9,14 @@
 %ifndef GPU_STRINGS_INC
 %define GPU_STRINGS_INC
 
-%ifdef GPU_TARGET_AD10X
+%ifdef GPU_TARGET_POLARIS
+%define GPU_CARD     'RX 580'
+%define GPU_CHIP     'Polaris10'
+%define GPU_ARCH     'GCN4'
+%define GPU_SM       'gfx803'
+%define GPU_COMPUTE  'MEC1'
+%define GPU_PCI_ID   '1002:67df'
+%elifdef GPU_TARGET_AD10X
 %define GPU_CARD     'RTX 4090'
 %define GPU_CHIP     'AD102'
 %define GPU_ARCH     'Ada'

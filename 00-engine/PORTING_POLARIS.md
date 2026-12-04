@@ -243,8 +243,11 @@ M2 RELEASE_MEM fence signaled rptr=...
 ## Next milestones
 
 - **Optional**: a snooped GART (finding 8) for cached CPU access to the pool, and a larger pool or 64-bit `AllocatePages` placement for model staging.
-- **M3d**:
-  - Polaris text in the HUD (it still names the RTX 3090).
+- **M3d** (in progress): the HUD and banners name the RX 580. The `/prof` chat command runs the baked decode graph one dispatch per submit and prints the time per kernel.
+  - First profile, one 0.8B token: the whole graph takes 29.2 ms. Of that, `k_gemv_q8_1w` takes 20.0 ms and `k_gemv_q8_swiglu_1w` takes 6.4 ms. The barrier between dispatches costs ~24 µs per submit and is not the bottleneck.
+  - The GEMVs read ~30 GB/s because the card runs at its VBIOS boot clocks: **sclk 300 MHz, mclk 300 MHz** (~38 GB/s peak). Linux scales to 1411 and 2000 MHz.
+- **M4**: SMU DPM, so the card runs at its rated clocks.
+- Still to do:
   - Batched prefill kernels.
   - Striped attention for positions at 1024 or more.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.

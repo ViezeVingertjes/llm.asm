@@ -340,7 +340,11 @@ k_tui_badge:   db `BARE-METAL OS`,0
 k_tui_m35b:    db `MODEL: Qwen3.5-35B-A3B Q4_K_M  |  40L  256-MoE  DeltaNet`,0
 k_tui_m36b:    db `MODEL: Qwen3.6-35B-A3B Q4_K_M  |  40L  256-MoE  DeltaNet`,0
 k_tui_m08b:    db `MODEL: Qwen3.5-0.8B Q8_0  |  24L  Dense  DeltaNet`,0
+%ifdef GPU_TARGET_POLARIS
+k_tui_sub:     db `ZERO LINUX * ZERO amdgpu.ko * ZERO ROCm * ZERO C * GCN gfx803`,0
+%else
 k_tui_sub:     db `ZERO LINUX * ZERO nvidia.ko * ZERO CUDA * ZERO C * `, GPU_SM, ` SASS`,0
+%endif
 k_tui_chat35:  db ` CHAT :: Qwen3.5-35B-A3B `,0
 k_tui_chat36:  db ` CHAT :: Qwen3.6-35B-A3B `,0
 k_tui_chat08:  db ` CHAT :: Qwen3.5-0.8B `,0
@@ -351,7 +355,11 @@ k_st_prefill:  db `PREFILLING`,0
 k_st_decode:   db `INFERRING `,0
 k_hud_c1:      db ` GPU 0 :: `, GPU_CARD, ` `, GPU_CHIP, ` `,0
 k_hud_c2:      db ` GPU COMPUTE UTIL (NVTOP) `,0
+%ifdef GPU_TARGET_POLARIS
+k_hud_c3:      db ` GDDR5 MEMORY (8 GB) `,0
+%else
 k_hud_c3:      db ` GDDR6X MEMORY (24 GB) `,0
+%endif
 k_hud_c4:      db ` INFERENCE & CONTEXT `,0
 k_hud_c5:      db ` RING-0 RUNTIME `,0
 k_hud_pcie:    db `PCIe : Gen`,0
@@ -370,17 +378,33 @@ k_ax_50:       db ` 50`,0
 k_ax_0:        db `  0`,0
 k_ax_250:      db `250`,0
 k_ax_125:      db `125`,0
+%ifdef GPU_TARGET_POLARIS
+k_hud_gr_idle: db `GR: IDLE     |  MEC1 gfx803 PM4    `,0
+%else
 k_hud_gr_idle: db `GR: IDLE     |  `, GPU_COMPUTE, ` `, GPU_SM, ` SASS  `,0
+%endif
+%ifdef GPU_TARGET_POLARIS
+k_hud_gr_busy: db `GR: ACTIVE   |  PM4 DISPATCH GRAPH `,0
+%else
 k_hud_gr_busy: db `GR: ACTIVE   |  QMD TENSOR GRAPH  `,0
+%endif
 k_hud_vram:    db `VRAM `,0
 k_hud_used:    db `USED : `,0
 k_hud_slash:   db `/ `,0
 k_hud_mib:     db `MiB`,0
 k_hud_free:    db `FREE : `,0
 k_hud_huge:    db `MiB (2M HUGE PAGES)`,0
+%ifdef GPU_TARGET_POLARIS
+k_leg_wts:     db `WEIGHTS`,0
+%else
 k_leg_wts:     db `WTS 20.5G`,0
+%endif
 k_leg_kv:      db `KV 64K`,0
+%ifdef GPU_TARGET_POLARIS
+k_leg_imma:    db `ACT+STATE`,0
+%else
 k_leg_imma:    db `IMMA+ACT+GSP`,0
+%endif
 k_hud_tps:     db `tok/s`,0
 k_hud_peak:    db `PEAK `,0
 k_hud_ctx:     db `CTX  `,0
@@ -391,7 +415,11 @@ k_hud_turns:   db `tok  | TURNS:`,0
 k_hud_host:    db `HOST : x86-64 Ring0 (ZERO OS)`,0
 k_hud_uptm:    db `UPTM : `,0
 k_hud_64k:     db `| 64K NATIVE`,0
+%ifdef GPU_TARGET_POLARIS
+k_hud_kvarch:  db `KV   : 6L FP16 + 18L DeltaNet`,0
+%else
 k_hud_kvarch:  db `KV   : 10L FP16 + 30L DeltaNet`,0
+%endif
 k_hud_io:      db `I/O  : 1280x800 GOP + COM1/PS2`,0
 k_tui_foot_l:  db `llm.asm  |  Zero-Linux Bare-Metal `, GPU_CARD, ` Inference OS`,0
 k_tui_foot_r:  db `/clear /think /stats /net /help /reboot /shutdown`,0

@@ -14,7 +14,7 @@
 ; ENV_GPU_SUBMIT (rdi = IB VA, esi = dwords) submits and waits: eax 1 ok / 0.
 ; ============================================================================
 
-extern sass_begin,sass_end,g803_ktab,g803_kcount,g803_stub_names
+extern sass_begin,sass_end,g803_ktab,g803_kcount,g803_stub_names,g803_knames
 
 %define G8_MAXOPS       4096
 %define G8_OP_DW        48              ; 39 dispatch + 2 flush + 7 acquire
@@ -28,6 +28,15 @@ bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 g8_bad_kernel: db 'gfx803: kernel not ported: ',0
 g8_bad_submit: db 'gfx803: GPU submit timed out',10,0
 g8_nl: db 10,0
+g8_p_hdr: db 10,'gfx803 /prof: decode graph one dispatch per submit (us, barrier IB subtracted)',10,0
+g8_p_none: db '/prof: no decode graph yet (send a prompt first)',10,0
+g8_p_ops: db '  ops=',0
+g8_p_us: db '  us=',0
+g8_p_sep: db '  ',0
+g8_p_base: db 'barrier-only submit us(min)=',0
+g8_p_whole: db 'whole graph in one submit us=',0
+g8_p_sum: db 'sum of per-op kernel us=',0
+g8_p_note: db 'state advanced by 2 tokens: /clear before chatting',10,0
 
 section .bss
 ctrl: resq 1
@@ -45,6 +54,11 @@ dec_tot_cnt: resq 1
 alignb 64
 g8_karg_host: resb G8_MAXOPS*256
 g8_ib_host: resb G8_MAXOPS*G8_OP_DW*4
+g8_op_kidx: resd G8_MAXOPS            ; g803_ktab index of each pending op
+g8_dec_kidx: resd G8_MAXOPS           ; same, for the baked decode graph
+g8_p_ticks: resq 64
+g8_p_cnt: resq 64
+g8_p_base_ticks: resd 1
 program: resq 1
 stage: resq 1
 weights: resq 1
@@ -187,6 +201,10 @@ launch_ex:
     dec ecx
     jmp .find
 .found:
+    mov rax,r13
+    sub rax,g803_ktab
+    shr eax,4
+    mov [g8_op_kidx+rbx*4],eax
     ; kernarg slot
     mov r14d,ebx
     shl r14,8
@@ -305,6 +323,10 @@ flush_graph:
 bake_decode_pool:
     mov rax,[pending]
     mov [dec_tot_cnt],rax
+    lea rdi,[g8_dec_kidx]
+    lea rsi,[g8_op_kidx]
+    mov rcx,rax
+    rep movsd
     mov rdi,[dec_pool]
     call g8_upload
     mov qword [pending],0
@@ -330,4 +352,168 @@ run_decode_pool:
     mov rdi,[dec_pool]
     call g8_run
     pop r12
+    ret
+
+; ----------------------------------------------------------------------------
+; /prof: time the baked decode graph one dispatch per submit with the ACPI PM
+; timer (3.579545 MHz) and print microseconds per kernel. Each op submit
+; includes the submit/fence round trip; the minimum of a barrier-only IB is
+; subtracted per op. Runs the graph twice (per op, then whole): the model
+; state moves on by two tokens.
+; ----------------------------------------------------------------------------
+g8_pm_now:
+    mov rax,[bm_env_ptr]
+    mov dx,[rax+ENV_TIMER_PORT]
+    in eax,dx
+    and eax,0xffffff
+    ret
+
+; eax = ticks since start r14d (24-bit wrap)
+%macro G8_PM_SINCE 0
+    call g8_pm_now
+    sub eax,r14d
+    and eax,0xffffff
+%endmacro
+
+; rdi = ticks -> microseconds
+g8_ticks_us:
+    imul rax,rdi,1000000
+    xor edx,edx
+    mov ecx,3579545
+    div rcx
+    ret
+
+g8_profile:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    cmp byte [dec_ready],0
+    jne .go
+    lea rdi,[g8_p_none]
+    call sys_write_str
+    jmp .out
+.go:
+    lea rdi,[g8_p_ticks]
+    xor eax,eax
+    mov ecx,128
+    rep stosq
+    ; barrier-only baseline: min over 32 submits of op 0's 9-dword tail
+    mov r15d,0xffffff
+    mov ebx,32
+.base:
+    call g8_pm_now
+    mov r14d,eax
+    mov rdi,[dec_pool]
+    add rdi,G8_IB_OFF+39*4
+    mov esi,9
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT]
+    G8_PM_SINCE
+    cmp eax,r15d
+    cmovb r15d,eax
+    dec ebx
+    jnz .base
+    mov [g8_p_base_ticks],r15d
+    ; each op alone
+    xor ebx,ebx
+.op:
+    cmp rbx,[dec_tot_cnt]
+    jae .ops_done
+    call g8_pm_now
+    mov r14d,eax
+    imul rdi,rbx,G8_OP_DW*4
+    add rdi,[dec_pool]
+    add rdi,G8_IB_OFF
+    mov esi,G8_OP_DW
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT]
+    G8_PM_SINCE
+    sub eax,r15d
+    jnc .pos
+    xor eax,eax
+.pos:
+    mov ecx,[g8_dec_kidx+rbx*4]
+    add [g8_p_ticks+rcx*8],rax
+    inc qword [g8_p_cnt+rcx*8]
+    inc rbx
+    jmp .op
+.ops_done:
+    ; whole graph in one submit
+    call g8_pm_now
+    mov r14d,eax
+    mov rdi,[dec_pool]
+    add rdi,G8_IB_OFF
+    mov esi,[dec_tot_cnt]
+    imul esi,esi,G8_OP_DW
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT]
+    G8_PM_SINCE
+    mov r13d,eax
+    ; report
+    lea rdi,[g8_p_hdr]
+    call sys_write_str
+    xor ebx,ebx
+    lea r12,[g803_knames]
+    xor r15d,r15d                       ; sum of kernel ticks
+.row:
+    cmp ebx,[g803_kcount]
+    jae .rows_done
+    cmp qword [g8_p_cnt+rbx*8],0
+    je .next
+    mov rdi,r12
+    call sys_write_str
+    lea rdi,[g8_p_ops]
+    call sys_write_str
+    mov rdi,[g8_p_cnt+rbx*8]
+    call sys_print_u64
+    lea rdi,[g8_p_us]
+    call sys_write_str
+    mov rdi,[g8_p_ticks+rbx*8]
+    add r15,rdi
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+.next:
+    inc r12
+    cmp byte [r12-1],0
+    jne .next
+    inc ebx
+    jmp .row
+.rows_done:
+    lea rdi,[g8_p_sum]
+    call sys_write_str
+    mov rdi,r15
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    lea rdi,[g8_p_whole]
+    call sys_write_str
+    mov edi,r13d
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    lea rdi,[g8_p_base]
+    call sys_write_str
+    mov edi,[g8_p_base_ticks]
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    lea rdi,[g8_p_note]
+    call sys_write_str
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
