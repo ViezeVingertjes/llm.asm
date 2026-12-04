@@ -28,6 +28,19 @@
 %define PPSMC_MSG_API_GetSclkFrequency  0x200
 %define PPSMC_MSG_API_GetMclkFrequency  0x201
 %define PPSMC_MSG_DisableEDCController  0x317
+%define PPSMC_MSG_EnableCac             0x053
+%define PPSMC_MSG_TDCLimitEnable        0x169
+%define PPSMC_MSG_PkgPwrLimitEnable     0x185
+%define PPSMC_MSG_PkgPwrSetLimit        0x187
+%define PPSMC_MSG_GetCurrPkgPwr         0x282
+; -DPOL_M4_POWERTUNE enables PowerTune (CAC, TDC limit, package power limit).
+; Off by default: the SMC accepts the messages, but without the CAC/DIDT
+; weights Linux programs it estimates ~83 W at idle and holds SCLK at
+; ~1278 MHz instead of 1411 (and well below each level during the ramp).
+; package power limit in W (Linux amdgpu power1_cap on this board: 175 W)
+%ifndef POL_M4_PWR_LIMIT_W
+%define POL_M4_PWR_LIMIT_W 175
+%endif
 %define FAN_CONTROL_TABLE               1
 ; Pacing. -DPOL_M4_DEBUG restores the bring-up pacing: a pause before M4 and
 ; before each SMC message, so a photo shows how far it got if the screen goes
@@ -215,6 +228,14 @@ pol_m4_clocks:
     call puts
     call pol_query_telemetry
     mov eax,[hud_temp_c]
+    call print_dec
+    lea rdi,[k_pol_m4_pwr]
+    call puts
+    mov edi,PPSMC_MSG_GetCurrPkgPwr
+    xor esi,esi
+    call pol_smc_msg
+    PRD mmSMC_MSG_ARG_0
+    shr eax,8                           ; 8.8 W
     call print_dec
     call nl
     pop rbx
@@ -417,6 +438,23 @@ pol_run_m4:
     mov edi,PPSMC_MSG_PCIeDPM_Disable
     xor esi,esi
     call pol_m4_msg
+%ifdef POL_M4_POWERTUNE
+    ; 2f. PowerTune, as smu7_enable_smc_cac / smu7_enable_power_containment:
+    ;     CAC power estimation, TDC limit, package power limit (W in 8.8).
+    ;     The BAPM/TDP parameters came with the captured DPM table and fuses.
+    mov edi,PPSMC_MSG_EnableCac
+    xor esi,esi
+    call pol_m4_msg
+    mov edi,PPSMC_MSG_TDCLimitEnable
+    xor esi,esi
+    call pol_m4_msg
+    mov edi,PPSMC_MSG_PkgPwrLimitEnable
+    xor esi,esi
+    call pol_m4_msg
+    mov edi,PPSMC_MSG_PkgPwrSetLimit
+    mov esi,POL_M4_PWR_LIMIT_W << 8
+    call pol_m4_msg
+%endif
     ; 2g. thermal: SMC fan control from the captured fan table
     mov edi,PPSMC_MSG_EnableThermalInterrupt
     xor esi,esi
