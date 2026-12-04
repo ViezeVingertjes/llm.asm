@@ -1102,19 +1102,32 @@ ATTN_GATE k_attn_gate_256_half, 256, 2
 // once, then multiplied with up to 8 tokens' x (one accumulator per token).
 // Same kernargs as the 1w kernels plus +0xf8 u32 T (tokens); grid y = 1.
 // host_device_gfx803.asm launch_ex switches to these when grid_y > 1.
+//
+// Per 256-column step the 128 threads load the x tile of the token group
+// (8 tokens x 256 floats = 8 KiB; thread t: token t >> 4, 16 floats) in the
+// same batch as the weights, store it to LDS, and every lane then reads its
+// 8 columns per token from LDS: one memory wait per step instead of one per
+// token. Groups of 16 tokens (weights read once per 15-token chunk) measured
+// slower on the RX 580: the extra VGPRs cost occupancy, and LDS reads, not
+// weight reads, bound these kernels. Rows past M are
+// clamped for loads (all threads take part in the tile and barriers) and
+// masked at the store. LDS: token t, column c at (t * 256 + c) * 4.
 // ============================================================================
 
-// This lane's 8 weights of a Q8_0 block, times the block scale ->
-// v[\b .. \b+7]. \w buffer, \qo quant offset (any alignment), \do scale offset.
-.macro Q8D w, qo, do, b
+// Q8_0 raw loads for this lane: quants (3 dwords around \qo) -> v[\r:\r+2],
+// f16 scale -> v[\r+3]
+.macro Q8LD w, qo, do, r
     v_and_b32 v26, -4, \qo
-    buffer_load_dwordx3 v[14:16], v26, \w, 0 offen
-    buffer_load_ushort v17, \do, \w, 0 offen
+    buffer_load_dwordx3 v[\r:\r+2], v26, \w, 0 offen
+    buffer_load_ushort v[\r+3], \do, \w, 0 offen
+.endm
+
+// After the loads: the 8 weights times the scale -> v[\b .. \b+7]
+.macro Q8DQ qo, r, b
     v_and_b32 v27, 3, \qo
-    s_waitcnt vmcnt(0)
-    v_alignbyte_b32 v26, v15, v14, v27
-    v_alignbyte_b32 v27, v16, v15, v27
-    v_cvt_f32_f16 v17, v17
+    v_alignbyte_b32 v26, v[\r+1], v[\r], v27
+    v_alignbyte_b32 v27, v[\r+2], v[\r+1], v27
+    v_cvt_f32_f16 v[\r+3], v[\r+3]
     v_bfe_i32 v[\b], v26, 0, 8
     v_bfe_i32 v[\b+1], v26, 8, 8
     v_bfe_i32 v[\b+2], v26, 16, 8
@@ -1125,30 +1138,38 @@ ATTN_GATE k_attn_gate_256_half, 256, 2
     v_ashrrev_i32 v[\b+7], 24, v27
     .irp i, 0, 1, 2, 3, 4, 5, 6, 7
     v_cvt_f32_i32 v[\b+\i], v[\b+\i]
-    v_mul_f32 v[\b+\i], v17, v[\b+\i]
+    v_mul_f32 v[\b+\i], v[\r+3], v[\b+\i]
     .endr
 .endm
 
-// v[\a] += dot(v[\b .. \b+7], x in v[18:25])
-.macro DOT8 a, b
+// v[\a] += dot(v[\b .. \b+7], v[\x .. \x+7])
+.macro DOT8 a, b, x
     .irp i, 0, 1, 2, 3, 4, 5, 6, 7
-    v_mac_f32 v[\a], v[\b+\i], v[18+\i]
+    v_mac_f32 v[\a], v[\b+\i], v[\x+\i]
     .endr
 .endm
 
-// x[8] of token \t of the group (s40 tokens, s42 = K*4 bytes per token) ->
-// v[18:25]; jumps to \skip when \t >= s40
-.macro BTX t, skip
-    s_cmp_le_u32 s40, \t
-    s_cbranch_scc1 \skip
-    s_mul_i32 s41, s42, \t
-    buffer_load_dwordx4 v[18:21], v13, s[8:11], s41 offen
-    buffer_load_dwordx4 v[22:25], v13, s[8:11], s41 offen offset:16
-    s_waitcnt vmcnt(0)
+// Setup shared by both kernels (after Q8_LANE_SETUP, s30 = M, s31 = K):
+// v10 = clamped row * row_stride, v4 = first tile token of this thread,
+// v5 = its LDS write address, v9 = its x byte offset in a token group,
+// s42 = K * 4, s44 = 0 (first token group)
+.macro BT_SETUP
+    s_add_u32 s37, s30, -1
+    v_min_u32 v9, s37, v3
+    v_mul_lo_u32 v10, v9, s32
+    s_lshl_b32 s42, s31, 2
+    v_lshrrev_b32 v4, 4, v0
+    v_and_b32 v5, 15, v0
+    v_lshlrev_b32 v5, 6, v5
+    v_mul_lo_u32 v9, v4, s42
+    v_add_u32 v9, vcc, v9, v5
+    v_lshlrev_b32 v27, 10, v4
+    v_add_u32 v5, vcc, v27, v5
+    s_mov_b32 s44, 0
 .endm
 
-// Group setup shared by both kernels: s40 = tokens in this group (<= 8),
-// x buffer s[8:11] at token s44, per-lane offsets reset, s39 = K / 256.
+// Group start: s40 = tokens (<= 8), x buffer at token s44, offsets reset,
+// s39 = K / 256, s[50:51] = threads whose tile token < s40
 .macro BT_GROUP
     s_sub_u32 s40, s43, s44
     s_min_u32 s40, s40, 8
@@ -1156,8 +1177,44 @@ ATTN_GATE k_attn_gate_256_half, 256, 2
     MKVO s8, s9, s10, s11, s26, s27, s36
     v_add_u32 v11, vcc, v10, v6
     v_add_u32 v12, vcc, v10, v7
-    v_mov_b32 v13, v8
+    v_mov_b32 v13, v9
     s_lshr_b32 s39, s31, 8
+    v_cmp_gt_u32 s[50:51], s40, v4
+.endm
+
+// x tile loads of this step -> v[\t:\t+15]
+.macro BT_TILE_LD t
+    s_mov_b64 s[52:53], exec
+    s_and_b64 exec, exec, s[50:51]
+    buffer_load_dwordx4 v[\t:\t+3], v13, s[8:11], 0 offen
+    buffer_load_dwordx4 v[\t+4:\t+7], v13, s[8:11], 0 offen offset:16
+    buffer_load_dwordx4 v[\t+8:\t+11], v13, s[8:11], 0 offen offset:32
+    buffer_load_dwordx4 v[\t+12:\t+15], v13, s[8:11], 0 offen offset:48
+    s_mov_b64 exec, s[52:53]
+.endm
+
+// After the loads: all waves done with the previous tile, store this one
+.macro BT_TILE_ST t
+    s_waitcnt vmcnt(0)
+    s_barrier
+    s_mov_b64 s[52:53], exec
+    s_and_b64 exec, exec, s[50:51]
+    ds_write_b128 v5, v[\t:\t+3]
+    ds_write_b128 v5, v[\t+4:\t+7] offset:16
+    ds_write_b128 v5, v[\t+8:\t+11] offset:32
+    ds_write_b128 v5, v[\t+12:\t+15] offset:48
+    s_mov_b64 exec, s[52:53]
+    s_waitcnt lgkmcnt(0)
+    s_barrier
+.endm
+
+// x[8] of token \t from the LDS tile -> v[18:25]; to \skip when \t >= s40
+.macro BTX t, skip
+    s_cmp_le_u32 s40, \t
+    s_cbranch_scc1 \skip
+    ds_read_b128 v[18:21], v8 offset:\t*1024
+    ds_read_b128 v[22:25], v8 offset:\t*1024+16
+    s_waitcnt lgkmcnt(0)
 .endm
 
 .macro BT_ADVANCE
@@ -1166,6 +1223,15 @@ ATTN_GATE k_attn_gate_256_half, 256, 2
     v_add_u32 v13, vcc, 0x400, v13
     s_add_u32 s39, s39, -1
     s_cmp_lg_u32 s39, 0
+.endm
+
+// Store lanes: lane 0 of each half whose row < M (exec saved in s[58:59])
+.macro BT_STORE_EXEC
+    s_mov_b64 s[58:59], exec
+    v_cmp_eq_u32 vcc, 0, v1
+    s_and_b64 exec, exec, vcc
+    v_cmp_gt_u32 vcc, s30, v3
+    s_and_b64 exec, exec, vcc
 .endm
 
 // Token \t's result of k_gemv_q8_1w_bt: reduce v[48+\t], apply flags, store.
@@ -1177,9 +1243,8 @@ ATTN_GATE k_attn_gate_256_half, 256, 2
     s_mul_i32 s46, s45, s30
     v_add_u32 v14, vcc, s46, v3
     v_lshlrev_b32 v14, 2, v14
-    s_mov_b64 s[58:59], exec
-    v_cmp_eq_u32 vcc, 0, v1
-    s_and_b64 exec, exec, vcc
+    BT_STORE_EXEC
+    s_cbranch_execz .Lbt1_skip_\t
     s_bitcmp1_b32 s33, 1
     s_cbranch_scc0 .Lbt1_nosig_\t
     s_lshl_b32 s46, s45, 2
@@ -1197,13 +1262,15 @@ ATTN_GATE k_attn_gate_256_half, 256, 2
 .Lbt1_store_\t:
     buffer_store_dword v[48+\t], v14, s[12:15], 0 offen
     s_waitcnt expcnt(0)
+.Lbt1_skip_\t:
     s_mov_b64 exec, s[58:59]
 .endm
 
 // ----------------------------------------------------------------------------
 // k_gemv_q8_1w_bt: k_gemv_q8_1w for T tokens (flags bit0 add_res,
 // bit1 *sigmoid(scale[b]); no multi_proj). grid = ((M + 3) / 4, 1, 1)
-// @k k_gemv_q8_1w_bt vgpr=56 sgpr=80 lds=0 block=128
+// VGPRs: x v18-25, w v40-47, acc v48-55, tile staging v56-71
+// @k k_gemv_q8_1w_bt vgpr=72 sgpr=80 lds=8192 block=128
 .p2align 8
 k_gemv_q8_1w_bt:
     s_load_dwordx8 s[24:31], s[0:1], 0x0        // w x y M K
@@ -1215,9 +1282,6 @@ k_gemv_q8_1w_bt:
     s_lshl_b32 s36, s2, 2
     v_add_u32 v3, vcc, s36, v2                  // row
     Q8_LANE_SETUP
-    v_cmp_gt_u32 vcc, s30, v3
-    s_and_b64 exec, exec, vcc
-    s_cbranch_execz .Lb1_end
     s_mov_b32 s4, s24
     s_mov_b32 s5, s25
     MKV s5, s6, s7
@@ -1227,19 +1291,20 @@ k_gemv_q8_1w_bt:
     s_mov_b32 s16, s34
     s_mov_b32 s17, s35
     MKV s17, s18, s19
-    s_lshl_b32 s42, s31, 2                      // K * 4
-    v_mul_lo_u32 v10, v3, s32
-    s_mov_b32 s44, 0
+    BT_SETUP
 .Lb1_group:
     BT_GROUP
     .irp i, 48, 49, 50, 51, 52, 53, 54, 55
     v_mov_b32 v[\i], 0
     .endr
 .Lb1_k:
-    Q8D s[4:7], v12, v11, 40
+    BT_TILE_LD 56
+    Q8LD s[4:7], v12, v11, 14
+    BT_TILE_ST 56
+    Q8DQ v12, 14, 40
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
     BTX \t, .Lb1_kn
-    DOT8 48+\t, 40
+    DOT8 48+\t, 40, 18
     .endr
 .Lb1_kn:
     BT_ADVANCE
@@ -1251,14 +1316,15 @@ k_gemv_q8_1w_bt:
     s_add_u32 s44, s44, 8
     s_cmp_lt_u32 s44, s43
     s_cbranch_scc1 .Lb1_group
-.Lb1_end:
     s_waitcnt vmcnt(0)
     s_endpgm
 
 // ----------------------------------------------------------------------------
 // k_gemv_q8_swiglu_1w_bt: k_gemv_q8_swiglu_1w for T tokens.
 // grid = ((M + 3) / 4, 1, 1)
-// @k k_gemv_q8_swiglu_1w_bt vgpr=72 sgpr=80 lds=0 block=128
+// VGPRs: x v18-25, wu v32-39, wg v40-47, acc g v48-55, acc u v56-63,
+// tile staging v64-79
+// @k k_gemv_q8_swiglu_1w_bt vgpr=80 sgpr=80 lds=8192 block=128
 .p2align 8
 k_gemv_q8_swiglu_1w_bt:
     s_load_dwordx8 s[24:31], s[0:1], 0x0        // wg x y M K
@@ -1270,9 +1336,6 @@ k_gemv_q8_swiglu_1w_bt:
     s_lshl_b32 s36, s2, 2
     v_add_u32 v3, vcc, s36, v2                  // row
     Q8_LANE_SETUP
-    v_cmp_gt_u32 vcc, s30, v3
-    s_and_b64 exec, exec, vcc
-    s_cbranch_execz .Lb2_end
     s_mov_b32 s4, s24
     s_mov_b32 s5, s25
     MKV s5, s6, s7
@@ -1282,21 +1345,23 @@ k_gemv_q8_swiglu_1w_bt:
     s_mov_b32 s12, s28
     s_mov_b32 s13, s29
     MKV s13, s14, s15
-    s_lshl_b32 s42, s31, 2
-    v_mul_lo_u32 v10, v3, s32
-    s_mov_b32 s44, 0
+    BT_SETUP
 .Lb2_group:
     BT_GROUP
     .irp i, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
     v_mov_b32 v[\i], 0
     .endr
 .Lb2_k:
-    Q8D s[4:7], v12, v11, 40
-    Q8D s[16:19], v12, v11, 64
+    BT_TILE_LD 64
+    Q8LD s[4:7], v12, v11, 14
+    Q8LD s[16:19], v12, v11, 28
+    BT_TILE_ST 64
+    Q8DQ v12, 14, 40
+    Q8DQ v12, 28, 32
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
     BTX \t, .Lb2_kn
-    DOT8 48+\t, 40
-    DOT8 56+\t, 64
+    DOT8 48+\t, 40, 18
+    DOT8 56+\t, 32, 18
     .endr
 .Lb2_kn:
     BT_ADVANCE
@@ -1312,9 +1377,7 @@ k_gemv_q8_swiglu_1w_bt:
     s_mul_i32 s46, s45, s30
     v_add_u32 v14, vcc, s46, v3
     v_lshlrev_b32 v14, 2, v14
-    s_mov_b64 s[58:59], exec
-    v_cmp_eq_u32 vcc, 0, v1
-    s_and_b64 exec, exec, vcc
+    BT_STORE_EXEC
     buffer_store_dword v[48+\t], v14, s[12:15], 0 offen
     s_waitcnt expcnt(0)
     s_mov_b64 exec, s[58:59]
@@ -1323,6 +1386,5 @@ k_gemv_q8_swiglu_1w_bt:
     s_add_u32 s44, s44, 8
     s_cmp_lt_u32 s44, s43
     s_cbranch_scc1 .Lb2_group
-.Lb2_end:
     s_waitcnt vmcnt(0)
     s_endpgm

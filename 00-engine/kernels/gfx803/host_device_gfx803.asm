@@ -38,9 +38,15 @@ g8_p_base: db 'barrier-only submit us(min)=',0
 g8_p_whole: db 'whole graph in one submit us=',0
 g8_p_sum: db 'sum of per-op kernel us=',0
 g8_p_note: db 'state advanced by 2 tokens: /clear before chatting',10,0
+g8_p_hdrb: db 10,'gfx803 /profb: one 15-token prefill chunk, one dispatch per submit (us)',10,0
+g8_p_noteb: db 'state advanced by 15 tokens: /clear before chatting',10,0
+g8_p_full: db '/profb: context full',10,0
+align 4
+g8_profb_ids: dd 9707,11,1052,1879,264,1273,1467,4400,12,3555,320,1052,1879,264,1273
 
 section .data
 g8_max_batch: dd 15                     ; prefill tokens per batched graph (/pfone: 1)
+g8_prof_dyn: db 0                       ; flush_graph times op by op (/profb)
 section .bss
 ctrl: resq 1
 qmd_pool: resq 1
@@ -331,12 +337,20 @@ flush_graph:
     jz .done
     mov rdi,[qmd_pool]
     call g8_upload
+    cmp byte [g8_prof_dyn],0
+    jne .prof
     mov esi,[pending]
     mov qword [pending],0
     mov rdi,[qmd_pool]
     jmp g8_run
 .done:
     ret
+.prof:                                  ; /profb: op by op, timed
+    mov rdi,[qmd_pool]
+    mov esi,[pending]
+    lea rdx,[g8_op_kidx]
+    mov qword [pending],0
+    jmp g8_prof_ops
 
 ; Upload the persistent decode graph (dec_fwd_cnt forward ops, then the head).
 bake_decode_pool:
@@ -374,12 +388,14 @@ run_decode_pool:
     ret
 
 ; ----------------------------------------------------------------------------
-; /prof: time the baked decode graph one dispatch per submit with the ACPI PM
-; timer (3.579545 MHz) and print microseconds per kernel. Each op submit
-; includes the submit/fence round trip; the minimum of a barrier-only IB is
-; subtracted per op. Runs the graph twice (per op, then whole): the model
-; state moves on by two tokens.
+; Profiling, timed with the ACPI PM timer (3.579545 MHz). Each op is submitted
+; on its own; the minimum of a barrier-only IB is subtracted per op.
+;   /prof  : the baked decode graph, then the whole graph in one submit
+;   /profb : one batched prefill chunk (G8_PROFB_T tokens), via flush_graph
+; Both run real work: the model state moves on.
 ; ----------------------------------------------------------------------------
+%define G8_PROFB_T 15
+
 g8_pm_now:
     mov rax,[bm_env_ptr]
     mov dx,[rax+ENV_TIMER_PORT]
@@ -394,7 +410,7 @@ g8_pm_now:
     and eax,0xffffff
 %endmacro
 
-; rdi = ticks -> microseconds
+; rdi = ticks -> rax = microseconds
 g8_ticks_us:
     imul rax,rdi,1000000
     xor edx,edx
@@ -402,23 +418,15 @@ g8_ticks_us:
     div rcx
     ret
 
-g8_profile:
+; Clear the per-kernel tables and measure the barrier-only submit (min of 32).
+g8_prof_begin:
     push rbx
-    push r12
-    push r13
     push r14
     push r15
-    cmp byte [dec_ready],0
-    jne .go
-    lea rdi,[g8_p_none]
-    call sys_write_str
-    jmp .out
-.go:
     lea rdi,[g8_p_ticks]
     xor eax,eax
     mov ecx,128
     rep stosq
-    ; barrier-only baseline: min over 32 submits of op 0's 9-dword tail
     mov r15d,0xffffff
     mov ebx,32
 .base:
@@ -435,47 +443,61 @@ g8_profile:
     dec ebx
     jnz .base
     mov [g8_p_base_ticks],r15d
-    ; each op alone
+    pop r15
+    pop r14
+    pop rbx
+    ret
+
+; Time ops one per submit: rdi = pool (IB at +G8_IB_OFF), esi = ops,
+; rdx = their g803_ktab indices (dwords).
+g8_prof_ops:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12,rdi
+    mov r13d,esi
+    mov r15,rdx
     xor ebx,ebx
 .op:
-    cmp rbx,[dec_tot_cnt]
-    jae .ops_done
+    cmp ebx,r13d
+    jae .done
     call g8_pm_now
     mov r14d,eax
     imul rdi,rbx,G8_OP_DW*4
-    add rdi,[dec_pool]
+    add rdi,r12
     add rdi,G8_IB_OFF
     mov esi,G8_OP_DW
     mov rax,[bm_env_ptr]
     call [rax+ENV_GPU_SUBMIT]
     G8_PM_SINCE
-    sub eax,r15d
+    sub eax,[g8_p_base_ticks]
     jnc .pos
     xor eax,eax
 .pos:
-    mov ecx,[g8_dec_kidx+rbx*4]
+    mov ecx,[r15+rbx*4]
     add [g8_p_ticks+rcx*8],rax
     inc qword [g8_p_cnt+rcx*8]
-    inc rbx
+    inc ebx
     jmp .op
-.ops_done:
-    ; whole graph in one submit
-    call g8_pm_now
-    mov r14d,eax
-    mov rdi,[dec_pool]
-    add rdi,G8_IB_OFF
-    mov esi,[dec_tot_cnt]
-    imul esi,esi,G8_OP_DW
-    mov rax,[bm_env_ptr]
-    call [rax+ENV_GPU_SUBMIT]
-    G8_PM_SINCE
-    mov r13d,eax
-    ; report
-    lea rdi,[g8_p_hdr]
-    call sys_write_str
+.done:
+    inc qword [sequence]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Print one line per kernel used, then the sum and the barrier baseline.
+g8_prof_report:
+    push rbx
+    push r12
+    push r15
     xor ebx,ebx
     lea r12,[g803_knames]
-    xor r15d,r15d                       ; sum of kernel ticks
+    xor r15d,r15d
 .row:
     cmp ebx,[g803_kcount]
     jae .rows_done
@@ -511,14 +533,6 @@ g8_profile:
     call sys_print_u64
     lea rdi,[g8_nl]
     call sys_write_str
-    lea rdi,[g8_p_whole]
-    call sys_write_str
-    mov edi,r13d
-    call g8_ticks_us
-    mov rdi,rax
-    call sys_print_u64
-    lea rdi,[g8_nl]
-    call sys_write_str
     lea rdi,[g8_p_base]
     call sys_write_str
     mov edi,[g8_p_base_ticks]
@@ -527,12 +541,75 @@ g8_profile:
     call sys_print_u64
     lea rdi,[g8_nl]
     call sys_write_str
-    lea rdi,[g8_p_note]
-    call sys_write_str
-.out:
     pop r15
-    pop r14
-    pop r13
     pop r12
     pop rbx
     ret
+
+g8_profile:
+    push r13
+    push r14
+    cmp byte [dec_ready],0
+    jne .go
+    lea rdi,[g8_p_none]
+    call sys_write_str
+    jmp .out
+.go:
+    call g8_prof_begin
+    mov rdi,[dec_pool]
+    mov esi,[dec_tot_cnt]
+    lea rdx,[g8_dec_kidx]
+    call g8_prof_ops
+    call g8_pm_now
+    mov r14d,eax
+    mov rdi,[dec_pool]
+    add rdi,G8_IB_OFF
+    mov esi,[dec_tot_cnt]
+    imul esi,esi,G8_OP_DW
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT]
+    G8_PM_SINCE
+    mov r13d,eax
+    lea rdi,[g8_p_hdr]
+    call sys_write_str
+    call g8_prof_report
+    lea rdi,[g8_p_whole]
+    call sys_write_str
+    mov edi,r13d
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    lea rdi,[g8_p_note]
+    call sys_write_str
+.out:
+    pop r14
+    pop r13
+    ret
+
+; /profb: one prefill chunk of G8_PROFB_T tokens, op by op
+g8_profile_batch:
+    cmp byte [dec_ready],0
+    jne .go
+    lea rdi,[g8_p_none]
+    jmp sys_write_str
+.go:
+    mov rax,[position]
+    add rax,G8_PROFB_T
+    cmp rax,[max_seq]
+    ja .full
+    call g8_prof_begin
+    mov byte [g8_prof_dyn],1
+    lea rsi,[g8_profb_ids]
+    mov edx,G8_PROFB_T
+    call forward
+    mov byte [g8_prof_dyn],0
+    lea rdi,[g8_p_hdrb]
+    call sys_write_str
+    call g8_prof_report
+    lea rdi,[g8_p_noteb]
+    jmp sys_write_str
+.full:
+    lea rdi,[g8_p_full]
+    jmp sys_write_str
