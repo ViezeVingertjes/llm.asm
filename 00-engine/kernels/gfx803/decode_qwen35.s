@@ -1230,7 +1230,9 @@ k_attn_merge_stripes:
 // (8 tokens x 256 floats = 8 KiB; thread t: token t >> 4, 16 floats) in the
 // same batch as the weights, store it to LDS, and every lane then reads its
 // 8 columns per token from LDS: one memory wait per step instead of one per
-// token. Groups of 16 tokens (weights read once per 15-token chunk) measured
+// token. The loop is software-pipelined: once a step's weights are
+// dequantised and its tile is in LDS, the staging registers are free, so
+// the next step's loads are issued before this step's math. Groups of 16 tokens (weights read once per 15-token chunk) measured
 // slower on the RX 580: the extra VGPRs cost occupancy, and LDS reads, not
 // weight reads, bound these kernels. k_gemv_q8_1w_bt therefore computes two
 // rows per half (each x read feeds both); swiglu stays at one row, since two
@@ -1433,22 +1435,29 @@ k_gemv_q8_1w_bt:
     .irp i, 48, 49, 50, 51, 52, 53, 54, 55, 76, 77, 78, 79, 80, 81, 82, 83
     v_mov_b32 v[\i], 0
     .endr
-.Lb1_k:
+    // software pipeline: step k + 1's loads go out before step k's math
     BT_TILE_LD 56
     Q8LD s[4:7], v12, v11, 14
     Q8LD s[4:7], v30, v29, 72
+.Lb1_k:
     BT_TILE_ST 56
     Q8DQ v12, 14, 40
     Q8DQ v30, 72, 32
+    v_add_u32 v29, vcc, 0x110, v29
+    v_add_u32 v30, vcc, 0x110, v30
+    BT_ADVANCE
+    s_cbranch_scc0 .Lb1_math                    // last step: nothing to load
+    BT_TILE_LD 56
+    Q8LD s[4:7], v12, v11, 14
+    Q8LD s[4:7], v30, v29, 72
+.Lb1_math:
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
     BTX \t, .Lb1_kn
     DOT8 48+\t, 40, 18
     DOT8 76+\t, 32, 18
     .endr
 .Lb1_kn:
-    v_add_u32 v29, vcc, 0x110, v29
-    v_add_u32 v30, vcc, 0x110, v30
-    BT_ADVANCE
+    s_cmp_lg_u32 s39, 0
     s_cbranch_scc1 .Lb1_k
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
     BT1_ST \t, .Lb1_r1, 48, v3, a
@@ -1497,20 +1506,27 @@ k_gemv_q8_swiglu_1w_bt:
     .irp i, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
     v_mov_b32 v[\i], 0
     .endr
-.Lb2_k:
+    // software pipeline: step k + 1's loads go out before step k's math
     BT_TILE_LD 64
     Q8LD s[4:7], v12, v11, 14
     Q8LD s[16:19], v12, v11, 28
+.Lb2_k:
     BT_TILE_ST 64
     Q8DQ v12, 14, 40
     Q8DQ v12, 28, 32
+    BT_ADVANCE
+    s_cbranch_scc0 .Lb2_math                    // last step: nothing to load
+    BT_TILE_LD 64
+    Q8LD s[4:7], v12, v11, 14
+    Q8LD s[16:19], v12, v11, 28
+.Lb2_math:
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
     BTX \t, .Lb2_kn
     DOT8 48+\t, 40, 18
     DOT8 56+\t, 32, 18
     .endr
 .Lb2_kn:
-    BT_ADVANCE
+    s_cmp_lg_u32 s39, 0
     s_cbranch_scc1 .Lb2_k
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
     s_cmp_le_u32 s40, \t

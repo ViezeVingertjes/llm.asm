@@ -255,11 +255,13 @@ M2 RELEASE_MEM fence signaled rptr=...
   - Result: **sclk 1411 MHz, mclk 2000 MHz**, 49 °C. M3a/M3b pass. Qwen3.5-0.8B decodes at **204 tok/s** (peak 210), up from 35. One token takes 4.6 ms. The Q8 GEMVs read at ~190-200 GB/s, ~75-80% of the 256 GB/s peak.
 - **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs the batched graph in chunks of up to 15 tokens; at 16 and above the graph asks for the HMMA/prefill kernels, which are not ported.
   - The 128 threads of a workgroup load the x tile of the token group (8 tokens × 256 floats) in the same batch as the weights and share it through LDS, so each 256-column step waits on memory once.
-  - A 23-token prompt prefills in 24 ms (~960 tok/s), and a 15-token chunk's kernels take 16.3 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
+  - A 23-token prompt prefills in 22 ms (~1045 tok/s), and a 15-token chunk's kernels take 15.1 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
   - The two `_bt` GEMVs are bound by LDS reads and occupancy, not by weight reads:
     - Groups of 16 tokens read the weights only once per chunk, yet measured slower (19.7 ms against 18.5 ms for both kernels).
     - Register blocking: in `k_gemv_q8_1w_bt` each 32-lane half computes two consecutive rows. Every x value read from LDS feeds two rows, and a workgroup's x tile serves 8 rows (grid `(M + 7) / 8`; `launch_ex` halves the grid). 84 VGPRs, still 3 waves per SIMD. The kernel went from 14.3 to 10.4 ms per chunk, and the 23-token prefill from 30 to 24 ms.
     - The same for `k_gemv_q8_swiglu_1w_bt` (gate and up weights for two rows) needs 124 VGPRs, so 2 waves per SIMD. It measured slightly slower (4.23 against 4.09 ms), so swiglu keeps one row per half.
+    - Split K (tried, not kept): `k_gemv_q8_1w_bt` split K over grid y (2, 4 or 8 workgroups per row block). Each wrote its partial sums to VRAM and counted itself in with an atomic; the last one added the partials. It was correct, but no faster: 10.39 ms (up to 4 splits) and 10.48 ms (up to 8) against 10.37 ms unsplit. The first version, where the last workgroup added the partials one load at a time, was slower (13.8 ms). Few workgroups are not the limit for the 1024-row matrices.
+    - Software pipelining (kept, both kernels): once a step's weights are dequantised and its x tile is in LDS, the staging registers are free, so the next step's loads go out before this step's math, at no VGPR cost. `k_gemv_q8_1w_bt` 10.4 -> 9.6 ms, swiglu 4.08 -> 3.83 ms per chunk; the 23-token prefill 24 -> 22 ms.
   - `/profb` profiles one batched chunk op by op.
 - **M4 pacing**:
   - The bring-up pauses (5 s at start, 300 ms before each SMC message, 800 ms per clock level) now sit behind `-DPOL_M4_DEBUG`.
@@ -287,7 +289,7 @@ M2 RELEASE_MEM fence signaled rptr=...
   - Result: M4 reads `FEATURE_STATUS.AVS_ON` = 1 (printed as `avfs=`). Levels 3–6 run 100–175 mV lower (level 4: 1006 against 1181 mV), and level 7 runs at 1162 mV (1150 without; Linux 1193). M3a/M3b pass, decode stays at 203.8 tok/s, and `/prof` is unchanged (4.6 ms per token).
   - The SMC's `GetCurrPkgPwr` still reads 0 W without `EnableCac`, so the power saving is not measured.
 - Still to do:
-  - Faster batched GEMVs: split K for the 1024-row matrices (few workgroups), or fewer VGPRs per row so swiglu can take two rows.
+  - Faster batched GEMVs: fewer VGPRs per row so swiglu can take two rows.
   - PowerTune with calibrated CAC weights.
   - Prompts of 16 tokens or more in one graph, which needs the HMMA/prefill kernels.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
