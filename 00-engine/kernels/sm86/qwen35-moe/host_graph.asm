@@ -4980,6 +4980,9 @@ emit_one_layer:
     jmp .fa_wo
 
 .fa_attn_dec:
+%ifdef GPU_GFX803
+    jmp .fa_vector                  ; no striped long-context kernels on gfx803
+%endif
     cmp qword [batch],4
     ja .fa_vector
     cmp qword [position],STRIPE_POSITION
@@ -6805,7 +6808,26 @@ forward:
     pop rdx
     pop rsi
 .fwd_no_ple:
-%ifdef PROFILE_SINGLE
+%ifdef GPU_GFX803
+    ; gfx803 has no batched prefill kernels yet: one token at a time.
+    cmp edx,1
+    je .single
+    push rbx
+    push r12
+    mov rbx,rsi
+    mov r12d,edx
+.gfx803_token:
+    mov rsi,rbx
+    mov edx,1
+    call forward
+    add rbx,4
+    dec r12d
+    jnz .gfx803_token
+    pop r12
+    pop rbx
+    ret
+.single:
+%elifdef PROFILE_SINGLE
     jmp .dynamic_batch              ; include one-token layer times in the trace
 %else
     cmp edx,1

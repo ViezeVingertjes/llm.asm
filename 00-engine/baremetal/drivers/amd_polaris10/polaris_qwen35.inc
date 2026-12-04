@@ -1,0 +1,309 @@
+; ============================================================================
+; drivers/amd_polaris10/polaris_qwen35.inc - qwen35 engine bridge for Polaris
+;
+; Included with -DGPU_TARGET_POLARIS -DQWEN35_ENGINE. The engine itself is
+; qwen35/build/qwen35_bm.bin built with GPU_ISA=gfx803 (gfx803 kernels and
+; kernels/gfx803/host_device_gfx803.asm).
+;
+; 1. Before ExitBootServices: allocate the 32 MiB engine arena (mapped at VA
+;    0x400000 by build_tables) and read \EFI\llmasm\QWEN35.GGUF from the boot
+;    volume into RAM.
+; 2. After M3b: alias the VRAM BAR at its MC address for the CPU (so one VA
+;    works for both, as the engine expects), set up the allocators, fill the
+;    bm_env table with the Polaris HAL and jump to the engine at 0x400000.
+;
+; GPU memory for the engine:
+;   flags & 2 without 16 : sysmem pool (CPU VA == PA == GPU AGP address)
+;   flags & 16           : VRAM inside BAR0 (CPU-visible through the alias)
+;   otherwise            : VRAM past the BAR (weights, KV, activations)
+; ============================================================================
+
+POL_Q35_ARENA_PAGES  equ 8192            ; 32 MiB at VA 0x400000
+POL_Q35_READ_CHUNK   equ (16 << 20)
+
+; ----------------------------------------------------------------------------
+; pol_q35_load_payloads - before ExitBootServices
+; ----------------------------------------------------------------------------
+pol_q35_load_payloads:
+    xor edi,edi                         ; AllocateAnyPages
+    mov esi,2                           ; EfiLoaderData
+    mov edx,POL_Q35_ARENA_PAGES
+    lea rcx,[q35_arena_pa]
+    boot_call 40
+    checked
+    mov qword [q35_gguf_pa],0
+    mov rdi,[volume]
+    lea rsi,[file_handle]
+    lea rdx,[k_pol_q35_path]
+    mov ecx,1                           ; EFI_FILE_MODE_READ
+    xor r8d,r8d
+    mov rax,[rdi+8]                     ; Open
+    call efi_call
+    test rax,rax
+    js .missing
+    mov qword [io_len],512
+    mov rdi,[file_handle]
+    lea rsi,[file_info_guid]
+    lea rdx,[io_len]
+    lea rcx,[file_info]
+    mov rax,[rdi+64]                    ; GetInfo
+    call efi_call
+    checked
+    mov rax,[file_info+8]
+    mov [q35_gguf_size],rax
+    say k_pol_q35_loading
+    mov rax,[q35_gguf_size]
+    shr rax,20
+    call print_dec
+    say k_q35_mib
+    mov rdx,[q35_gguf_size]
+    add rdx,4095
+    shr rdx,12
+    xor edi,edi
+    mov esi,2
+    lea rcx,[q35_gguf_pa]
+    boot_call 40
+    checked
+    ; VA 0x400000..0x2400000 becomes the engine arena: the GGUF and the
+    ; sysmem pool are used identity-mapped and must not sit there.
+    mov rdi,[q35_gguf_pa]
+    mov rsi,[q35_gguf_size]
+    call pol_q35_clear_of_arena
+    jc .overlap
+    mov r15,[q35_gguf_pa]
+    mov r14,r15
+    add r14,[q35_gguf_size]
+.read:
+    mov rcx,r14
+    sub rcx,r15
+    jz .read_done
+    mov eax,POL_Q35_READ_CHUNK
+    cmp rcx,rax
+    cmova rcx,rax
+    mov [io_len],rcx
+    mov [requested],rcx
+    mov rdi,[file_handle]
+    lea rsi,[io_len]
+    mov rdx,r15
+    mov rax,[rdi+32]                    ; Read
+    call efi_call
+    checked
+    mov rax,[io_len]
+    test rax,rax
+    jz fail
+    cmp rax,[requested]
+    ja fail
+    add r15,rax
+    mov al,'.'
+    call emit_serial_only
+    jmp .read
+.read_done:
+    mov rdi,[file_handle]
+    mov rax,[rdi+16]                    ; Close
+    call efi_call
+    call nl
+    mov rax,[q35_gguf_pa]
+    cmp dword [rax],0x46554747          ; "GGUF"
+    jne fail
+    say k_q35_loaded
+    ret
+.missing:
+    say k_pol_q35_missing
+    ret
+.overlap:
+    mov qword [q35_gguf_pa],0
+    say k_pol_q35_overlap
+    ret
+
+; CF set when [rdi, rdi+rsi) intersects [0x400000, 0x2400000)
+pol_q35_clear_of_arena:
+    cmp rdi,0x2400000
+    jae .clear
+    add rsi,rdi
+    cmp rsi,0x400000
+    jbe .clear
+    stc
+    ret
+.clear:
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; pol_q35_alloc(rdi = bytes, rsi = flags) -> rax = GPU VA (== CPU VA), 0 = OOM
+; ----------------------------------------------------------------------------
+pol_q35_alloc:
+    test esi,16
+    jnz .bar
+    test esi,2
+    jz .vram
+    jmp pol_hal_alloc                   ; zeroed sysmem
+.bar:
+    xor esi,esi
+    jmp pol_hal_alloc                   ; BAR0 VRAM bump
+.vram:
+    lea rdx,[rdi+255]
+    and rdx,-256
+    jnz .sz
+    mov edx,256
+.sz:
+    mov rax,[pol_q35_vram_cur]
+    add rdx,rax
+    jc .oom
+    cmp rdx,[pol_q35_vram_end]
+    ja .oom
+    mov [pol_q35_vram_cur],rdx
+    ret
+.oom:
+    xor eax,eax
+    ret
+
+; pol_q35_submit(rdi = IB VA, esi = dwords) -> eax 1 done / 0 timeout
+pol_q35_submit:
+    call pol_hal_submit
+    test rax,rax
+    jz .bad
+    mov rsi,rax
+    mov rdi,[pol_work_cpu]
+    add rdi,POL_W_HAL_FENCE
+    jmp pol_hal_wait_u64
+.bad:
+    xor eax,eax
+    ret
+
+; pol_q35_dma(rdi = dst, rsi = src, rdx = bytes) -> eax
+pol_q35_dma:
+    test rdx,rdx
+    jz .none
+    jmp pol_sdma_copy
+.none:
+    mov eax,1
+    ret
+
+pol_q35_wait:
+    mov eax,1                           ; submits are synchronous
+    ret
+
+; ----------------------------------------------------------------------------
+; pol_run_qwen35 - after M3b passed
+; ----------------------------------------------------------------------------
+pol_run_qwen35:
+    push rbx
+    push r12
+    push r13
+    cmp qword [q35_gguf_pa],0
+    je .out
+    mov rdi,[pol_sys_pa]
+    mov esi,POL_SYSPOOL_PAGES*4096
+    call pol_q35_clear_of_arena
+    jnc .pool_ok
+    say k_pol_q35_overlap
+    jmp .out
+.pool_ok:
+    ; CPU alias: VA [pol_fb_mc] -> BAR0, write-combined
+    mov rdi,[pol_fb_mc]
+    mov rsi,[pol_vram_bar]
+    mov r8,[pol_vram_bar_len]
+    shr r8,12
+    mov r9d,WC_BITS
+    call map_pages
+    mov rax,cr3
+    mov cr3,rax
+    ; engine VRAM: everything past the BAR window
+    mov rax,[pol_vram_bar_len]
+    add rax,0x1fffff
+    and rax,-0x200000
+    add rax,[pol_fb_mc]
+    mov [pol_q35_vram_cur],rax
+    mov rax,[pol_fb_mc]
+    add rax,[pol_vram_bytes]
+    mov [pol_q35_vram_end],rax
+    lea rdi,[k_pol_q35_vram]
+    mov rsi,[pol_q35_vram_end]
+    sub rsi,[pol_q35_vram_cur]
+    call pol_field
+    call nl
+    ; zero the arena and copy the engine to VA 0x400000
+    mov edi,0x400000
+    mov ecx,(POL_Q35_ARENA_PAGES * 4096) / 8
+    xor eax,eax
+    rep stosq
+    mov edi,0x400000
+    lea rsi,[q35_engine_bin]
+    mov ecx,Q35_ENGINE_BIN_SIZE
+    rep movsb
+    sfence
+    lea rdi,[q35_hud_metrics]
+    xor eax,eax
+    mov ecx,128/8
+    rep stosq
+    lea rbx,[q35_env]
+    mov rax,[q35_gguf_pa]
+    mov [rbx+0],rax
+    mov rax,[q35_gguf_size]
+    mov [rbx+8],rax
+    lea rax,[pol_q35_alloc]
+    mov [rbx+16],rax
+    lea rax,[pol_q35_dma]
+    mov [rbx+24],rax
+    lea rax,[pol_q35_submit]
+    mov [rbx+32],rax
+    lea rax,[pol_q35_wait]
+    mov [rbx+40],rax
+    lea rax,[pol_hal_fill_launch]
+    mov [rbx+48],rax
+    lea rax,[emit]
+    mov [rbx+56],rax
+    lea rax,[emit_serial_only]
+    mov [rbx+64],rax
+    lea rax,[ui_enter_chat_hdr]
+    mov [rbx+72],rax
+    lea rax,[read_line_dual]
+    mov [rbx+80],rax
+    lea rax,[ui_set_fg]
+    mov [rbx+88],rax
+    lea rax,[reboot]
+    mov [rbx+96],rax
+    lea rax,[poweroff]
+    mov [rbx+104],rax
+    movzx eax,word [timer_port]
+    mov [rbx+112],rax
+    lea rax,[tui_draw_chrome]
+    mov [rbx+120],rax
+    lea rax,[tui_clear_chat]
+    mov [rbx+128],rax
+    lea rax,[tui_hud_refresh]
+    mov [rbx+136],rax
+    lea rax,[q35_hud_metrics]
+    mov [rbx+144],rax
+    mov rax,[pol_q35_vram_end]
+    sub rax,[pol_q35_vram_cur]
+    mov [rbx+152],rax                   ; ENV_VRAM_FREE
+    lea rax,[net_poll]
+    mov [rbx+160],rax
+    lea rax,[http_register_engine]
+    mov [rbx+168],rax
+    lea rax,[net_print_status]
+    mov [rbx+176],rax
+    lea rax,[net_poll_rx_only]
+    mov [rbx+184],rax
+    lea rax,[net_arp_announce]
+    mov [rbx+192],rax
+    lea rax,[net_stack_init]
+    mov [rbx+200],rax
+    lea rdi,[k_pol_q35_go]
+    call puts
+    call nl
+    mov rdi,rbx
+    mov eax,0x400000
+    call rax
+    mov qword [http_gen_fn],0
+    mov byte [tui_active],0
+    mov byte [font_scale],1
+    mov dword [scroll_top],0
+    mov dword [background],0x000a0f18
+    mov dword [foreground],0x00ffffff
+.out:
+    pop r13
+    pop r12
+    pop rbx
+    ret

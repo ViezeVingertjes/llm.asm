@@ -818,6 +818,9 @@ tui_probe_hw_info:
     ret
 
 tui_query_temp:
+%ifdef GPU_TARGET_POLARIS
+    ret                                 ; no GSP-RM on AMD: the HUD keeps its defaults
+%else
     push rbx
     push rdi
     push rcx
@@ -860,8 +863,12 @@ tui_query_temp:
     pop rdi
     pop rbx
     ret
+%endif
 
 tui_query_pstate:
+%ifdef GPU_TARGET_POLARIS
+    ret
+%else
     push rbx
     mov bl,[draw_enabled]
     mov byte [draw_enabled],0
@@ -883,6 +890,7 @@ tui_query_pstate:
 .done:
     pop rbx
     ret
+%endif
 
 tui_tick_uptime:
     push rdx

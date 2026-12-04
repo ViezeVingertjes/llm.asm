@@ -9,6 +9,18 @@ BUILD := build
 TARGET_DEFINES ?=
 ASM := nasm -Werror -f elf64 -I./ -I$(QWEN35)/ -I$(BUILD)/ -I$(HTTP)/ -I$(BASE)/ -I$(SHARED)/
 
+ifeq ($(GPU_ISA),gfx803)
+# AMD Polaris: the SASS kernels.o is replaced by the gfx803 pack (built by
+# ../Makefile GPU_DRIVER=amd_polaris10) and host_device.asm by
+# kernels/gfx803/host_device_gfx803.asm.
+QWEN35 := ../../kernels/sm86/qwen35-moe
+GFX803 := ../../kernels/gfx803
+ASM += -DGPU_GFX803 -I$(GFX803)/
+KOBJ := $(BUILD)/kernels_gfx803.o
+else
+KOBJ := $(BUILD)/kernels.o
+endif
+
 .PHONY: all clean
 all: $(BUILD)/qwen35_bm.bin
 
@@ -32,6 +44,12 @@ $(BUILD)/swiglu_q8.inc: $(BASE)/kernels_prefill_sm86.asm | $(BUILD)
 $(BUILD)/kernels.o: $(QWEN35)/kernels.asm $(wildcard $(QWEN35)/kernels_*.asm $(QWEN35)/*.inc) $(BUILD)/decode_quant.inc $(BUILD)/q8_imma.inc $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc | $(BUILD)
 	$(ASM) -o $@ $<
 
+$(BUILD)/kernels_gfx803.asm: ../build/gfx803_kernels.inc ../build/gfx803_kernels.bin bm_qwen35_main.asm ../../tools/gfx803_engine_kernels.py | $(BUILD)
+	python3 ../../tools/gfx803_engine_kernels.py ../build/gfx803_kernels.inc ../build/gfx803_kernels.bin bm_qwen35_main.asm $@
+
+$(BUILD)/kernels_gfx803.o: $(BUILD)/kernels_gfx803.asm
+	$(ASM) -o $@ $<
+
 # Bare-metal CPU init only requires AVX/XSAVE, not FMA3; build math.o with AVX1=1.
 $(BUILD)/math.o: $(SHARED)/math.asm $(SHARED)/isa.inc Makefile | $(BUILD)
 	$(ASM) -DAVX1=1 -o $@ $<
@@ -49,11 +67,11 @@ $(BUILD)/target.flags: $(BUILD)/target.flags.force | $(BUILD)
 	@printf '%s\n' '$(TARGET_DEFINES)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
-$(BUILD)/bm_qwen35_main.o: bm_qwen35_main.asm json_gate.inc ../gpu_strings.inc $(BUILD)/target.flags $(wildcard $(QWEN35)/host_*.asm $(QWEN35)/gguf_*.asm $(QWEN35)/*.inc) $(BASE)/nvrm_consts.inc | $(BUILD)
+$(BUILD)/bm_qwen35_main.o: bm_qwen35_main.asm json_gate.inc ../gpu_strings.inc $(BUILD)/target.flags $(wildcard $(QWEN35)/host_*.asm $(QWEN35)/gguf_*.asm $(QWEN35)/*.inc $(GFX803)/host_*.asm) $(BASE)/nvrm_consts.inc | $(BUILD)
 	$(ASM) $(TARGET_DEFINES) -o $@ $<
 
-$(BUILD)/qwen35_bm.elf: bm_qwen35.ld $(BUILD)/bm_qwen35_main.o $(BUILD)/kernels.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o
-	ld -static -nostdlib -z noexecstack -T bm_qwen35.ld -o $@ $(BUILD)/bm_qwen35_main.o $(BUILD)/kernels.o $(BUILD)/math.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o
+$(BUILD)/qwen35_bm.elf: bm_qwen35.ld $(BUILD)/bm_qwen35_main.o $(KOBJ) $(BUILD)/math.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o
+	ld -static -nostdlib -z noexecstack -T bm_qwen35.ld -o $@ $(BUILD)/bm_qwen35_main.o $(KOBJ) $(BUILD)/math.o $(BUILD)/tokenizer.o $(BUILD)/pretok.o
 	nm $@ | grep -E " (__bss_end|bm_qwen35_entry)"
 
 $(BUILD)/qwen35_bm.bin: $(BUILD)/qwen35_bm.elf

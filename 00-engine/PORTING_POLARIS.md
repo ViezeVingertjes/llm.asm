@@ -140,9 +140,31 @@ The cases cover:
 - attention over 302 f16 cache positions;
 - an attention warp with no tokens.
 
-Still to do for Qwen3.5 decode:
-- **M3c**: a `launch_ex` adapter (args → kernarg, `fill_launch`, a barrier between dependent dispatches) in place of QMD building.
-- **M3d**: end-to-end token generation on the card.
+### M3c: the qwen35 engine on the card
+
+With `-DQWEN35_ENGINE` the Polaris image runs the bare-metal Qwen3.5 engine after M3b passes. On the RX 580 it answers its smoke prompt with Qwen3.5-0.8B Q8_0 (unsloth GGUF) at **35 tok/s**, with a 64K FP16 KV cache. The first answer was coherent and ended at the end-of-text token.
+
+Engine side (`baremetal/qwen35`, `GPU_ISA=gfx803`, NASM define `GPU_GFX803`):
+- `tools/gfx803_engine_kernels.py` writes `kernels_gfx803.asm` in place of the SASS `kernels.o`.
+  - It places the gfx803 blob between `sass_begin` and `sass_end`, with one label per ported kernel.
+  - Every other `k_*` symbol the engine declares extern gets a 1-byte stub. Launching one stops the engine with `gfx803: kernel not ported: <name>`.
+  - It also writes `g803_ktab` (offset, RSRC, LDS and block size per kernel).
+- `kernels/gfx803/host_device_gfx803.asm` replaces `host_device.asm` and keeps its symbols and graph API.
+  - `launch_ex` copies `args` into a 256-byte kernarg slot and calls `fill_launch` into a host IB. It then appends `EVENT_WRITE CS_PARTIAL_FLUSH` and `ACQUIRE_MEM (TCL1 | SH_KCACHE)`, 48 dwords per op.
+  - `flush_graph` and `bake_decode_pool` upload the kargs and IB to a pool in BAR-visible VRAM. Submits go through `ENV_GPU_SUBMIT` and are synchronous.
+- `host_graph.asm`, under `GPU_GFX803`:
+  - `forward` with `batch > 1` loops over single tokens.
+  - Decode attention always takes the vector path.
+  - The engine runs with `use_imma = 0`.
+
+EFI side (`drivers/amd_polaris10/polaris_qwen35.inc`):
+- Before `ExitBootServices` it allocates the 32 MiB engine arena and reads `\EFI\llmasm\QWEN35.GGUF` from the boot volume.
+- After M3b it maps the VRAM BAR at its MC address (`0xF400000000`). One VA is then both the CPU and the GPU pointer for BAR-visible VRAM.
+- It fills the `bm_env` table with the Polaris HAL and calls the engine at `0x400000`.
+- Allocator flags: `16` gives BAR VRAM, `2` gives the sysmem pool, and anything else gives VRAM past the BAR (weights, KV, activations).
+- The NVIDIA GSP-RM temperature and P-state queries in the HUD do nothing on Polaris.
+
+Build the engine with `make -C baremetal/qwen35 GPU_ISA=gfx803`, then the EFI with `-DGPU_TARGET_POLARIS -DQWEN35_ENGINE`.
 
 ## Build and boot (Linux host)
 
@@ -221,5 +243,8 @@ M2 RELEASE_MEM fence signaled rptr=...
 ## Next milestones
 
 - **Optional**: a snooped GART (finding 8) for cached CPU access to the pool, and a larger pool or 64-bit `AllocatePages` placement for model staging.
-- **M3c**: run the qwen35 engine's decode graph on the card. A `launch_ex` adapter copies `args` into a kernarg slot and emits `fill_launch` into one IB, with a barrier (`CS_PARTIAL_FLUSH` + `ACQUIRE_MEM`) between dependent dispatches. It runs with `use_imma = 0`.
-- **M3d**: end-to-end token generation, then prefill (`batch > 1` kernels) and speed work (DPP reductions, wider loads).
+- **M3d**:
+  - Polaris text in the HUD (it still names the RTX 3090).
+  - Batched prefill kernels.
+  - Striped attention for positions at 1024 or more.
+  - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
