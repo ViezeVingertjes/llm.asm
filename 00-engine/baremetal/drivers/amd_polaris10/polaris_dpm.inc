@@ -290,6 +290,23 @@ pol_m4_clocks:
 ; ----------------------------------------------------------------------------
 ; pol_run_m4 -> eax = 1 when DPM runs at the top levels, 0 otherwise
 ; ----------------------------------------------------------------------------
+; DPM board descriptor (polaris_dpm_b<bus><devfn>.inc, one per card)
+POL_DB_BUS      equ 0
+POL_DB_DEVFN    equ 4
+POL_DB_DIGEST   equ 8
+POL_DB_SOFT     equ 12
+POL_DB_TABLE    equ 16
+POL_DB_SCLK     equ 20
+POL_DB_MCLK     equ 24
+POL_DB_DROOP    equ 28
+POL_DB_CKS_OFF  equ 32
+POL_DB_AVFS_ON  equ 36
+POL_DB_TDP      equ 40
+POL_DB_IX       equ 44
+POL_DB_DIDT     equ 48
+POL_DB_REGIONS  equ 52
+POL_DB_NEXT     equ 56
+
 pol_run_m4:
     push rbx
     push r12
@@ -306,23 +323,35 @@ pol_run_m4:
 %endif
     lea rdi,[k_pol_m4_steps]
     call puts
-    ; 1. the captured card (fused voltages are per chip), same SMC image
-    mov rax,[gpu_pci_record]
-    cmp byte [rax+1],POL_DPM_PCI_BUS
-    jne .mismatch
-    cmp byte [rax],POL_DPM_PCI_DEVFN
-    jne .mismatch
+    ; 1. this card's capture (fused voltages are per chip), same SMC image
+    mov rax,[pol_pci_rec]
+    movzx ecx,byte [rax+1]              ; bus
+    movzx edx,byte [rax]                ; devfn
+    lea rbx,[pol_dpm_boards]
+.board:
+    cmp dword [rbx+POL_DB_BUS],-1
+    je .mismatch
+    cmp [rbx+POL_DB_BUS],ecx
+    jne .board_next
+    cmp [rbx+POL_DB_DEVFN],edx
+    je .board_found
+.board_next:
+    mov eax,[rbx+POL_DB_NEXT]
+    add rbx,rax
+    jmp .board
+.board_found:
+    mov [pol_dpm_brd],rbx
     mov edi,0x20000
     call pol_smc_rd
-    cmp eax,POL_DPM_FW_DIGEST0
+    cmp eax,[rbx+POL_DB_DIGEST]
     jne .mismatch
     mov edi,SMU_HDR_SOFT_REGS
     call pol_smc_rd
-    cmp eax,POL_DPM_SOFT_REGS
+    cmp eax,[rbx+POL_DB_SOFT]
     jne .mismatch
     mov edi,SMU_HDR_DPM_TABLE
     call pol_smc_rd
-    cmp eax,POL_DPM_TABLE
+    cmp eax,[rbx+POL_DB_TABLE]
     jne .mismatch
 
     ; 2a. ACPI power management + voltage control
@@ -346,7 +375,9 @@ pol_run_m4:
     mov esi,SCLK_RESET_BUSY_CNT
     xor edx,edx
     call pol_smc_setbit
-    lea rbx,[pol_dpm_ix_regs]
+    mov rbx,[pol_dpm_brd]
+    mov eax,[rbx+POL_DB_IX]
+    add rbx,rax
     mov r13b,'a'
 .ix:
     mov edi,[rbx]
@@ -383,7 +414,9 @@ pol_run_m4:
     PWR mmMC_ARB_CG,eax
 %endif
     ; 2d. SRAM tables (VFT, arb timings, DPM, fan, soft registers, fuses)
-    lea rbx,[pol_dpm_regions]
+    mov rbx,[pol_dpm_brd]
+    mov eax,[rbx+POL_DB_REGIONS]
+    add rbx,rax
     mov r13b,'A'
 .region:
     mov edi,[rbx]
@@ -447,7 +480,9 @@ pol_run_m4:
     mov esi,SCLK_DYNAMIC_PM_EN
     mov edx,1
     call pol_smc_setbit
-    mov edi,POL_DPM_SOFT_REGS+SOFT_VOLTAGE_CHANGE_TIMEOUT
+    mov rdi,[pol_dpm_brd]
+    mov edi,[rdi+POL_DB_SOFT]
+    add edi,SOFT_VOLTAGE_CHANGE_TIMEOUT
     mov esi,0x1000
     call pol_smc_wr
     mov edi,PPSMC_MSG_DPM_Enable
@@ -513,7 +548,9 @@ pol_run_m4:
     cmp ecx,POL_NUM_SE
     jb .cac_se
     PWR mmGRBM_GFX_INDEX,GRBM_GFX_INDEX_BROADCAST
-    lea rbx,[pol_dpm_didt]
+    mov rbx,[pol_dpm_brd]
+    mov eax,[rbx+POL_DB_DIDT]
+    add rbx,rax
 .didt:
     mov eax,[rbx]
     cmp eax,-1
@@ -540,7 +577,9 @@ pol_run_m4:
     mov esi,POL_M4_PWR_LIMIT_W << 8
     call pol_m4_msg
     mov edi,PPSMC_MSG_OverDriveSetTargetTdp
-    mov esi,POL_DPM_TDP_W << 8
+    mov rsi,[pol_dpm_brd]
+    mov esi,[rsi+POL_DB_TDP]
+    shl esi,8
     call pol_m4_msg
 %endif
     ; 2g. thermal: SMC fan control from the captured fan table
@@ -551,12 +590,14 @@ pol_run_m4:
     ; 2h. AVFS, between the thermal alert and the fan table as in
     ;     smu7_start_thermal_controller
     mov edi,PPSMC_MSG_SetGBDroopSettings
-    mov esi,POL_DPM_AVFS_DROOP
+    mov rsi,[pol_dpm_brd]
+    mov esi,[rsi+POL_DB_DROOP]
     call pol_m4_msg
     mov edi,PPSMC_MSG_EnableAvfs
     xor esi,esi
     call pol_m4_msg
-    mov eax,POL_DPM_AVFS_CKS_OFF        ; an equ from the capture
+    mov rax,[pol_dpm_brd]
+    mov eax,[rax+POL_DB_CKS_OFF]
     test eax,eax
     jz .avfs_done
     mov edi,PPSMC_MSG_ApplyAvfsCksOffVoltage
@@ -615,7 +656,8 @@ pol_run_m4:
     call pol_delay_ms
     call pol_m4_level
     inc r13d
-    cmp r13d,POL_DPM_SCLK_LEVELS
+    mov rax,[pol_dpm_brd]
+    cmp r13d,[rax+POL_DB_SCLK]
     jb .ramp
 .ramp_end:
     call nl
@@ -656,7 +698,8 @@ pol_run_m4:
     div ecx
     call print_dec
     inc r13d
-    cmp r13d,POL_DPM_MCLK_LEVELS
+    mov rax,[pol_dpm_brd]
+    cmp r13d,[rax+POL_DB_MCLK]
     jb .mramp
 .mramp_end:
     call nl

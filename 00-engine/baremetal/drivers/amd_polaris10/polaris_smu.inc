@@ -227,10 +227,11 @@ pol_smc_upload:
 pol_smc_pick:
     test edi,SMU_FIRMWARE_SMU_SEL
     jz .sk
-    mov eax,[gpu_pci_id]
+    mov rax,[pol_pci_rec]               ; this card's id and revision
+    mov eax,[rax+4]
     shr eax,16                          ; device id
     xor ecx,ecx
-    mov rdx,[gpu_ecam]
+    mov rdx,[pol_ecam]
     test rdx,rdx
     jz .have_rev
     movzx ecx,byte [rdx+8]              ; revision id

@@ -244,6 +244,7 @@ entry:
     call report_pci
 %ifdef GPU_TARGET_POLARIS
     call pol_fixup_bar_lengths
+    call pol_post_all                   ; firmware POST for every RX 580
     ; Coherent CPU+GPU sysmem pool (identity-mapped WB, GPU VA == PA via AGP)
     xor edi,edi                         ; AllocateAnyPages
     mov esi,2                           ; EfiLoaderData

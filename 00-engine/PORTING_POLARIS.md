@@ -248,20 +248,38 @@ M2 RELEASE_MEM fence signaled rptr=...
   - The GEMVs read ~30 GB/s because the card runs at its VBIOS boot clocks: **sclk 300 MHz, mclk 300 MHz** (~38 GB/s peak). Linux scales to 1411 and 2000 MHz.
 - **M4**: SMU DPM, so the card runs at its rated clocks. Building the DPM tables needs the VBIOS powerplay table and AtomBIOS command tables, so this uses state captured from Linux instead.
   - `tools/polaris_dpm_capture.py` runs on Linux with amdgpu loaded. It reads the SMC SRAM tables the driver uploaded (VFT, MC arb timings, DPM table from `SystemFlags`, fan table, driver soft registers, PM fuses) and the power registers, and writes `polaris_dpm_board.inc`.
-  - The tables hold per-chip fused voltages. The two RX 580s in the test box differ, so M4 checks the PCI address, the SMC image digest and the table addresses before it uses the capture.
+  - The tables hold per-chip fused voltages. The two RX 580s in the test box differ, so each card has its own capture: M4 picks the one for the card's PCI address and checks the SMC image digest and the table addresses before it uses it.
   - `polaris_dpm.inc` (`pol_run_m4`, between M2c and M3) replays `smu7_enable_dpm_tasks` without ULV, deep sleep, DIDT, CAC and power containment. Then it raises SCLK **one level at a time**. Jumping straight from the boot clock to the top level hung the card; stepping lets VDDC follow.
   - Result with SCLK only: 1409 MHz, VDDC 1150 mV, 42 °C. M3a/M3b pass at that clock. The small kernels got 2-4x faster; the GEMVs did not, since the memory is still at its boot clock. Total: 37.5 tok/s.
   - With MCLK (`POL_M4_MCLK=1`, the default): arb F0 -> F1, `MCLKDPM_Enable`, then MCLK raised one level at a time (300 -> 1000 -> 2000 MHz). The GOP scanout survives the switches.
   - Result: **sclk 1411 MHz, mclk 2000 MHz**, 49 °C. M3a/M3b pass. Qwen3.5-0.8B decodes at **204 tok/s** (peak 210), up from 35. One token takes 4.6 ms. The Q8 GEMVs read at ~190-200 GB/s, ~75-80% of the 256 GB/s peak.
-- **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs the batched graph in chunks of up to 15 tokens; at 16 and above the graph asks for the HMMA/prefill kernels, which are not ported.
+- **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs up to 512 tokens (`CHUNK`) in one batched graph: on gfx803 `host_graph.asm` sets `PF_BATCH_MIN` out of reach, so the graph never takes the NVIDIA prefill branches (HMMA/IMMA GEMMs, chunked DeltaNet, flash attention) and keeps the batched GEMVs, per-token DeltaNet and vector attention, which take any batch. From 64 tokens the Q8 GEMVs become the `k_gemm_q8_g8` GEMM (below).
   - The 128 threads of a workgroup load the x tile of the token group (8 tokens × 256 floats) in the same batch as the weights and share it through LDS, so each 256-column step waits on memory once.
-  - A 23-token prompt prefills in 22 ms (~1045 tok/s), and a 15-token chunk's kernels take 15.1 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
+  - A 23-token prompt prefills in 15 ms (~1500 tok/s), and a 15-token chunk's kernels take 11.7 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
   - The two `_bt` GEMVs are bound by LDS reads and occupancy, not by weight reads:
     - Groups of 16 tokens read the weights only once per chunk, yet measured slower (19.7 ms against 18.5 ms for both kernels).
     - Register blocking: in `k_gemv_q8_1w_bt` each 32-lane half computes two consecutive rows. Every x value read from LDS feeds two rows, and a workgroup's x tile serves 8 rows (grid `(M + 7) / 8`; `launch_ex` halves the grid). 84 VGPRs, still 3 waves per SIMD. The kernel went from 14.3 to 10.4 ms per chunk, and the 23-token prefill from 30 to 24 ms.
     - The same for `k_gemv_q8_swiglu_1w_bt` (gate and up weights for two rows) needs 124 VGPRs, so 2 waves per SIMD. It measured slightly slower (4.23 against 4.09 ms), and still slower with the software pipeline (3.94 against 3.83 ms), so swiglu keeps one row per half. Three waves per SIMD (84 VGPRs) cannot fit two rows: the accumulators (2 rows x gate/up x 8 tokens) take 32, the x tile staging 16 and the in-flight raw weights 16 before any dequantised weights. That would need x loaded straight into LDS (LDS DMA) or 4-token groups.
     - Split K (tried, not kept): `k_gemv_q8_1w_bt` split K over grid y (2, 4 or 8 workgroups per row block). Each wrote its partial sums to VRAM and counted itself in with an atomic; the last one added the partials. It was correct, but no faster: 10.39 ms (up to 4 splits) and 10.48 ms (up to 8) against 10.37 ms unsplit. The first version, where the last workgroup added the partials one load at a time, was slower (13.8 ms). Few workgroups are not the limit for the 1024-row matrices.
     - Software pipelining (kept, both kernels): once a step's weights are dequantised and its x tile is in LDS, the staging registers are free, so the next step's loads go out before this step's math, at no VGPR cost. `k_gemv_q8_1w_bt` 10.4 -> 9.6 ms, swiglu 4.08 -> 3.83 ms per chunk; the 23-token prefill 24 -> 22 ms.
+    - x straight into LDS (kept, both kernels): the x tile goes from memory to LDS with `buffer_load_dword ... lds` (gfx8 LDS DMA: LDS address = M0 + offset + lane * 4). Wave w loads tokens 4w .. 4w + 3, 256 bytes per instruction, with the token's x offset in `soffset` and its LDS row in M0 (set back to -1 for the `ds_read`s). The 16 tile staging VGPRs are gone. With one LDS buffer, the next tile is loaded after a step's math, once every wave is past a barrier; the next weights still go out before the math.
+      - `k_gemv_q8_swiglu_1w_bt`: 80 -> 64 VGPRs (4 waves per SIMD), 3.83 -> 3.20 ms per chunk.
+      - `k_gemv_q8_1w_bt`: 84 -> 68 VGPRs gave 9.6 -> 9.30 ms. The row register is only needed for the stores, so it is recomputed there and v2-v5 hold the second row's raw weights: 64 VGPRs (4 waves per SIMD), 8.61 ms.
+      - The 23-token prefill 22 -> 20 ms; decode unchanged (203.9 tok/s).
+    - One 8-token group per workgroup row (kept, both kernels): grid y = (T + 7) / 8 instead of one workgroup looping over the groups. Each group reads the weights anyway, so this costs no extra reads and gives T / 8 times the workgroups. 15-token chunk 13.6 -> 11.7 ms; the Q8 GEMVs with M = 16 (DeltaNet, 2 workgroups before) went from 14.7 to 0.7 ms at 256 tokens.
+- **Prefill GEMM** (`k_gemm_q8_g8`, from 64 tokens, M % 64 == 0): one workgroup computes 64 rows x 64 tokens.
+  - Per 16-column step it dequantises the weight tile and copies the x tile to LDS, k-major. Each thread owns 8 rows x 4 tokens (32 accumulators): per k, 3 `ds_read_b128` (8 weights, 4 x values) feed 32 FMAs, against 2 FMAs per float in the GEMVs. The next k's operands are read during this k's FMAs, and the next step's global loads go out before the step's math.
+  - K split inside the workgroup (kept): 256 threads in two halves, each taking every other Q8_0 block with its own LDS tiles; at the end half 1 hands its sums to half 0 through LDS. With 128 threads a 64-token prefill had only M / 64 workgroups (16 for M = 1024), under one wave per SIMD; the halves double the waves without more workgroups. 256 tokens 127.5 -> 103.4 ms per chunk.
+  - Swiglu runs as two passes: gate into y, then up with flags bit2, `y = silu(y) * up`. `launch_ex` picks the GEMM from `g8_gemm_min` tokens (64; `/gemm` cycles 64, 16, never) when M % 64 == 0, else the batched GEMVs. Three testpack cases cover T = 70 (two token tiles, residual + sigmoid), 16, and 40 (swiglu pass).
+  - Measured (`/profb64`, `/profb256`: one 64- or 256-token chunk, op by op):
+
+    | Prefill | Batched GEMVs | GEMM, 128 threads | GEMM, K split |
+    |---|---|---|---|
+    | 64 tokens | 40.0 ms | 49.0 ms | 40.9 ms |
+    | 256 tokens | 144.6 ms | 127.5 ms | 103.4 ms |
+    | 377-token prompt (HTTP, 1 output token) | 0.227 s | 0.183 s | 0.157 s |
+
+    The 377-token prompt took 0.308 s in chunks of 15 before; it now runs at ~2400 tok/s with the same output. At 64 tokens the two paths tie, hence the threshold. The GEMM reaches about half of the FP32 peak; the per-token DeltaNet recurrence (13 ms per 256 tokens) is now the next largest op.
   - `/profb` profiles one batched chunk op by op.
 - **M4 pacing**:
   - The bring-up pauses (5 s at start, 300 ms before each SMC message, 800 ms per clock level) now sit behind `-DPOL_M4_DEBUG`.
@@ -309,7 +327,30 @@ M2 RELEASE_MEM fence signaled rptr=...
   - No `PerformBtc`: Linux leaves `avfs_btc_param` at 0 on Polaris, so it never sends it.
   - Result: M4 reads `FEATURE_STATUS.AVS_ON` = 1 (printed as `avfs=`). Levels 3–6 run 100–175 mV lower (level 4: 1006 against 1181 mV), and level 7 runs at 1162 mV (1150 without; Linux 1193). M3a/M3b pass, decode stays at 203.8 tok/s, and `/prof` is unchanged (4.6 ms per token).
   - AVFS's power saving is not measured yet (`pkg_w` with and without it, under load).
+- **Several RX 580s** (first step towards models larger than one card):
+  - The board firmware runs the AMD GOP on the boot VGA card only. On the second card the GOP's `DriverBinding.Supported` succeeds but `Start` returns `EFI_UNSUPPORTED`, with or without a monitor, so its memory stays untrained (`CONFIG_MEMSIZE` = 0; Linux logs "GPU posting now...").
+  - `polaris_post.inc` runs before `ExitBootServices`. For every 1002:67DF card with `CONFIG_MEMSIZE` = 0, it runs the card's own VBIOS `ASIC_Init` table through an AtomBIOS interpreter, as amdgpu does. It reads the ROM from `PciIo.RomImage`.
+  - The interpreter (`polaris_atom.inc`, ~1200 lines) is a port of Linux's `atom.c`, kept line for line with its Python twin `tools/atombios.py`.
+    - Dry mode fakes the register reads and hashes every write. A Linux harness that includes the `.inc` as is gives the same op, read and write counts and hash as the Python port on `ASIC_Init` and on all 81 command tables of the ROM. The bare-metal dry run prints that hash too.
+    - On the card: 52674 ops, 1499 register writes, 182 table calls. `CONFIG_MEMSIZE` goes 0 -> 8192 MiB.
+    - Each step also goes to the non-volatile variable `LlmPost`, readable from Linux after a hang.
+  - Driver state per card: the block from `pol_dev_begin` to `pol_dev_end` (MMIO and BARs, CP/SDMA rings, SMU, VRAM allocator, PM4 buffers) is swapped with the card's slot by `pol_dev_select` (`POL_MAX_DEV` = 4). The code that uses it is unchanged.
+    - The sysmem pool (every card's AGP aperture maps the same pages) and the HAL vtable are shared.
+    - The SMC image choice and the DPM check use the card's own PCI record and config space.
+  - `gpu_probe` runs M2, M2b, M2c, M4, M3a and M3b on every card, then starts the engine on card 0.
+  - DPM captures are one descriptor per card, `polaris_dpm_b<bus><devfn>.inc`, listed in `polaris_dpm_board.inc`. M4 picks the descriptor whose PCI address matches the card it brings up. To add a card, capture it once from Linux and add one line to that list.
+  - Result, two RX 580s:
+
+    | | Card 1 (bus 1) | Card 2 (bus 2) |
+    |---|---|---|
+    | POSTed by | firmware GOP | AtomBIOS interpreter |
+    | M2, M2b, M2c, M3a, M3b | PASS | PASS |
+    | DPM levels 0-7 (MHz) | 195 ... 900 | 356 ... 946 |
+    | Forced top clocks | 1288 / 2000 MHz | 1411 / 2000 MHz |
+    | SMC power at top | 75 W | 91 W |
+
+    The engine still runs on card 0 (204 tok/s).
 - Still to do:
-  - Faster batched GEMVs: x loaded straight into LDS (LDS DMA) to free the tile staging VGPRs.
-  - Prompts of 16 tokens or more in one graph, which needs the HMMA/prefill kernels.
+  - Engine across cards: per-card weights, KV and DeltaNet state; layers split across cards, with the hidden state passed through the shared sysmem pool. A loader that streams a model too big for host RAM from disk.
+  - Prefill: a chunked DeltaNet recurrence and flash attention for long prompts.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
