@@ -18,3 +18,4 @@ checkpoints/
 .venv/
 __pycache__/
 *.log
+00-engine/baremetal/drivers/amd_polaris10/boards/

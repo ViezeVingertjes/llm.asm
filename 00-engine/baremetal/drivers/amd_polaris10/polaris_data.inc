@@ -232,7 +232,10 @@ pol_h_buf:      dq 0
 pol_pciio:      dq 0
 pol_post_loc:   dq 0, 0, 0, 0
 pol_post_tmp:   dd 0
+pol_rom_n:      dd 0
+pol_rom_ids:    times POL_MAX_DEV+1 dq 0  ; bus << 8 | devfn, VBIOS FNV-1a (0 ends)
 k_pol_post_bus:    db `POST RX 580 bus=`,0
+k_pol_post_rom: db ` vbios=`,0
 k_pol_post_before: db ` memsize=`,0
 k_pol_post_dry:    db ` | atom dry=`,0
 k_pol_post_real:   db ` | atom real=`,0
@@ -279,7 +282,7 @@ k_pol_m4_steps: db `M4 steps 1-3 regs a-n tables A-F: `,0
 k_pol_m4_ramp: db `M4 sclk level:MHz/plane1 mV/plane2 mV`,0
 k_pol_m4_mramp: db `M4 mclk level:MHz`,0
 k_pol_m4_msgs: db `M4 SMC msgs (id:resp)`,0
-k_pol_m4_mismatch: db `M4 PCI address, SMC image or table addresses differ from polaris_dpm_board.inc: DPM skipped`,0
+k_pol_m4_mismatch: db `M4 no local DPM capture matches this card (polaris_dpm_board.inc): boot clocks`,0
 k_pol_m3_oom:  db `M3 out of HAL memory`,0
 k_pol_m3_pass: db `*** M3a PASS: 5 gfx803 decode kernels match the CPU reference on Polaris ***`,0
 k_pol_wbr:     db `rptr_report=`,0

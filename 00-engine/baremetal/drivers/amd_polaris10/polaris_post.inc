@@ -111,6 +111,7 @@ pol_post_all:
     pol_post_say k_pol_post_bus
     mov rax,[pol_post_loc+8]
     call hex
+    call .rom_hash                      ; DPM captures name the VBIOS they came from
     mov rdi,r14                         ; decode memory + bus master
     mov esi,PCIIO_ATTR_ENABLE
     mov edx,PCIIO_ATTR_MEM_BM
@@ -201,6 +202,58 @@ pol_post_all:
     pol_post_say k_pol_post_hash
     mov eax,[atom_hash]
     call hex
+    ret
+
+; FNV-1a over the VBIOS identity strings (as amdgpu's atom_get_vbios_pn
+; finds them: [0x2f] strings from u16 [0x6e]: AMD part number, chip, bus,
+; memory), terminators included. The part number names the board model and
+; VBIOS release; the legacy POST patches other bytes of the boot card's
+; image, never these. Kept per PCI address in pol_rom_ids and printed.
+.rom_hash:
+    mov rsi,[r14+PCIIO_ROM_IMAGE]
+    test rsi,rsi
+    jz .rh_out
+    mov r8,[r14+PCIIO_ROM_SIZE]
+    cmp r8,0x100
+    jb .rh_out
+    cmp word [rsi],0xaa55
+    jne .rh_out
+    movzx r9d,byte [rsi+0x2f]           ; strings
+    movzx ecx,word [rsi+0x6e]           ; first string
+    mov eax,0x811c9dc5
+.rh_b:
+    test r9d,r9d
+    jz .rh_done
+    cmp rcx,r8
+    jae .rh_done
+    movzx edx,byte [rsi+rcx]
+    xor eax,edx
+    imul eax,eax,16777619
+    inc rcx
+    test edx,edx
+    jnz .rh_b
+    dec r9d
+    jmp .rh_b
+.rh_done:
+    mov ecx,[pol_rom_n]
+    cmp ecx,POL_MAX_DEV
+    jae .rh_print
+    lea rdx,[pol_rom_ids]
+    mov r8d,[pol_post_loc+8]            ; bus
+    shl r8d,8
+    mov r9d,[pol_post_loc+16]           ; device
+    shl r9d,3
+    or r9d,[pol_post_loc+24]            ; function
+    or r8d,r9d
+    mov [rdx+rcx*8],r8d
+    mov [rdx+rcx*8+4],eax
+    inc dword [pol_rom_n]
+.rh_print:
+    push rax
+    pol_post_say k_pol_post_rom
+    pop rax
+    call hex
+.rh_out:
     ret
 
 ; config dword at edx (r14 = PciIo) -> eax

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Capture the Polaris SMU DPM state that Linux amdgpu built, for bare metal.
 
-    sudo python3 tools/polaris_dpm_capture.py 0000:01:00.0 polaris_dpm_b0100.inc
+    sudo python3 tools/polaris_dpm_capture.py 0000:01:00.0         baremetal/drivers/amd_polaris10/boards/b0100.inc [sclk-levels]
 
 Run on Linux with amdgpu driving the card (debugfs mounted). It reads, through
 /sys/kernel/debug/dri/<pci>/amdgpu_regs_smc and amdgpu_regs:
@@ -18,11 +18,17 @@ Run on Linux with amdgpu driving the card (debugfs mounted). It reads, through
   - for PowerTune: the DIDT registers smu7_enable_didt_config left (SQ, DB,
     TD, TCP control, stall, tuning and weights) and the VBIOS PowerTune
     table's TDP (smu7_power_control_set_level);
-  - the highest SCLK/MCLK DPM level from sysfs.
-The output is one board descriptor, polaris_dpm_b<bus><devfn>.inc, listed in
-drivers/amd_polaris10/polaris_dpm_board.inc. The tables hold this chip's
-fused voltages: they are only valid for the card at that PCI address, so
-capture every card; M4 picks the descriptor matching the card it brings up.
+  - the highest SCLK/MCLK DPM level from sysfs;
+  - the PCI subsystem ids and an FNV-1a hash of the VBIOS identity strings
+    (AMD part number, chip, bus, memory: atom_get_vbios_pn's), which M4
+    also checks, so a capture is never used on another board model or VBIOS.
+The optional sclk-levels limits the SCLK DPM levels M4 ramps through (for a
+card that is not stable at its top level); default all of them.
+The output is one board descriptor. The tables hold this chip's fused
+voltages: they are only valid on this machine, for the card at that PCI
+address. Captures stay local: list them in the git-ignored
+drivers/amd_polaris10/boards/local.inc and build with -DPOL_DPM_LOCAL (see
+polaris_dpm_board.inc).
 """
 import glob
 import os
@@ -90,9 +96,9 @@ IX_REGS = [
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         sys.exit(__doc__)
-    pci, out = sys.argv[1:]
+    pci, out = sys.argv[1:3]
     dbg = f"/sys/kernel/debug/dri/{pci}"
     smc = os.open(f"{dbg}/amdgpu_regs_smc", os.O_RDONLY)
 
@@ -124,6 +130,16 @@ def main():
     didt = os.open(f"{dbg}/amdgpu_regs_didt", os.O_RDONLY)
     didt_vals = [(i, struct.unpack("<I", os.pread(didt, 4, i * 4))[0]) for i in DIDT_REGS]
 
+    sclk_max = int(sys.argv[3]) if len(sys.argv) == 4 else sclk
+    subsys = (int(open(f"{card}/subsystem_device").read(), 16) << 16
+              | int(open(f"{card}/subsystem_vendor").read(), 16))
+    vb = open(f"{dbg}/amdgpu_vbios", "rb").read()
+    romhash = 0x811c9dc5                # FNV-1a, as pol_post_all hashes it:
+    p, left = struct.unpack_from("<H", vb, 0x6e)[0], vb[0x2f]
+    while left and p < len(vb):         # the [0x2f] strings from u16 [0x6e]
+        romhash = ((romhash ^ vb[p]) * 16777619) & 0xffffffff
+        left -= vb[p] == 0
+        p += 1
     bus = int(pci.split(':')[1], 16)
     devfn = int(pci.split(':')[2].split('.')[0], 16) * 8 + int(pci.split('.')[1])
     n = f"pol_dpm_b{bus:02x}{devfn:02x}"
@@ -138,6 +154,7 @@ def main():
          f"    dd {tdp}  ; VBIOS PowerTune usTDP (W)",
          f"    dd {n}_ix - {n}, {n}_didt - {n}, {n}_regions - {n}",
          f"    dd {n}_end - {n}",
+         f"    dd {subsys:#010x}, {romhash:#010x}, {sclk_max}  ; PCI subsystem, VBIOS FNV-1a, SCLK levels M4 may use",
          f"{n}_ix:                       ; SMC address, value"]
     for name, a in IX_REGS:
         o.append(f"    dd {a:#010x}, {rd(a):#010x}  ; {name}")
