@@ -34,6 +34,12 @@
 %define PPSMC_MSG_PkgPwrSetLimit        0x187
 %define PPSMC_MSG_GetCurrPkgPwr         0x282
 %define PPSMC_MSG_OverDriveSetTargetTdp 0x188
+%define PPSMC_MSG_EnableClockGatingFeature 0x260
+%define mmRLC_CGTT_MGCG_OVERRIDE        0xec48
+%define mmRLC_CGCG_CGLS_CTRL_3D         0xec9d
+%define mmCP_MEM_SLP_CNTL               0x3079
+%define mmRLC_MEM_SLP_CNTL              0xec06
+%define mmHDP_MEM_POWER_LS              0x0bd4
 %define PPSMC_MSG_Didt_Block_Function   0x301
 ; Didt_Block_Function argument (smu7_enable_didt): SQ, TCP, TD and DB on,
 ; with DIDTBlock_Info = SQ_IR | TCP_IR | TD_PCC
@@ -61,9 +67,13 @@
 ; counter setup, the DIDT registers captured from Linux, Didt_Block_Function,
 ; CAC, TDC limit, package power limit and the VBIOS target TDP. Its package
 ; power estimate is calibrated: against Linux at the same forced top clocks
-; it reads 40 W more (96 against 56 W), and a wall meter shows 39 W more
-; (160 against 121 W). The extra power is real; bare metal has no clock
-; gating yet. Decode speed is the same (203.8 tok/s).
+; it read 40 W more (96 against 56 W) and a wall meter showed 39 W more
+; (160 against 121 W) while bare metal had no clock gating. Decode speed is
+; the same (203.8 tok/s).
+; Clock gating is on by default too (-DPOL_M4_NO_CG turns it off): the SMC
+; runs it on Polaris, one EnableClockGatingFeature per feature Linux turns
+; on. The CG registers then match Linux, the estimate at the forced top
+; clocks drops to 55 W and the wall to 109.6 W (from 160 W).
 ; (API_GetSclkFrequency is an average: with POL_M4_SETTLE_MS 20 it reads
 ; below each level, ~1280 MHz at the top, with or without PowerTune.)
 ; package power limit in W (Linux amdgpu power1_cap on this board: 175 W)
@@ -557,6 +567,23 @@ pol_run_m4:
     mov edi,PPSMC_StartFanControl
     mov esi,FAN_CONTROL_TABLE
     call pol_m4_msg
+%ifndef POL_M4_NO_CG
+    ; 2i. clock gating, which Polaris hands to the SMC
+    ;     (smu7_update_clock_gatings): one EnableClockGatingFeature per
+    ;     feature Linux turns on for Polaris10 (vi.c cg_flags), in the order
+    ;     of vi_common_set_clockgating_state_by_smu, then
+    ;     gfx_v8_0_polaris_update_gfx_clock_gating
+    lea rbx,[k_pol_cg_masks]
+.cg:
+    mov esi,[rbx]
+    test esi,esi
+    jz .cg_done
+    mov edi,PPSMC_MSG_EnableClockGatingFeature
+    call pol_m4_msg
+    add rbx,4
+    jmp .cg
+.cg_done:
+%endif
     call nl
     ; 3. SCLK: one level at a time up to the top, printing what the SMC
     ;    reports (MHz) and the SVI2 plane voltages (mV) at each step
@@ -641,6 +668,17 @@ pol_run_m4:
     call puts
     call pol_m4_clocks
     mov byte [pol_smc_dpm],1            ; pol_read_pkg_w may message the SMC
+    ; clock gating state (Linux on this board: ffffffe0 0001003f 0001003f
+    ; 00020201 00020201 00000903)
+    lea rdi,[k_pol_m4_cg]
+    call puts
+    PSHOW k_pol_cg_mgcg,mmRLC_CGTT_MGCG_OVERRIDE
+    PSHOW k_pol_cg_cgcg,mmRLC_CGCG_CGLS_CTRL
+    PSHOW k_pol_cg_3d,mmRLC_CGCG_CGLS_CTRL_3D
+    PSHOW k_pol_cg_cp,mmCP_MEM_SLP_CNTL
+    PSHOW k_pol_cg_rlc,mmRLC_MEM_SLP_CNTL
+    PSHOW k_pol_cg_hdp,mmHDP_MEM_POWER_LS
+    call nl
     xor eax,eax
     cmp dword [pol_m4_bad],0
     sete al

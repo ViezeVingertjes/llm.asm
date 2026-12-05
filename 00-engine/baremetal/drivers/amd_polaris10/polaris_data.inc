@@ -222,6 +222,21 @@ k_pol_m4_mclk: db ` mclk(MHz)=`,0
 k_pol_m4_temp: db ` temp(C)=`,0
 k_pol_m4_pwr: db ` pkg(W)=`,0
 k_pol_m4_avs: db ` avfs=`,0
+k_pol_m4_cg:   db `M4 clock gating:`,0
+k_pol_cg_mgcg: db ` MGCG_OVERRIDE=`,0
+k_pol_cg_cgcg: db ` CGCG_CGLS=`,0
+k_pol_cg_3d:   db ` CGCG_CGLS_3D=`,0
+k_pol_cg_cp:   db ` CP_MEM_SLP=`,0
+k_pol_cg_rlc:  db ` RLC_MEM_SLP=`,0
+k_pol_cg_hdp:  db ` HDP_MEM_LS=`,0
+; EnableClockGatingFeature masks (smu74.h), 0-ended: MC MGCG/LS, SDMA
+; MGCG/LS, HDP MGCG/LS, BIF LS/MGCG, DRM LS, ROM; then GFX CGCG, CGLS,
+; 3D CG, 3D LS, MGCG (CPF | RLC | others), RLC LS, CP LS
+k_pol_cg_masks:
+    dd 0x4, 0x8, 0x10, 0x20, 0x80, 0x100, 0x1, 0x400, 0x200, 0x2
+    dd 0x00010000, 0x00020000, 0x00200000, 0x00400000, 0x001c0000
+    dd 0x00800000, 0x01000000
+    dd 0
 ; GCCACConfig_Polaris10 (smu7_powertune.c): GC_CAC_CNTL command writes, 0-ended
 k_pol_gc_cac:
     dd 0x00060013, 0x00860013, 0x01060013, 0x01860013, 0x02060013

@@ -274,7 +274,7 @@ M2 RELEASE_MEM fence signaled rptr=...
   - At ~1100 tokens: 227.5 tok/s with stripes, 184.1 tok/s with the vector kernel. Both answers are correct.
   - M3b has cases for both kernels and now takes `grid_z` (packed as `grid_y | grid_z << 16`).
   - Test commands: `/fill` adds ~1035 filler tokens to the context; `/stripes` switches between the striped and vector paths.
-- **PowerTune and AVFS (both enabled)**:
+- **PowerTune, clock gating and AVFS (all enabled)**:
   - On Linux this board caps package power at 175 W (`power1_cap`). With AVFS it runs level 7 (1411 MHz) at 1193 mV VDDGFX. Bare metal uses the DPM table's base voltage, 1150 mV.
   - PowerTune is on by default (`-DPOL_M4_NO_POWERTUNE` turns it off). After DPM starts, M4 follows Linux's `smu7_enable_didt_config`, `smu7_enable_smc_cac`, `smu7_enable_power_containment` and `smu7_power_control_set_level`:
     1. `GCCACConfig_Polaris10`: 20 command writes to `GC_CAC_CNTL` (`GC_CAC_IND_INDEX` 0x129a / `DATA` 0x129b, index 0) in each of the 4 shader engines, selected with `GRBM_GFX_INDEX`;
@@ -289,9 +289,15 @@ M2 RELEASE_MEM fence signaled rptr=...
     |---|---|---|
     | Linux, GPU idle at auto clocks | 77.5 W | 33 W |
     | Linux, forced top clocks | 121 W | 56 W |
-    | Bare metal, forced top clocks | 160 W | 96 W |
+    | Bare metal, forced top clocks, no clock gating | 160 W | 96 W |
+    | Bare metal, forced top clocks, clock gating | 109.6 W | 55 W |
 
-    Bare metal reads 40 W more than Linux in the estimate and 39 W more at the wall, so the difference is real, not an estimation error. The likely cause is clock gating (MGCG/CGCG), which Linux turns on and bare metal does not have yet.
+    Without clock gating, bare metal read 40 W more than Linux in the estimate and 39 W more at the wall, so the estimate is calibrated and the difference was real. Clock gating removed it: the estimate now matches Linux (55 against 56 W). At the wall bare metal is 11 W below Linux; the CPU side differs (Linux's other cores and its own load), so only the GPU estimate compares directly.
+  - Clock gating is on by default (`-DPOL_M4_NO_CG` turns it off). On Polaris the SMC runs it (`smu7_update_clock_gatings`). After the fan table, M4 sends one `EnableClockGatingFeature` 0x260 per feature in Linux's Polaris10 `cg_flags`, in Linux's order (17 messages, `smu74.h` masks):
+    1. `vi_common_set_clockgating_state_by_smu`: MC MGCG/LS, SDMA MGCG/LS, HDP MGCG/LS, BIF LS/MGCG, DRM LS, ROM;
+    2. `gfx_v8_0_polaris_update_gfx_clock_gating`: CGCG, CGLS, 3D CG, 3D LS, MGCG (CPF, RLC and others), RLC LS, CP LS.
+
+    M4 prints the resulting registers. All six match Linux: `RLC_CGTT_MGCG_OVERRIDE` ffffffe0, `RLC_CGCG_CGLS_CTRL` and `_3D` 0001003f, `CP_MEM_SLP_CNTL` and `RLC_MEM_SLP_CNTL` 00020201, `HDP_MEM_POWER_LS` 00000903. M2/M3a/M3b pass, decode stays at 203.7 tok/s and prefill at 22 ms: the RLC wakes the GFX clocks for each dispatch without changes to the launch path.
   - With PowerTune, M3a/M3b pass, decode stays at 203.8 tok/s and prefill at 22 ms for 23 tokens; this model never reaches the limit.
   - `API_GetSclkFrequency` returns an average. With the 20 ms settle of M4c it reads below each level (~1280 MHz at the top), with or without PowerTune. Decode confirms the clock is at full speed.
   - M4 now prints the SMC's package power estimate (`pkg(W)`).
@@ -305,6 +311,5 @@ M2 RELEASE_MEM fence signaled rptr=...
   - AVFS's power saving is not measured yet (`pkg_w` with and without it, under load).
 - Still to do:
   - Faster batched GEMVs: x loaded straight into LDS (LDS DMA) to free the tile staging VGPRs.
-  - Clock gating (MGCG/CGCG, as Linux): about 40 W at idle with the clocks at the top.
   - Prompts of 16 tokens or more in one graph, which needs the HMMA/prefill kernels.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
