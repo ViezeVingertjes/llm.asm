@@ -520,6 +520,11 @@ section .text
     FIELD AN,'attn_norm.weight'
     FIELD PN,'post_attention_norm.weight'
     FIELD QKV,'attn_qkv.weight'
+%ifdef GPU_GFX803
+%if QKV != G8_L_QKV
+%error G8_L_QKV in host_multi_gfx803.asm must match QKV
+%endif
+%endif
     FIELD Z,'attn_gate.weight'
     FIELD ALPHA,'ssm_alpha.weight'
     FIELD BETA,'ssm_beta.weight'

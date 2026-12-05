@@ -32,6 +32,10 @@
 %define G8_CTX_ROPE     6               ; rope_va's index in g8_ctx_vars
 %define ENV_GPU_SELECT  240
 %define ENV_GPU_COUNT   248
+%define ENV_VRAM_FREE_DEV 272     ; free VRAM per engine device (qwords), 0: ENV_VRAM_FREE
+G8_TL_MAX equ 64*40 + 4
+%define G8_L_QKV 16                ; host_graph.asm FIELD QKV (checked there)
+G8_CTX_RESERVE equ (260+350)<<20   ; per card past its weights: activations, DeltaNet state, slack
 
 section .rodata
 g8_m_hdr: db 'gfx803: model split over ',0
@@ -49,6 +53,11 @@ g8_ctx_vars: dq qmd_pool, dec_pool, program, stage, weights, logits, rope_va
 
 section .data
 g8_ndev: dd 1
+g8_planned: db 0
+g8_tied: db 0                       ; lm_head is the token embedding
+align 8, db 0
+g8_alloc_req: dq 0,0                ; last alloc_checked request (diagnostics)
+g8_lm_rec: times tensor_size db 0    ; lm_head when tied: the last card's copy of the embedding
 g8_cur_dev: dd 0
 
 section .bss
@@ -58,6 +67,10 @@ g8_act_off: resq G8_NACT
 g8_bounce: resq 1
 g8_w_lo: resq G8_MAXDEV
 g8_w_hi: resq G8_MAXDEV
+g8_w_bytes: resq G8_MAXDEV            ; weight bytes in each card's VRAM
+g8_tl: resq G8_TL_MAX                  ; several cards: each tensor and its card
+g8_tl_dev: resb G8_TL_MAX
+g8_tl_n: resd 1
 g8_nseg: resd 1                         ; decode graph: baked segments before the last
 g8_seg_dev: resd G8_MAXDEV
 g8_seg_cnt: resd G8_MAXDEV
@@ -225,21 +238,105 @@ g8_layer_bytes:
     jb .f
     ret
 
-; g8_range_add(edi = device, rsi = tensor or 0): widen its weight range
-g8_range_add:
+; g8_tl_add(edi = device, rsi = tensor or 0): widen its weight range
+g8_tl_add:
     test rsi,rsi
     jz .out
+    xor ecx,ecx
+.seen:
+    cmp ecx,[g8_tl_n]
+    jae .new
+    cmp [g8_tl+rcx*8],rsi
+    je .out
+    inc ecx
+    jmp .seen
+.new:
+    cmp ecx,G8_TL_MAX
+    jae .out
+    mov [g8_tl+rcx*8],rsi
+    mov [g8_tl_dev+rcx],dil
+    inc dword [g8_tl_n]
     mov eax,edi
-    mov rdx,[rsi+tensor.offset]
-    cmp rdx,[g8_w_lo+rax*8]
-    jae .lo_ok
-    mov [g8_w_lo+rax*8],rdx
-.lo_ok:
-    add rdx,[rsi+tensor.bytes]
-    cmp rdx,[g8_w_hi+rax*8]
-    jbe .out
-    mov [g8_w_hi+rax*8],rdx
+    mov rdx,[rsi+tensor.bytes]
+    add rdx,255
+    and rdx,-256
+    add [g8_w_bytes+rax*8],rdx
 .out:
+    ret
+
+; ----------------------------------------------------------------------------
+; g8_ctx_size - after graph_init, before tokenizer_init: split the model
+; (g8_plan) and pick the longest context (65536 down to 2048) whose FP16 KV
+; fits on every card next to its share of the weights -> max_seq, kv_bytes
+; ----------------------------------------------------------------------------
+g8_ctx_size:
+    push rbx
+    push r12
+    push r13
+    call g8_plan
+    mov byte [g8_planned],1
+    mov r12d,65536
+    xor ebx,ebx
+.dev:
+    cmp ebx,[g8_ndev]
+    jae .done
+    mov rax,[bm_env_ptr]
+    mov rcx,[rax+ENV_VRAM_FREE_DEV]
+    mov r13,[rax+ENV_VRAM_FREE]
+    test rcx,rcx
+    jz .free
+    mov r13,[rcx+rbx*8]
+.free:
+    mov rax,[g8_w_bytes+rbx*8]
+    add rax,G8_CTX_RESERVE
+    sub r13,rax
+    jbe .floor
+    xor ecx,ecx                         ; full-attention layers on this card
+    lea rdx,[layers]
+    xor r8d,r8d
+.l:
+    cmp rcx,[nlayer]
+    jae .l_done
+    cmp [g8_layer_dev+rcx],bl
+    jne .l_next
+    cmp qword [rdx+G8_L_QKV],0
+    jne .l_next
+    inc r8d
+.l_next:
+    add rdx,320
+    inc rcx
+    jmp .l
+.l_done:
+    mov rax,[kvwidth]
+    shl rax,2                           ; K and V, FP16
+    imul rax,r8                         ; KV bytes per token on this card
+    test rax,rax
+    jz .next
+.fit:
+    mov rdx,rax
+    imul rdx,r12
+    cmp rdx,r13
+    jbe .next
+    shr r12d,1
+    cmp r12d,2048
+    jae .fit
+.floor:
+    mov r12d,2048
+.next:
+    inc ebx
+    jmp .dev
+.done:
+    mov eax,2048
+    cmp r12d,eax
+    cmovb r12d,eax
+    mov [max_seq],r12
+    mov rax,[kvwidth]
+    imul rax,r12
+    shl rax,1                           ; FP16 bytes per K or V buffer
+    mov [kv_bytes],rax
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; g8_plan: how many cards, which layers on each, which weight bytes on each.
@@ -247,6 +344,10 @@ g8_range_add:
 ; the fewest cards whose share of the weights leaves 1 GiB of card 0's
 ; free VRAM for the rest.
 g8_plan:
+    cmp byte [g8_planned],0
+    je .plan
+    ret
+.plan:
     push rbx
     push r12
     push r13
@@ -326,32 +427,43 @@ g8_plan:
     inc ebx
     jmp .as
 .as_done:
-    ; weight byte ranges
+    ; weights: the tensors each card needs, packed in its VRAM
     xor ebx,ebx
 .init:
-    mov qword [g8_w_lo+rbx*8],-1
-    mov qword [g8_w_hi+rbx*8],0
+    mov qword [g8_w_bytes+rbx*8],0
     inc ebx
     cmp ebx,G8_MAXDEV
     jb .init
+    mov dword [g8_tl_n],0
     cmp dword [g8_ndev],1
     jne .ranges
-    mov qword [g8_w_lo],0               ; one card: all of it, as before
+    mov qword [g8_w_lo],0               ; one card: the whole data, as before
     mov rax,[data_bytes]
     mov [g8_w_hi],rax
+    mov [g8_w_bytes],rax
     jmp .out
 .ranges:
+    mov rsi,[lm_head]
+    cmp rsi,[embed]
+    jne .lm
+    mov byte [g8_tied],1                ; tied: the last card gets its own copy
+    lea rdi,[g8_lm_rec]
+    mov ecx,tensor_size
+    rep movsb
+    lea rax,[g8_lm_rec]
+    mov [lm_head],rax
+.lm:
     xor edi,edi
     mov rsi,[embed]
-    call g8_range_add
+    call g8_tl_add
     mov edi,[g8_ndev]
     dec edi
     mov rsi,[final_norm]
-    call g8_range_add
+    call g8_tl_add
     mov edi,[g8_ndev]
     dec edi
     mov rsi,[lm_head]
-    call g8_range_add
+    call g8_tl_add
     xor ebx,ebx
 .rl:
     cmp rbx,[nlayer]
@@ -363,7 +475,7 @@ g8_plan:
 .rf:
     movzx edi,byte [g8_layer_dev+rbx]
     mov rsi,[r12+r13*8]
-    call g8_range_add
+    call g8_tl_add
     inc r13d
     cmp r13d,40
     jb .rf
@@ -378,17 +490,6 @@ g8_plan:
     call sys_write_str
     xor ebx,ebx
 .align:
-    mov rax,[g8_w_lo+rbx*8]
-    and rax,-4096
-    mov [g8_w_lo+rbx*8],rax
-    mov rax,[g8_w_hi+rbx*8]
-    add rax,4095
-    and rax,-4096
-    cmp rax,[data_bytes]
-    jbe .hi_ok
-    mov rax,[data_bytes]
-.hi_ok:
-    mov [g8_w_hi+rbx*8],rax
     lea rdi,[g8_m_card]
     call sys_write_str
     mov edi,ebx
@@ -408,8 +509,7 @@ g8_plan:
     call sys_print_u64
     lea rdi,[g8_m_bytes]
     call sys_write_str
-    mov rdi,[g8_w_hi+rbx*8]
-    sub rdi,[g8_w_lo+rbx*8]
+    mov rdi,[g8_w_bytes+rbx*8]
     shr rdi,20
     call sys_print_u64
     lea rdi,[g8_nl]

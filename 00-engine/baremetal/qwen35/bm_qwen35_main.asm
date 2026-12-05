@@ -91,6 +91,10 @@ extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gem
 %define ENV_OS_RUN          216
 %define ENV_PLE_BASE        224
 %define ENV_PLE_SIZE        232
+; 240.. gfx803 (Polaris) only: ENV_GPU_SELECT 240, ENV_GPU_COUNT 248 and
+; ENV_VRAM_FREE_DEV 272 are in kernels/gfx803/host_multi_gfx803.asm
+%define ENV_DISK_READ       256     ; (buf, file offset, bytes) -> data in buf; 0: GGUF in RAM
+%define ENV_DISK_BUF        264     ; 16 MiB + 8 KiB host buffer for ENV_DISK_READ
 
 ; Shared HUD metrics struct offsets (matches ui/tui_hud.inc)
 %define HM_CTX_POS          0
@@ -207,6 +211,10 @@ bm_qwen35_entry:
     call graph_init
     call bm_extract_gguf_meta
 
+%ifdef GPU_GFX803
+    call g8_ctx_size                    ; per card: its weights and its KV
+    jmp .ctx_sized
+%endif
     ; Auto-size max_seq (64K -> 32K -> 16K -> 8K -> 4K -> 2K) to exact free VRAM!
     mov rax,[bm_env_ptr]
     mov rbx,[rax+ENV_VRAM_FREE]
@@ -253,6 +261,7 @@ bm_qwen35_entry:
     imul rax,rcx
     shl rax,1                           ; FP16 KV bytes per K or V buffer
     mov [kv_bytes],rax
+.ctx_sized:
 
     call tokenizer_init
     ; Optional non-fatal lookup of native <tool_response> / </tool_response> special IDs

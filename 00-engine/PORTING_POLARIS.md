@@ -114,7 +114,7 @@ M3 k_argmax_fast_p1+p2 id=...7A69
 
 Each SASS warp becomes one 32-lane half of a wave64 (thread `t` is warp `t >> 5`, lane `t & 31`), so the grids and block sizes are unchanged. Warp reductions are `ds_swizzle` butterflies (`SWAP` 16 to 1). Data written by an earlier dispatch is read with `glc`. Q8_0 quants at any alignment are read with `buffer_load_dwordx3` plus `v_alignbyte_b32`.
 
-There is no readable reference for these kernels besides the SASS, so [`tools/gfx803_testpack.py`](tools/gfx803_testpack.py) implements one in float64 Python. It writes `build/gfx803_tests.bin`: 13 cases at first, 102 now with the batched GEMV, striped attention, Qwen4 K-quant and IQ cases. The inputs and expected outputs are deterministic. The runner in `polaris_m3.inc` allocates each case's buffers (weights and KV caches in VRAM), launches it, and compares every checked buffer:
+There is no readable reference for these kernels besides the SASS, so [`tools/gfx803_testpack.py`](tools/gfx803_testpack.py) implements one in float64 Python. It writes `build/gfx803_tests.bin`: 13 cases at first, 20 now with the batched GEMV and striped attention cases. The inputs and expected outputs are deterministic. The runner in `polaris_m3.inc` allocates each case's buffers (weights and KV caches in VRAM), launches it, and compares every checked buffer:
 
 ```
 M3b k_embed_q8_fast  OK   maxerr=...0
@@ -164,7 +164,7 @@ EFI side (`drivers/amd_polaris10/polaris_qwen35.inc`):
 - Allocator flags: `16` gives BAR VRAM, `2` gives the sysmem pool, and anything else gives VRAM past the BAR (weights, KV, activations).
 - The NVIDIA GSP-RM temperature and P-state queries in the HUD do nothing on Polaris.
 
-Build the engine EFI with `make -C baremetal TARGET=amd-polaris10 qwen35-efi` (-> `baremetal/build/BOOTX64_QWEN35.EFI`): the gfx803 pack, `qwen35/build/qwen35_bm.bin` (`GPU_ISA=gfx803`) and the image with `-DQWEN35_ENGINE -DGPU_TARGET_POLARIS` (`targets/amd-polaris10.mk`). `build/nasm.flags` records the target and flags and `qwen35/build/isa.stamp` the ISA, so switching between GA10x and Polaris rebuilds instead of reusing objects.
+Build the engine with `make -C baremetal/qwen35 GPU_ISA=gfx803`, then the EFI with `-DGPU_TARGET_POLARIS -DQWEN35_ENGINE`.
 
 ## Build and boot (Linux host)
 
@@ -173,11 +173,8 @@ sudo apt install nasm make zstd llvm        # llvm only for the ISA check
 cd 00-engine
 python3 tools/check_polaris.py isa                       # gfx803 encodings vs llvm-mc
 python3 tools/check_polaris.py regs --linux /usr/src/linux-source-*   # offsets/masks vs amdgpu headers
-make TARGET=amd-polaris10                                # -> bin/BOOTX64.EFI (bring-up, no engine)
-make -C baremetal TARGET=amd-polaris10 qwen35-efi        # -> baremetal/build/BOOTX64_QWEN35.EFI
+make TARGET=amd-polaris10                                # -> bin/BOOTX64.EFI
 ```
-
-There is no Linux-static userland for gfx803 (`UNPORTED_BINS`). Checked with NASM 2.16; NASM 3.01 rejects some of the shared NVIDIA-side sources the EFI includes (`[warning push]` in `endstruc`, `runtime.inc`).
 
 Firmware is read from `/lib/firmware/amdgpu` (`.bin`, `.bin.zst` or `.bin.xz`).
 To use another directory, pass `AMD_FW_DIR=/path`.
@@ -256,7 +253,6 @@ M2 RELEASE_MEM fence signaled rptr=...
     - M4 uses a capture only if the card's PCI address, PCI subsystem ids, VBIOS part number hash (the identity strings `atom_get_vbios_pn` reads; the boot card's legacy POST patches other bytes of its image), SMC image digest and SMC table addresses all match. Otherwise, or in the default build, the card stays at its boot clocks (Qwen3.5-0.8B: 35 tok/s instead of 204).
     - The descriptor also holds the SCLK DPM levels M4 may use on that board (third argument of the capture tool; default all).
   - Steps: on the machine, under Linux, for every card `sudo python3 tools/polaris_dpm_capture.py 0000:01:00.0 baremetal/drivers/amd_polaris10/boards/b0100.inc`; list them in `boards/local.inc` (see `polaris_dpm_board.inc`); build the EFI with `-DPOL_DPM_LOCAL`.
-  - `pol_run_m4` reports one of three results. *Skipped*: no capture matches, nothing was written, the card stays at its boot clocks. *Applied*. *Partial*: an SMC message or a DPM step failed after the SMC was touched, so the clock / voltage state is unknown; `pol_card_init` then fails the card, which stays out of the engine (no workload runs on it). A message the SMC image does not know (`DisableEDCController`, answer 0xFE on Polaris10) is not a failure.
   - `polaris_dpm.inc` (`pol_run_m4`, between M2c and M3) replays `smu7_enable_dpm_tasks` without ULV, deep sleep, DIDT, CAC and power containment. Then it raises SCLK **one level at a time**. Jumping straight from the boot clock to the top level hung the card; stepping lets VDDC follow.
   - Result with SCLK only: 1409 MHz, VDDC 1150 mV, 42 °C. M3a/M3b pass at that clock. The small kernels got 2-4x faster; the GEMVs did not, since the memory is still at its boot clock. Total: 37.5 tok/s.
   - With MCLK (`POL_M4_MCLK=1`, the default): arb F0 -> F1, `MCLKDPM_Enable`, then MCLK raised one level at a time (300 -> 1000 -> 2000 MHz). The GOP scanout survives the switches.
@@ -308,7 +304,7 @@ M2 RELEASE_MEM fence signaled rptr=...
     3. `Didt_Block_Function` 0x301 with 0x01050303 (SQ, TCP, TD and DB on);
     4. `EnableCac` 0x53, `TDCLimitEnable` 0x169, `PkgPwrLimitEnable` 0x185, `PkgPwrSetLimit` 0x187 at 175 W, and `OverDriveSetTargetTdp` 0x188 at the VBIOS PowerTune table's `usTDP` (145 W), all in 8.8.
   - `tools/polaris_dpm_capture.py` reads the 36 DIDT registers from `amdgpu_regs_didt` and the TDP from the VBIOS PowerPlay table.
-  - `pol_read_pkg_w` asks the SMC for its package power estimate (`GetCurrPkgPwr`). `/health` showed it until upstream's HTTP hardening (#157) cut `/health` down to `{"status":"ok"}`; nothing reads it now.
+  - `/health` now has `pkg_w`: each request asks the SMC for its package power estimate (`GetCurrPkgPwr`).
   - The estimate is calibrated. Measured with a wall meter, GPU idle at the forced top clocks (1411/2000 MHz on Linux), one CPU core busy on Linux to match bare metal's spinning core:
 
     | | Wall | SMC estimate |
@@ -337,8 +333,7 @@ M2 RELEASE_MEM fence signaled rptr=...
   - AVFS's power saving is not measured yet (`pkg_w` with and without it, under load).
 - **Several RX 580s** (first step towards models larger than one card):
   - The board firmware runs the AMD GOP on the boot VGA card only. On the second card the GOP's `DriverBinding.Supported` succeeds but `Start` returns `EFI_UNSUPPORTED`, with or without a monitor, so its memory stays untrained (`CONFIG_MEMSIZE` = 0; Linux logs "GPU posting now...").
-  - `polaris_post.inc` runs before `ExitBootServices`. For every card of a supported SKU (1002:67DF, 6FDF, 67C4, 67C7, as in `pci_ids.inc`) with `CONFIG_MEMSIZE` = 0, it runs the card's own VBIOS `ASIC_Init` table through an AtomBIOS interpreter, as amdgpu does. It reads the ROM from `PciIo.RomImage`. Only 67DF has been POSTed on hardware.
-  - The real run only follows a dry run that ended cleanly (no abort, unknown opcode or missing table); otherwise the card is left cold and logged (`dry run failed: not POSTed`).
+  - `polaris_post.inc` runs before `ExitBootServices`. For every 1002:67DF card with `CONFIG_MEMSIZE` = 0, it runs the card's own VBIOS `ASIC_Init` table through an AtomBIOS interpreter, as amdgpu does. It reads the ROM from `PciIo.RomImage`.
   - The interpreter (`polaris_atom.inc`, ~1200 lines) is a port of Linux's `atom.c`, kept line for line with its Python twin `tools/atombios.py`.
     - Dry mode fakes the register reads and hashes every write. A Linux harness that includes the `.inc` as is gives the same op, read and write counts and hash as the Python port on `ASIC_Init` and on all 81 command tables of the ROM. The bare-metal dry run prints that hash too.
     - On the card: 52674 ops, 1499 register writes, 182 table calls. `CONFIG_MEMSIZE` goes 0 -> 8192 MiB.
@@ -367,3 +362,12 @@ M2 RELEASE_MEM fence signaled rptr=...
   - The context is the longest (65536 down to 2048) whose FP16 KV fits on every card next to its weights (`g8_ctx_size`, with each card's free VRAM from `ENV_VRAM_FREE_DEV`).
   - Result, Qwen3.5-0.8B split over the two RX 580s (layers 0-11 on card 1, layers 12-23 on card 2, 510 MiB each): 8 rounds of 4 prompts with `/clear` give the same text as one card every time, at 201 / 205 / 190 tok/s (one card: 204 / 208 / 193).
   - Card 2 hangs compute at its top SCLK level (1411 MHz) under sustained load: the CP waits on L2 with no wave active, within minutes of chat, alone or in the split. At level 6 (1300 MHz) the same load runs clean, so that card's local capture limits it to 7 SCLK levels.
+  - After a fatal error the `m0>` shell also reads lines sent with `POST /cmd`, so `reboot` works over the network.
+- **A model bigger than host RAM, from a SATA disk** (`drivers/amd_polaris10/polaris_disk.inc`):
+  - The model stays a plain file on the Linux filesystem. `sudo python3 tools/model_disk_map.py <model.gguf> /boot/efi/EFI/llmasm/QWEN35.MAP` maps it to sectors of the physical disk (ext4 extents through FIEMAP, LVM linear volumes through `dmsetup table`, the partition offset from sysfs), checks every extent's first sector against the raw disk, and writes the map with the GPT disk GUID, a hash of each extent's first sector and a copy of the GGUF header (metadata, tokenizer, tensor index).
+  - With `QWEN35.MAP` on the ESP the loader reads only that file before ExitBootServices (it takes precedence over `QWEN35.GGUF`); the engine parses the header copy as the GGUF. After ExitBootServices the driver takes the AHCI controller over (stops each port, gives it a command list of its own), finds the SATA disk with the map's GPT GUID, and re-checks every extent's first sector: a file that moved or changed stops the engine with a message to run the tool again.
+  - The engine reads each card's tensors with `ENV_DISK_READ` (READ DMA EXT, 16 MiB per command, polled) into `ENV_DISK_BUF` and uploads them through the staging buffer as before.
+  - Result, Qwen3.5-9B Q8_0 (9.1 GiB, 32 layers) from the box's SATA SSD over the two RX 580s (4537 MiB each, 64K context): 23.1-23.5 tok/s, coherent answers of 600 tokens in a row; every token reads all 9.5 GB of weights, about 87% of the two cards' memory bandwidth used in series.
+- Still to do:
+  - Prefill: a chunked DeltaNet recurrence and flash attention for long prompts.
+  - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.

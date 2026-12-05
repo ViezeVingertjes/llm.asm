@@ -27,6 +27,10 @@ extern k_gemv_q8_1w_bt,k_gemv_q8_swiglu_1w_bt,k_gemm_q8_g8
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 g8_bad_qwen4: db 'gfx803: Qwen4 static graph pools are not ported yet',10,0
+bad_disk: db 'model read from disk failed',10,0
+g8_m_alloc: db 'gfx803: allocation failed on card ',0
+g8_m_abytes: db ' bytes ',0
+g8_m_flags: db ' flags ',0
 g8_bad_kernel: db 'gfx803: kernel not ported: ',0
 g8_bad_submit: db 'gfx803: GPU submit timed out',0
 g8_nl: db 10,0
@@ -136,37 +140,50 @@ device_init:
     mov esi,2|16
     call alloc_checked
     mov [stage],rax
-    ; this card's byte range of the GGUF data; [weights] is biased so
-    ; tensor.offset + [weights] addresses it
-    mov rdi,[g8_w_hi+rbx*8]
-    sub rdi,[g8_w_lo+rbx*8]
+    cmp dword [g8_ndev],1
+    ja .packed
+    ; one card: the whole GGUF data; tensor.offset + [weights] addresses it
+    mov rdi,[g8_w_hi]
+    sub rdi,[g8_w_lo]
     xor esi,esi
     call alloc_checked
     mov r12,rax
-    sub rax,[g8_w_lo+rbx*8]
+    sub rax,[g8_w_lo]
     mov [weights],rax
-    mov r13,[data_base]
-    add r13,[g8_w_lo+rbx*8]
-    mov r14,[g8_w_hi+rbx*8]
-    sub r14,[g8_w_lo+rbx*8]
-.upload:
-    mov r15d,16<<20
-    cmp r14,r15
-    cmovb r15,r14
-    mov rdi,[stage]
-    mov rsi,r13
-    mov rdx,r15
-    call stream_to_gpu
     mov rdi,r12
-    mov rsi,[stage]
-    mov rdx,r15
-    call gpu_dma_copy
-    test eax,eax                    ; SDMA timed out: the chunk never landed
-    jz fail_gpu
-    add r12,r15
-    add r13,r15
-    sub r14,r15
-    jnz .upload
+    mov rsi,[g8_w_lo]
+    mov rdx,[g8_w_hi]
+    sub rdx,rsi
+    call g8_load_weights
+    jmp .w_done
+.packed:
+    ; several cards: this card's tensors back to back, each record's offset
+    ; becomes its VRAM address ([weights] = 0)
+    mov rdi,[g8_w_bytes+rbx*8]
+    xor esi,esi
+    call alloc_checked
+    mov r12,rax
+    mov qword [weights],0
+    xor r13d,r13d
+.t:
+    cmp r13d,[g8_tl_n]
+    jae .w_done
+    cmp [g8_tl_dev+r13],bl
+    jne .t_next
+    mov r14,[g8_tl+r13*8]
+    mov rdi,r12
+    mov rsi,[r14+tensor.offset]
+    mov rdx,[r14+tensor.bytes]
+    call g8_load_weights
+    mov [r14+tensor.offset],r12
+    mov rax,[r14+tensor.bytes]
+    add rax,255
+    and rax,-256
+    add r12,rax
+.t_next:
+    inc r13d
+    jmp .t
+.w_done:
     test ebx,ebx
     jnz .dev
     pop rbx
@@ -178,6 +195,62 @@ device_init:
     mov byte [dec_linked],0
     mov rax,[qmd_pool]
     mov [target_pool],rax
+    ret
+
+; g8_load_weights(rdi = VRAM VA, rsi = offset in the GGUF data, rdx = bytes):
+; 16 MiB at a time through [stage], from RAM or, with ENV_DISK_READ, from disk
+g8_load_weights:
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12,rdi
+    mov r14,rdx
+    ; r13 = the first byte: its address when the GGUF is in RAM, its file
+    ; offset when the loader reads it from disk
+    mov r13,[data_base]
+    mov rax,[bm_env_ptr]
+    cmp qword [rax+ENV_DISK_READ],0
+    je .in_ram
+    sub r13,[file_base]
+.in_ram:
+    add r13,rsi
+.upload:
+    test r14,r14
+    jz .done
+    mov r15d,16<<20
+    cmp r14,r15
+    cmovb r15,r14
+    mov rsi,r13
+    mov rax,[bm_env_ptr]
+    mov rcx,[rax+ENV_DISK_READ]
+    test rcx,rcx
+    jz .copy
+    mov rdi,[rax+ENV_DISK_BUF]
+    mov rdx,r15
+    call rcx
+    test rax,rax
+    jz fail_disk
+    mov rsi,rax
+.copy:
+    mov rdi,[stage]
+    mov rdx,r15
+    call stream_to_gpu
+    mov rdi,r12
+    mov rsi,[stage]
+    mov rdx,r15
+    call gpu_dma_copy
+    test eax,eax                    ; SDMA timed out: the chunk never landed
+    jz fail_gpu
+    add r12,r15
+    add r13,r15
+    sub r14,r15
+    jmp .upload
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
     ret
 
 ; Copy to a CPU-visible GPU mapping (write-combined).
@@ -205,12 +278,33 @@ stream_to_gpu:
     sfence
     ret
 alloc_checked:
+    mov [g8_alloc_req],rdi
+    mov [g8_alloc_req+8],rsi
     call gpu_alloc
     test rax,rax
-    jz fail_gpu
+    jz .oom
     ret
+.oom:
+    lea rdi,[g8_m_alloc]                ; which allocation: card, bytes, flags
+    call sys_write_str
+    mov edi,[g8_cur_dev]
+    call sys_print_u64
+    lea rdi,[g8_m_abytes]
+    call sys_write_str
+    mov rdi,[g8_alloc_req]
+    call sys_print_u64
+    lea rdi,[g8_m_flags]
+    call sys_write_str
+    mov rdi,[g8_alloc_req+8]
+    call sys_print_u64
+    lea rdi,[newline]
+    call sys_write_str
+    jmp fail_gpu
 fail_gpu:
     lea rdi,[bad_gpu]
+    jmp fatal
+fail_disk:
+    lea rdi,[bad_disk]
     jmp fatal
 
 ; Qwen4 (host_qwen4.asm) bakes and replays static graph pools; not ported to

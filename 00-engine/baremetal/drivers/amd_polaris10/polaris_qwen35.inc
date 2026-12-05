@@ -32,6 +32,9 @@ pol_q35_load_payloads:
     boot_call 40
     checked
     mov qword [q35_gguf_pa],0
+    mov qword [pol_disk_map],0
+    call pol_disk_load_map              ; a model too big for RAM: on disk
+    jnc .map
     mov rdi,[volume]
     lea rsi,[file_handle]
     lea rdx,[k_pol_q35_path]
@@ -70,13 +73,35 @@ pol_q35_load_payloads:
     mov rsi,[q35_gguf_size]
     call pol_q35_clear_of_arena
     jc .overlap
-    mov r15,[q35_gguf_pa]
-    mov r14,r15
-    add r14,[q35_gguf_size]
+    mov rdi,[q35_gguf_pa]
+    mov rsi,[q35_gguf_size]
+    call pol_q35_read_file
+    mov rax,[q35_gguf_pa]
+    cmp dword [rax],0x46554747          ; "GGUF"
+    jne fail
+    say k_q35_loaded
+    ret
+.map:
+    ret
+.missing:
+    say k_pol_q35_missing
+    ret
+.overlap:
+    mov qword [q35_gguf_pa],0
+    say k_pol_q35_overlap
+    ret
+
+; pol_q35_read_file(rdi = destination, rsi = bytes): read [file_handle] in
+; 16 MiB chunks (a dot on serial each), then close it
+pol_q35_read_file:
+    push r14
+    push r15
+    mov r15,rdi
+    lea r14,[rdi+rsi]
 .read:
     mov rcx,r14
     sub rcx,r15
-    jz .read_done
+    jz .done
     mov eax,POL_Q35_READ_CHUNK
     cmp rcx,rax
     cmova rcx,rax
@@ -97,22 +122,13 @@ pol_q35_load_payloads:
     mov al,'.'
     call emit_serial_only
     jmp .read
-.read_done:
+.done:
     mov rdi,[file_handle]
     mov rax,[rdi+16]                    ; Close
     call efi_call
     call nl
-    mov rax,[q35_gguf_pa]
-    cmp dword [rax],0x46554747          ; "GGUF"
-    jne fail
-    say k_q35_loaded
-    ret
-.missing:
-    say k_pol_q35_missing
-    ret
-.overlap:
-    mov qword [q35_gguf_pa],0
-    say k_pol_q35_overlap
+    pop r15
+    pop r14
     ret
 
 ; CF set when [rdi, rdi+rsi) intersects [0x400000, 0x2400000)
@@ -220,6 +236,12 @@ pol_run_qwen35:
     push r13
     cmp qword [q35_gguf_pa],0
     je .out
+    cmp qword [pol_disk_map],0
+    je .in_ram
+    call pol_disk_open
+    test eax,eax
+    jz .out
+.in_ram:
     mov rdi,[pol_sys_pa]
     mov esi,POL_SYSPOOL_PAGES*4096
     call pol_q35_clear_of_arena
@@ -227,6 +249,12 @@ pol_run_qwen35:
     say k_pol_q35_overlap
     jmp .out
 .pool_ok:
+    ; the M2c..M3b test buffers are done with: the engine gets the whole
+    ; sysmem pool past the M2b area (with several cards those tests leave too
+    ; little for the hidden-state bounce of a wide model)
+    mov rax,[pol_sys_pa]
+    add rax,0x400000
+    mov [pol_sys_cur],rax
     ; every card that passed M2..M3b is an engine device: CPU alias of its
     ; BAR window and its engine VRAM range (each card's VRAM has its own MC
     ; address, pol_fb_relocate, so one VA means one card)
@@ -265,6 +293,10 @@ pol_run_qwen35:
     mov rax,[pol_fb_mc]
     add rax,[pol_vram_bytes]
     mov [pol_q35_vram_end],rax
+    sub rax,[pol_q35_vram_cur]
+    mov ecx,[pol_q35_ndev]
+    lea rdx,[pol_q35_free]
+    mov [rdx+rcx*8-8],rax               ; ENV_VRAM_FREE_DEV of this engine device
     lea rdi,[k_pol_card]
     mov esi,r12d
     call pol_field
@@ -365,6 +397,17 @@ pol_run_qwen35:
     mov ecx,[pol_q35_ndev]
     or rax,rcx
     mov [rbx+248],rax                   ; ENV_GPU_COUNT: devices | wanted << 32
+    xor eax,eax
+    xor ecx,ecx
+    cmp qword [pol_disk_map],0
+    je .env_disk
+    lea rax,[pol_disk_read]
+    mov rcx,[pol_disk_buf]
+.env_disk:
+    mov [rbx+256],rax                   ; ENV_DISK_READ (0: the GGUF is in RAM)
+    mov [rbx+264],rcx                   ; ENV_DISK_BUF
+    lea rax,[pol_q35_free]
+    mov [rbx+272],rax                   ; ENV_VRAM_FREE_DEV
     lea rdi,[k_pol_q35_go]
     call puts
     call nl

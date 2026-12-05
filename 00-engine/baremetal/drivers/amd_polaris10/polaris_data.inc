@@ -213,6 +213,21 @@ k_pol_q35_path: dw __utf16__('\EFI\llmasm\QWEN35.GGUF'),0
 k_pol_q35_loading: db 'Loading \EFI\llmasm\QWEN35.GGUF: ',0
 k_pol_q35_missing: db 'No \EFI\llmasm\QWEN35.GGUF on the boot volume: the qwen35 engine will not start',13,10,0
 k_pol_q35_overlap: db 'GGUF or sysmem pool overlaps the engine arena VA 0x400000-0x2400000: engine skipped',13,10,0
+k_pol_disk_path: dw __utf16__('\EFI\llmasm\QWEN35.MAP'),0
+k_pol_disk_loading: db 'Loading \EFI\llmasm\QWEN35.MAP: ',0
+k_pol_disk_model: db 'model on disk: ',0
+k_pol_disk_hdr: db 'header ',0
+k_pol_disk_ext: db ' KiB, extents ',0
+k_pol_disk_bad: db 'QWEN35.MAP is not a valid map (tools/model_disk_map.py): the qwen35 engine will not start',13,10,0
+k_pol_disk_noctl: db 'disk: no AHCI controller usable for the model map',0
+k_pol_disk_nodisk: db 'disk: no SATA disk has the GPT disk GUID of QWEN35.MAP',0
+k_pol_disk_moved: db 'disk: the model file changed or moved (extent at file offset ',0
+k_pol_disk_moved2: db '): run tools/model_disk_map.py again',0
+k_pol_disk_ok: db 'disk: AHCI port ',0
+k_pol_disk_ok2: db ', model map checked (',0
+k_pol_disk_ok3: db ' extents)',0
+k_pol_disk_err: db 'disk: read failed  TFD=',0
+k_pol_disk_err_is: db ' IS=',0
 k_pol_q35_vram: db `M3c engine VRAM past the BAR window: bytes=`,0
 k_pol_q35_go:  db `M3c starting the qwen35 engine (gfx803 kernels) at 0x400000`,0
 k_pol_m4_start: db `M4 SMC DPM  boot: `,0
@@ -327,6 +342,14 @@ pol_dev_cur:      dd 0                  ; card whose state is in the block below
 pol_dev_count:    dd 0                  ; cards found by gpu_probe
 pol_q35_ndev:     dd 0                  ; engine devices (cards that passed)
 pol_q35_devs:     times POL_MAX_DEV db 0 ; engine device -> card
+pol_q35_free:     times POL_MAX_DEV dq 0 ; free engine VRAM per engine device
+pol_disk_map:     dq 0                  ; QWEN35.MAP in RAM (0: the GGUF itself is in RAM)
+pol_disk_map_size: dq 0
+pol_disk_buf:     dq 0                  ; ENV_DISK_BUF
+pol_disk_dma:     dq 0                  ; AHCI command list, FIS, command table, a sector
+pol_ahci_abar:    dq 0
+pol_ahci_port:    dq 0                  ; registers of the port holding the model
+pol_ahci_portno:  dd 0
 pol_gpus_want:    dd 0                  ; NV variable LlmGpus: cards (0: engine decides), bit 8: skip card 0
 pol_dev_ok:       times POL_MAX_DEV db 0 ; card passed M2..M3b
 ; Per card: pol_dev_select swaps this block with the card's slot.
