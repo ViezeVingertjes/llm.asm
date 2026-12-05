@@ -253,9 +253,9 @@ M2 RELEASE_MEM fence signaled rptr=...
   - Result with SCLK only: 1409 MHz, VDDC 1150 mV, 42 °C. M3a/M3b pass at that clock. The small kernels got 2-4x faster; the GEMVs did not, since the memory is still at its boot clock. Total: 37.5 tok/s.
   - With MCLK (`POL_M4_MCLK=1`, the default): arb F0 -> F1, `MCLKDPM_Enable`, then MCLK raised one level at a time (300 -> 1000 -> 2000 MHz). The GOP scanout survives the switches.
   - Result: **sclk 1411 MHz, mclk 2000 MHz**, 49 °C. M3a/M3b pass. Qwen3.5-0.8B decodes at **204 tok/s** (peak 210), up from 35. One token takes 4.6 ms. The Q8 GEMVs read at ~190-200 GB/s, ~75-80% of the 256 GB/s peak.
-- **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs the batched graph in chunks of up to 15 tokens; at 16 and above the graph asks for the HMMA/prefill kernels, which are not ported.
+- **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs up to 512 tokens (`CHUNK`) in one batched graph: on gfx803 `host_graph.asm` sets `PF_BATCH_MIN` out of reach, so the graph never takes the NVIDIA prefill branches (HMMA/IMMA GEMMs, chunked DeltaNet, flash attention) and keeps the batched GEMVs, per-token DeltaNet and vector attention, which take any batch. From 64 tokens the Q8 GEMVs become the `k_gemm_q8_g8` GEMM (below).
   - The 128 threads of a workgroup load the x tile of the token group (8 tokens × 256 floats) in the same batch as the weights and share it through LDS, so each 256-column step waits on memory once.
-  - A 23-token prompt prefills in 20 ms (~1150 tok/s), and a 15-token chunk's kernels take 13.5 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
+  - A 23-token prompt prefills in 15 ms (~1500 tok/s), and a 15-token chunk's kernels take 11.7 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
   - The two `_bt` GEMVs are bound by LDS reads and occupancy, not by weight reads:
     - Groups of 16 tokens read the weights only once per chunk, yet measured slower (19.7 ms against 18.5 ms for both kernels).
     - Register blocking: in `k_gemv_q8_1w_bt` each 32-lane half computes two consecutive rows. Every x value read from LDS feeds two rows, and a workgroup's x tile serves 8 rows (grid `(M + 7) / 8`; `launch_ex` halves the grid). 84 VGPRs, still 3 waves per SIMD. The kernel went from 14.3 to 10.4 ms per chunk, and the 23-token prefill from 30 to 24 ms.
@@ -266,6 +266,20 @@ M2 RELEASE_MEM fence signaled rptr=...
       - `k_gemv_q8_swiglu_1w_bt`: 80 -> 64 VGPRs (4 waves per SIMD), 3.83 -> 3.20 ms per chunk.
       - `k_gemv_q8_1w_bt`: 84 -> 68 VGPRs gave 9.6 -> 9.30 ms. The row register is only needed for the stores, so it is recomputed there and v2-v5 hold the second row's raw weights: 64 VGPRs (4 waves per SIMD), 8.61 ms.
       - The 23-token prefill 22 -> 20 ms; decode unchanged (203.9 tok/s).
+    - One 8-token group per workgroup row (kept, both kernels): grid y = (T + 7) / 8 instead of one workgroup looping over the groups. Each group reads the weights anyway, so this costs no extra reads and gives T / 8 times the workgroups. 15-token chunk 13.6 -> 11.7 ms; the Q8 GEMVs with M = 16 (DeltaNet, 2 workgroups before) went from 14.7 to 0.7 ms at 256 tokens.
+- **Prefill GEMM** (`k_gemm_q8_g8`, from 64 tokens, M % 64 == 0): one workgroup computes 64 rows x 64 tokens.
+  - Per 16-column step it dequantises the weight tile and copies the x tile to LDS, k-major. Each thread owns 8 rows x 4 tokens (32 accumulators): per k, 3 `ds_read_b128` (8 weights, 4 x values) feed 32 FMAs, against 2 FMAs per float in the GEMVs. The next k's operands are read during this k's FMAs, and the next step's global loads go out before the step's math.
+  - K split inside the workgroup (kept): 256 threads in two halves, each taking every other Q8_0 block with its own LDS tiles; at the end half 1 hands its sums to half 0 through LDS. With 128 threads a 64-token prefill had only M / 64 workgroups (16 for M = 1024), under one wave per SIMD; the halves double the waves without more workgroups. 256 tokens 127.5 -> 103.4 ms per chunk.
+  - Swiglu runs as two passes: gate into y, then up with flags bit2, `y = silu(y) * up`. `launch_ex` picks the GEMM from `g8_gemm_min` tokens (64; `/gemm` cycles 64, 16, never) when M % 64 == 0, else the batched GEMVs. Three testpack cases cover T = 70 (two token tiles, residual + sigmoid), 16, and 40 (swiglu pass).
+  - Measured (`/profb64`, `/profb256`: one 64- or 256-token chunk, op by op):
+
+    | Prefill | Batched GEMVs | GEMM, 128 threads | GEMM, K split |
+    |---|---|---|---|
+    | 64 tokens | 40.0 ms | 49.0 ms | 40.9 ms |
+    | 256 tokens | 144.6 ms | 127.5 ms | 103.4 ms |
+    | 377-token prompt (HTTP, 1 output token) | 0.227 s | 0.183 s | 0.157 s |
+
+    The 377-token prompt took 0.308 s in chunks of 15 before; it now runs at ~2400 tok/s with the same output. At 64 tokens the two paths tie, hence the threshold. The GEMM reaches about half of the FP32 peak; the per-token DeltaNet recurrence (13 ms per 256 tokens) is now the next largest op.
   - `/profb` profiles one batched chunk op by op.
 - **M4 pacing**:
   - The bring-up pauses (5 s at start, 300 ms before each SMC message, 800 ms per clock level) now sit behind `-DPOL_M4_DEBUG`.
@@ -314,5 +328,5 @@ M2 RELEASE_MEM fence signaled rptr=...
   - Result: M4 reads `FEATURE_STATUS.AVS_ON` = 1 (printed as `avfs=`). Levels 3–6 run 100–175 mV lower (level 4: 1006 against 1181 mV), and level 7 runs at 1162 mV (1150 without; Linux 1193). M3a/M3b pass, decode stays at 203.8 tok/s, and `/prof` is unchanged (4.6 ms per token).
   - AVFS's power saving is not measured yet (`pkg_w` with and without it, under load).
 - Still to do:
-  - Prompts of 16 tokens or more in one graph, which needs the HMMA/prefill kernels.
+  - Prefill: a chunked DeltaNet recurrence and flash attention for long prompts.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.

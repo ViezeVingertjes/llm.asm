@@ -15,7 +15,7 @@
 ; ============================================================================
 
 extern sass_begin,sass_end,g803_ktab,g803_kcount,g803_stub_names,g803_knames
-extern k_gemv_q8_1w_bt,k_gemv_q8_swiglu_1w_bt
+extern k_gemv_q8_1w_bt,k_gemv_q8_swiglu_1w_bt,k_gemm_q8_g8
 
 %define G8_MAXOPS       4096
 %define G8_OP_DW        48              ; 39 dispatch + 2 flush + 7 acquire
@@ -38,14 +38,19 @@ g8_p_base: db 'barrier-only submit us(min)=',0
 g8_p_whole: db 'whole graph in one submit us=',0
 g8_p_sum: db 'sum of per-op kernel us=',0
 g8_p_note: db 'state advanced by 2 tokens: /clear before chatting',10,0
-g8_p_hdrb: db 10,'gfx803 /profb: one 15-token prefill chunk, one dispatch per submit (us)',10,0
-g8_p_noteb: db 'state advanced by 15 tokens: /clear before chatting',10,0
+g8_p_hdrb: db 10,'gfx803 /profb: one prefill chunk, one dispatch per submit (us), tokens: ',0
+g8_p_noteb: db 'state advanced by those tokens: /clear before chatting',10,0
 g8_p_full: db '/profb: context full',10,0
 align 4
-g8_profb_ids: dd 9707,11,1052,1879,264,1273,1467,4400,12,3555,320,1052,1879,264,1273
+g8_profb_ids:                           ; 15 ids, repeated for /profb64, /profb256
+%rep 18
+    dd 9707,11,1052,1879,264,1273,1467,4400,12,3555,320,1052,1879,264,1273
+%endrep
 
 section .data
-g8_max_batch: dd 15                     ; prefill tokens per batched graph (/pfone: 1)
+g8_profb_t: dd 15                       ; /profb tokens (15, 64 or 256)
+g8_gemm_min: dd 64                      ; tokens from which Q8 GEMVs become GEMMs (/gemm)
+g8_max_batch: dd CHUNK                  ; prefill tokens per batched graph (/pfone: 1)
 g8_prof_dyn: db 0                       ; flush_graph times op by op (/profb)
 g8_no_stripes: db 0                     ; /stripes: 1 = vector attention past 1024
 section .bss
@@ -196,6 +201,19 @@ launch_ex:
     ; grid_y tokens (+0xf8 = T, grid y 1) instead of once per token
     cmp dword [grid_y],1
     jbe .not_bt
+    ; from 16 tokens, and M % 64 == 0: the Q8 GEMM (64 rows x 64 tokens
+    ; per workgroup); swiglu as a gate pass into y and an up pass that
+    ; applies silu(y) * up (flags bit2)
+    mov eax,[g8_gemm_min]
+    cmp [grid_y],eax
+    jb .bt_sel
+    test dword [args+0x18],63
+    jnz .bt_sel
+    cmp edi,k_gemv_q8_1w
+    je .gemm
+    cmp edi,k_gemv_q8_swiglu_1w
+    je .gemm_swiglu
+.bt_sel:
     mov eax,k_gemv_q8_1w_bt
     cmp edi,k_gemv_q8_1w
     je .bt
@@ -204,14 +222,40 @@ launch_ex:
     jne .not_bt
 .bt:
     mov edi,eax
+    mov esi,r12d
     cmp eax,k_gemv_q8_1w_bt
     jne .bt_grid
-    inc r12d                        ; 8 rows per workgroup, not 4
-    shr r12d,1
+    inc esi                         ; 8 rows per workgroup, not 4
+    shr esi,1
 .bt_grid:
     mov eax,[grid_y]
     mov [args+0xf8],eax
+    add eax,7
+    shr eax,3
+    mov [grid_y],eax                ; one 8-token group per workgroup row
+    call launch_ex
+    jmp .gy_reset
+.gemm_swiglu:
+    mov eax,[grid_y]
+    mov [args+0xf8],eax                 ; T
+    push qword [args+0x28]              ; up weights
+    mov dword [args+0x24],0
+    call g8_gemm
+    pop qword [args+0x00]
+    mov dword [args+0x24],4
+    jmp .gemm_go
+.gemm:
+    mov eax,[grid_y]
+    mov [args+0xf8],eax                 ; T
+.gemm_go:
+    call g8_gemm
+.gy_reset:
     mov dword [grid_y],1
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
 .not_bt:
     cmp edi,sass_end
     jae .unported
@@ -300,6 +344,17 @@ launch_ex:
     call sys_write_str
     lea rdi,[g8_nl]
     jmp fatal
+
+; One k_gemm_q8_g8 dispatch for the 1w kargs in [args], T at [args+0xf8]
+g8_gemm:
+    mov eax,[args+0xf8]
+    add eax,63
+    shr eax,6
+    mov [grid_y],eax
+    mov esi,[args+0x18]
+    shr esi,6
+    mov edi,k_gemm_q8_g8
+    jmp launch_ex
 
 gpu_fill_launch:
     mov rax,[bm_env_ptr]
@@ -400,7 +455,6 @@ run_decode_pool:
 ;   /profb : one batched prefill chunk (G8_PROFB_T tokens), via flush_graph
 ; Both run real work: the model state moves on.
 ; ----------------------------------------------------------------------------
-%define G8_PROFB_T 15
 
 g8_pm_now:
     mov rax,[bm_env_ptr]
@@ -594,7 +648,7 @@ g8_profile:
     pop r13
     ret
 
-; /profb: one prefill chunk of G8_PROFB_T tokens, op by op
+; /profb: one prefill chunk of [g8_profb_t] tokens, op by op
 g8_profile_batch:
     cmp byte [dec_ready],0
     jne .go
@@ -602,16 +656,21 @@ g8_profile_batch:
     jmp sys_write_str
 .go:
     mov rax,[position]
-    add rax,G8_PROFB_T
+    mov ecx,[g8_profb_t]
+    add rax,rcx
     cmp rax,[max_seq]
     ja .full
     call g8_prof_begin
     mov byte [g8_prof_dyn],1
     lea rsi,[g8_profb_ids]
-    mov edx,G8_PROFB_T
+    mov edx,[g8_profb_t]
     call forward
     mov byte [g8_prof_dyn],0
     lea rdi,[g8_p_hdrb]
+    call sys_write_str
+    mov edi,[g8_profb_t]
+    call sys_print_u64
+    lea rdi,[g8_nl]
     call sys_write_str
     call g8_prof_report
     lea rdi,[g8_p_noteb]

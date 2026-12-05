@@ -208,7 +208,7 @@ def t_gemv_bt(p, nb, flags):
         for r in range(m):
             v = dots[r] * (sigmoid(sc[b]) if flags & 2 else 1.0)
             exp.append(v + (y0[b * m + r] if flags & 1 else 0.0))
-    p.case(f"k_gemv_q8_1w_bt T={nb} f={flags}", "k_gemv_q8_1w_bt", ((m + 7) // 8, 1),
+    p.case(f"k_gemv_q8_1w_bt T={nb} f={flags}", "k_gemv_q8_1w_bt", ((m + 7) // 8, (nb + 7) // 8),
            [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0x24, "I", flags),
             (0xf8, "I", nb)],
            [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
@@ -224,10 +224,31 @@ def t_swiglu_bt(p, nb):
     for b in range(nb):
         xb = x[b * k:(b + 1) * k]
         exp += [silu(g) * u for g, u in zip(gemv_ref(wg, xb), gemv_ref(wu, xb))]
-    p.case(f"k_gemv_q8_swiglu_1w_bt T={nb}", "k_gemv_q8_swiglu_1w_bt", ((m + 3) // 4, 1),
+    p.case(f"k_gemv_q8_swiglu_1w_bt T={nb}", "k_gemv_q8_swiglu_1w_bt", ((m + 3) // 4, (nb + 7) // 8),
            [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0xf8, "I", nb)],
            [dict(init=rg, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
             dict(expect=pf(exp), arg=0x10), dict(init=ru, arg=0x28)])
+
+
+def t_gemm(p, nb, flags):
+    m, k = 128, 512
+    raw, w = p.q8_rows(m, k)
+    x, y0, sc = p.u(nb * k), p.u(nb * m), p.u(nb, -3, 3)
+    exp = []
+    for b in range(nb):
+        dots = gemv_ref(w, x[b * k:(b + 1) * k])
+        for r in range(m):
+            v = dots[r] * (sigmoid(sc[b]) if flags & 2 else 1.0)
+            if flags & 4:
+                v = silu(y0[b * m + r]) * v
+            elif flags & 1:
+                v += y0[b * m + r]
+            exp.append(v)
+    p.case(f"k_gemm_q8_g8 T={nb} f={flags}", "k_gemm_q8_g8", (m // 64, (nb + 63) // 64),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0x24, "I", flags),
+            (0xf8, "I", nb)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(init=pf(y0), expect=pf(exp), arg=0x10), dict(init=pf(sc), arg=0x28)])
 
 
 def t_rms_swiglu(p):
@@ -461,6 +482,9 @@ def main():
     t_gemv_bt(p, 20, 1)
     t_swiglu_bt(p, 9)
     t_swiglu_bt(p, 15)
+    t_gemm(p, 70, 3)
+    t_gemm(p, 16, 0)
+    t_gemm(p, 40, 4)
     t_rms_swiglu(p)
     t_conv4(p, 1)
     t_conv4(p, 20)

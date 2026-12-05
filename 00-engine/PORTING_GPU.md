@@ -94,7 +94,7 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
   - An M3b test pack checks every kernel against a Python reference before the engine starts.
 - **Measured on a real RX 580 8 GB (Qwen3.5-0.8B Q8_0):**
   - Decode: 204 tok/s.
-  - Prefill: ~1150 tok/s, in batched chunks of up to 15 tokens.
+  - Prefill: ~2400 tok/s on a 377-token prompt (Q8 GEMM from 64 tokens, up to 512 tokens per graph).
   - Attention past 1024 tokens: striped kernels.
 - **Details:** [`PORTING_POLARIS.md`](PORTING_POLARIS.md).
 
