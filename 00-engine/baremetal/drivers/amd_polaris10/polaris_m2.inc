@@ -234,6 +234,13 @@ pol_dev_select:
     push rcx
     push rsi
     push rdi
+    ; the BAR-window allocator lives in state.inc: carry it with the block
+    mov rax,[m2_vram_base]
+    mov [pol_m2_vram],rax
+    mov rax,[m2_vram_cur]
+    mov [pol_m2_vram+8],rax
+    mov rax,[m2_vram_limit]
+    mov [pol_m2_vram+16],rax
     mov eax,[pol_dev_cur]
     imul eax,eax,POL_DEV_BYTES
     lea rdi,[pol_dev_slots]
@@ -250,12 +257,100 @@ pol_dev_select:
     lea rdi,[pol_dev_begin]
     mov ecx,POL_DEV_BYTES/8
     rep movsq
+    mov rax,[pol_m2_vram]
+    mov [m2_vram_base],rax
+    mov rax,[pol_m2_vram+8]
+    mov [m2_vram_cur],rax
+    mov rax,[pol_m2_vram+16]
+    mov [m2_vram_limit],rax
     pop rdi
     pop rsi
     pop rcx
 .r15:
     mov r15,[pol_mmio]
     ret
+
+; ----------------------------------------------------------------------------
+; pol_fb_relocate (r15 = MMIO): move this card's VRAM in its MC address space
+; to base + card * size, so every card's VRAM has its own address (the engine
+; uses one value as the CPU pointer and the GPU address of a BAR-window
+; buffer, and the CPU maps each card's BAR0 at that address). The sequence is
+; gmc_v8_0_mc_program's (SR-IOV branch): FB_LOCATION, then the HDP
+; non-surface aperture the BAR0 window goes through. Card 0 keeps the VBIOS
+; location: its GOP scanout lives there. Only FB_LOCATION and the HDP
+; non-surface base change; the rest stays as the VBIOS left it, as on card 0.
+; ----------------------------------------------------------------------------
+pol_fb_relocate:
+    call .dump
+    ; MC idle (gmc_v8_0_wait_for_idle: MCB/MCC/MCD/VMC busy bits)
+    mov ecx,1000000
+.idle:
+    PRD mmSRBM_STATUS
+    test eax,0x3f00
+    jz .idle_ok
+    pause
+    dec ecx
+    jnz .idle
+.idle_ok:
+    ; lock out the VGA aperture, stop VGA render
+    PRD mmVGA_HDP_CONTROL
+    or eax,0x10                         ; VGA_MEMORY_DISABLE
+    PWR mmVGA_HDP_CONTROL,eax
+    PRD mmVGA_RENDER_CONTROL
+    and eax,~0x30000                    ; VGA_VSTATUS_CNTL = 0
+    PWR mmVGA_RENDER_CONTROL,eax
+    PRD mmMC_VM_FB_LOCATION
+    mov ecx,eax
+    movzx edx,ax                        ; base >> 24
+    shr ecx,16                          ; top >> 24
+    sub ecx,edx
+    inc ecx                             ; size in 16 MiB units
+    imul ecx,[pol_dev_cur]
+    add edx,ecx                         ; new base >> 24
+    mov ecx,eax
+    shr ecx,16
+    sub ecx,eax                         ; (top - base) >> 24 (low half)
+    movzx ecx,cx
+    add ecx,edx                         ; new top >> 24
+    cmp ecx,0xffff
+    ja .out                             ; past the 40-bit MC space: keep it
+    ; Only the location moves: the system aperture stays off and the HDP
+    ; non-surface INFO / SIZE keep the VBIOS values, as on card 0
+    shl ecx,16
+    or ecx,edx
+    PWR mmMC_VM_FB_LOCATION,ecx
+    shl edx,16                          ; base >> 8
+    PWR mmHDP_NONSURFACE_BASE,edx
+    mov ecx,1000000
+.idle2:
+    PRD mmSRBM_STATUS
+    test eax,0x3f00
+    jz .moved
+    pause
+    dec ecx
+    jnz .idle2
+.moved:
+    lea rdi,[k_pol_fbmove]
+    mov esi,[r15+mmMC_VM_FB_LOCATION*4]
+    call pol_field
+    call nl
+    call .dump
+.out:
+    ret
+; one line: the registers that carry a VRAM address or gate the VGA path
+.dump:
+    PSHOW k_pol_fbloc,mmMC_VM_FB_LOCATION
+    PSHOW k_pol_saplo,mmMC_VM_SYSTEM_APERTURE_LOW_ADDR
+    PSHOW k_pol_saphi,mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR
+    PSHOW k_pol_sapdef,mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR
+    PSHOW k_pol_hdpnb,mmHDP_NONSURFACE_BASE
+    PSHOW k_pol_hdpni,mmHDP_NONSURFACE_INFO
+    PSHOW k_pol_hdpns,mmHDP_NONSURFACE_SIZE
+    PSHOW k_pol_vgamb,mmVGA_MEMORY_BASE_ADDRESS
+    PSHOW k_pol_vgahdp,mmVGA_HDP_CONTROL
+    PSHOW k_pol_vgarc,mmVGA_RENDER_CONTROL
+    PSHOW k_pol_srbm,mmSRBM_STATUS
+    jmp nl
 
 ; ----------------------------------------------------------------------------
 ; pol_card_init(r12 = pci_list record, ebx = its index, rax = PCI ID entry)
@@ -368,6 +463,13 @@ pol_card_init:
     cmp qword [pol_vram_bar_len],0
     je .no_mmio
 
+    cmp dword [pol_dev_cur],0
+    je .fb_home
+    call pol_fb_relocate
+    jmp .fb_done
+.fb_home:
+    call pol_fb_relocate.dump
+.fb_done:
     PSHOW k_pol_memsize,mmCONFIG_MEMSIZE
     PSHOW k_pol_fbloc,mmMC_VM_FB_LOCATION
     PSHOW k_pol_gbaddr,mmGB_ADDR_CONFIG

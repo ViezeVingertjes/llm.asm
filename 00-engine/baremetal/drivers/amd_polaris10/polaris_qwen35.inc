@@ -165,7 +165,24 @@ pol_q35_submit:
     mov rsi,rax
     mov rdi,[pol_work_cpu]
     add rdi,POL_W_HAL_FENCE
-    jmp pol_hal_wait_u64
+    call pol_hal_wait_u64
+    test eax,eax
+    jz .hung
+    ret
+.hung:
+    ; timed out: where the compute queue stopped (IB read pointer = the
+    ; dispatch it is on) and what the CP / shader arrays are doing
+    push r15
+    mov r15,[pol_mmio]
+    call pol_cp_dump
+    PSHOW k_pol_ibbase,mmCP_HQD_IB_BASE_ADDR
+    PSHOW k_pol_ibbasehi,mmCP_HQD_IB_BASE_ADDR_HI
+    PSHOW k_pol_ibrptr,mmCP_HQD_IB_RPTR
+    PSHOW k_pol_pqrptr,mmCP_HQD_PQ_RPTR
+    PSHOW k_pol_pqwptr,mmCP_HQD_PQ_WPTR
+    PSHOW k_pol_wfact,mmSPI_CSQ_WF_ACTIVE_STATUS
+    call nl
+    pop r15
 .bad:
     xor eax,eax
     ret
@@ -181,6 +198,17 @@ pol_q35_dma:
 
 pol_q35_wait:
     mov eax,1                           ; submits are synchronous
+    ret
+
+; pol_q35_select(edi = engine device 0..ndev-1): later alloc, DMA and submit
+; calls go to that card
+pol_q35_select:
+    push r15
+    mov eax,edi
+    lea rcx,[pol_q35_devs]
+    movzx ecx,byte [rcx+rax]
+    call pol_dev_select
+    pop r15
     ret
 
 ; ----------------------------------------------------------------------------
@@ -199,6 +227,28 @@ pol_run_qwen35:
     say k_pol_q35_overlap
     jmp .out
 .pool_ok:
+    ; every card that passed M2..M3b is an engine device: CPU alias of its
+    ; BAR window and its engine VRAM range (each card's VRAM has its own MC
+    ; address, pol_fb_relocate, so one VA means one card)
+    mov dword [pol_q35_ndev],0
+    xor r12d,r12d
+.dev:
+    cmp r12d,[pol_dev_count]
+    jae .devs_done
+    lea rax,[pol_dev_ok]
+    cmp byte [rax+r12],0
+    je .dev_next
+    test r12d,r12d
+    jnz .dev_take
+    test dword [pol_gpus_want],0x100    ; LlmGpus bit 8: leave card 0 out (tests)
+    jnz .dev_next
+.dev_take:
+    mov ecx,r12d
+    call pol_dev_select
+    mov eax,[pol_q35_ndev]
+    lea rdx,[pol_q35_devs]
+    mov [rdx+rax],r12b
+    inc dword [pol_q35_ndev]
     ; CPU alias: VA [pol_fb_mc] -> BAR0, write-combined
     mov rdi,[pol_fb_mc]
     mov rsi,[pol_vram_bar]
@@ -206,8 +256,6 @@ pol_run_qwen35:
     shr r8,12
     mov r9d,WC_BITS
     call map_pages
-    mov rax,cr3
-    mov cr3,rax
     ; engine VRAM: everything past the BAR window
     mov rax,[pol_vram_bar_len]
     add rax,0x1fffff
@@ -217,11 +265,25 @@ pol_run_qwen35:
     mov rax,[pol_fb_mc]
     add rax,[pol_vram_bytes]
     mov [pol_q35_vram_end],rax
+    lea rdi,[k_pol_card]
+    mov esi,r12d
+    call pol_field
     lea rdi,[k_pol_q35_vram]
     mov rsi,[pol_q35_vram_end]
     sub rsi,[pol_q35_vram_cur]
     call pol_field
+    lea rdi,[k_pol_q35_at]
+    mov rsi,[pol_q35_vram_cur]
+    call pol_field
     call nl
+.dev_next:
+    inc r12d
+    jmp .dev
+.devs_done:
+    mov rax,cr3
+    mov cr3,rax
+    movzx ecx,byte [pol_q35_devs]       ; engine device 0
+    call pol_dev_select
     ; zero the arena and copy the engine to VA 0x400000
     mov edi,0x400000
     mov ecx,(POL_Q35_ARENA_PAGES * 4096) / 8
@@ -296,6 +358,13 @@ pol_run_qwen35:
     mov [rbx+216],rax                   ; ENV_OS_RUN
     mov qword [rbx+224],0               ; ENV_PLE_BASE: no PLE table yet
     mov qword [rbx+232],0               ; ENV_PLE_SIZE
+    lea rax,[pol_q35_select]
+    mov [rbx+240],rax                   ; ENV_GPU_SELECT
+    movzx eax,byte [pol_gpus_want]
+    shl rax,32
+    mov ecx,[pol_q35_ndev]
+    or rax,rcx
+    mov [rbx+248],rax                   ; ENV_GPU_COUNT: devices | wanted << 32
     lea rdi,[k_pol_q35_go]
     call puts
     call nl

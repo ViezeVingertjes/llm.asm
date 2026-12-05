@@ -36,6 +36,13 @@
 %define mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR 0x080e ; [hdr]
 %define mmMC_VM_MX_L1_TLB_CNTL          0x0819  ; [hdr]
 %define mmMC_VM_FB_OFFSET               0x081a  ; [hdr]
+%define mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR 0x080f ; gmc_8_1_d.h
+%define mmVGA_RENDER_CONTROL            0x00c0  ; dce_11_2_d.h
+%define mmVGA_MEMORY_BASE_ADDRESS       0x00c4
+%define mmVGA_HDP_CONTROL               0x00ca
+%define mmHDP_NONSURFACE_BASE           0x0b01  ; oss_3_0_d.h
+%define mmHDP_NONSURFACE_INFO           0x0b02
+%define mmHDP_NONSURFACE_SIZE           0x0b03
 
 ; --- GRBM / RLC ------------------------------------------------------------
 %define mmGRBM_STATUS                   0x2004  ; [hdr]
@@ -81,6 +88,10 @@
 %define mmCP_HQD_PQ_WPTR_POLL_ADDR_HI   0x3253  ; [hdr]
 %define mmCP_HQD_PQ_DOORBELL_CONTROL    0x3254  ; [hdr]
 %define mmCP_HQD_PQ_WPTR                0x3255  ; [hdr]
+%define mmCP_HQD_IB_BASE_ADDR           0x3257  ; gfx_8_0_d.h
+%define mmCP_HQD_IB_BASE_ADDR_HI        0x3258
+%define mmCP_HQD_IB_RPTR                0x3259
+%define mmSPI_CSQ_WF_ACTIVE_STATUS      0x24db
 %define mmCP_HQD_PQ_CONTROL             0x3256  ; [hdr]
 %define mmCP_HQD_DEQUEUE_REQUEST        0x325d  ; [hdr]
 %define mmCP_MQD_CONTROL                0x3267  ; [hdr]

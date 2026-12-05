@@ -256,6 +256,8 @@ pol_trace_guid: dd 0x6c6c6d61
                 dw 0x736d, 0x4f53
                 db 0x80, 0x00, 0x70, 0x6f, 0x73, 0x74, 0x00, 0x01
 k_pol_trace_name: dw __utf16__('LlmPost'), 0
+k_pol_gpus_name: dw __utf16__('LlmGpus'), 0
+pol_gpus_size: dq 0
 pol_trace_n:   dd 0
 align 8
 pol_trace_buf: times 30 dq 0
@@ -296,6 +298,21 @@ k_pol_fmm:     db ` fence(MM_DATA)=`,0
 k_pol_o0:      db ` out[0]=`,0
 k_pol_err:     db `POLARIS M2 ERR step=`,0
 k_pol_card:    db `GPU `,0
+k_pol_q35_at:  db ` from MC `,0
+k_pol_ibbase:  db `HUNG IB_BASE=`,0
+k_pol_ibbasehi: db ` HI=`,0
+k_pol_ibrptr:  db ` IB_RPTR=`,0
+k_pol_pqrptr:  db ` PQ_RPTR=`,0
+k_pol_pqwptr:  db ` PQ_WPTR=`,0
+k_pol_wfact:   db ` WF_ACTIVE=`,0
+k_pol_fbmove:  db `VRAM moved: MC_VM_FB_LOCATION=`,0
+k_pol_sapdef:  db ` SAP_DEF=`,0
+k_pol_hdpnb:   db ` HDP_NS_BASE=`,0
+k_pol_hdpni:   db ` INFO=`,0
+k_pol_hdpns:   db ` SIZE=`,0
+k_pol_vgamb:   db ` VGA_MEM_BASE=`,0
+k_pol_vgahdp:  db ` VGA_HDP=`,0
+k_pol_vgarc:   db ` VGA_RENDER=`,0
 k_pol_bus:     db ` bus=`,0
 
 ; --- Driver state (lives in the writable data image) --------------------------
@@ -308,10 +325,14 @@ pol_sys_end:      dq 0
 pol_gpu_ops:      times 8 dq 0          ; hal/gpu_ops.inc vtable (pol_hal_publish)
 pol_dev_cur:      dd 0                  ; card whose state is in the block below
 pol_dev_count:    dd 0                  ; cards found by gpu_probe
+pol_q35_ndev:     dd 0                  ; engine devices (cards that passed)
+pol_q35_devs:     times POL_MAX_DEV db 0 ; engine device -> card
+pol_gpus_want:    dd 0                  ; NV variable LlmGpus: cards (0: engine decides), bit 8: skip card 0
 pol_dev_ok:       times POL_MAX_DEV db 0 ; card passed M2..M3b
 ; Per card: pol_dev_select swaps this block with the card's slot.
 align 16, db 0
 pol_dev_begin:
+pol_m2_vram:      dq 0, 0, 0            ; m2_vram_base/cur/limit (state.inc) of this card
 pol_mmio:         dq 0
 pol_mmio_len:     dq 0
 pol_vram_bar:     dq 0

@@ -28,7 +28,7 @@ section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 g8_bad_qwen4: db 'gfx803: Qwen4 static graph pools are not ported yet',10,0
 g8_bad_kernel: db 'gfx803: kernel not ported: ',0
-g8_bad_submit: db 'gfx803: GPU submit timed out',10,0
+g8_bad_submit: db 'gfx803: GPU submit timed out',0
 g8_nl: db 10,0
 g8_p_hdr: db 10,'gfx803 /prof: decode graph one dispatch per submit (us, barrier IB subtracted)',10,0
 g8_p_none: db '/prof: no decode graph yet (send a prompt first)',10,0
@@ -90,13 +90,28 @@ target_pool: resq 1
 
 section .text
 device_init:
+    push rbx
     call gpu_init
     test rax,rax
     js fail_gpu
+    call g8_plan
     mov edi,1048576
     mov esi,1|2|8
     call alloc_checked
-    mov [ctrl],rax
+    mov [ctrl],rax                  ; sysmem: one for all cards
+    cmp dword [g8_ndev],1
+    jbe .one
+    mov rdi,[dim]
+    imul rdi,CHUNK*4
+    mov esi,2
+    call alloc_checked
+    mov [g8_bounce],rax             ; hidden state between cards
+.one:
+    mov ebx,[g8_ndev]
+.dev:                               ; last card first: ends on card 0
+    dec ebx
+    mov edi,ebx
+    call g8_dev_switch
     mov edi,G8_POOL_BYTES
     mov esi,2|8|16
     call alloc_checked
@@ -121,13 +136,19 @@ device_init:
     mov esi,2|16
     call alloc_checked
     mov [stage],rax
-    mov rdi,[data_bytes]
+    ; this card's byte range of the GGUF data; [weights] is biased so
+    ; tensor.offset + [weights] addresses it
+    mov rdi,[g8_w_hi+rbx*8]
+    sub rdi,[g8_w_lo+rbx*8]
     xor esi,esi
     call alloc_checked
-    mov [weights],rax
     mov r12,rax
+    sub rax,[g8_w_lo+rbx*8]
+    mov [weights],rax
     mov r13,[data_base]
-    mov r14,[data_bytes]
+    add r13,[g8_w_lo+rbx*8]
+    mov r14,[g8_w_hi+rbx*8]
+    sub r14,[g8_w_lo+rbx*8]
 .upload:
     mov r15d,16<<20
     cmp r14,r15
@@ -146,6 +167,9 @@ device_init:
     add r13,r15
     sub r14,r15
     jnz .upload
+    test ebx,ebx
+    jnz .dev
+    pop rbx
     mov dword [grid_y],1
     mov dword [grid_z],1
     mov dword [k_block_x],32
@@ -388,6 +412,8 @@ g8_upload:
 
 ; Submit the IB of pool RDI with ESI ops and wait.
 g8_run:
+    mov [g8_run_ops],esi
+    mov [g8_run_pool],rdi
     mov rax,rdi
     lea rdi,[rax+G8_IB_OFF]
     imul esi,esi,G8_OP_DW
@@ -399,6 +425,33 @@ g8_run:
     ret
 .tmo:
     lea rdi,[g8_bad_submit]
+    call sys_write_str
+    lea rdi,[g8_m_card]
+    call sys_write_str
+    mov edi,[g8_cur_dev]
+    call sys_print_u64
+    lea rdi,[g8_m_ops]
+    call sys_write_str
+    mov edi,[g8_run_ops]
+    call sys_print_u64
+    lea rdi,[g8_m_pos]
+    call sys_write_str
+    mov rdi,[position]
+    call sys_print_u64
+    lea rdi,[g8_m_batch]
+    call sys_write_str
+    mov rdi,[batch]
+    call sys_print_u64
+    lea rdi,[g8_m_pool]
+    call sys_write_str
+    mov rax,[g8_run_pool]
+    xor edi,edi
+    cmp rax,[qmd_pool]
+    je .pool_kind
+    inc edi
+.pool_kind:
+    call sys_print_u64
+    lea rdi,[g8_nl]
     jmp fatal
 
 ; Submit the dynamic graph built in the host buffers into [qmd_pool].
@@ -425,6 +478,8 @@ flush_graph:
 
 ; Upload the persistent decode graph (dec_fwd_cnt forward ops, then the head).
 bake_decode_pool:
+    mov eax,[g8_cur_dev]
+    mov [g8_last_dev],eax
     mov rax,[pending]
     mov [dec_tot_cnt],rax
     lea rdi,[g8_dec_kidx]
@@ -441,6 +496,7 @@ bake_decode_pool:
 ; EDI = 1: forward + head + argmax, 0: forward only.
 run_decode_pool:
     push r12
+    push rbx
     mov r12d,edi
     cmp qword [position],1024
     setae al
@@ -448,6 +504,21 @@ run_decode_pool:
     je .ready
     call build_decode_graph
 .ready:
+    ; one segment per card (host_multi_gfx803.asm), the last one with the head
+    xor ebx,ebx
+.seg:
+    cmp ebx,[g8_nseg]
+    jae .last
+    mov edi,[g8_seg_dev+rbx*4]
+    call .enter
+    mov rdi,[dec_pool]
+    mov esi,[g8_seg_cnt+rbx*4]
+    call g8_run
+    inc ebx
+    jmp .seg
+.last:
+    mov edi,[g8_last_dev]
+    call .enter
     mov esi,[dec_fwd_cnt]
     test r12d,r12d
     jz .go
@@ -455,8 +526,15 @@ run_decode_pool:
 .go:
     mov rdi,[dec_pool]
     call g8_run
+    pop rbx
     pop r12
     ret
+; first segment: the token starts on its card; later ones: the hidden state
+; follows
+.enter:
+    test ebx,ebx
+    jnz g8_hop
+    jmp g8_dev_switch
 
 ; ----------------------------------------------------------------------------
 ; Profiling, timed with the ACPI PM timer (3.579545 MHz). Each op is submitted
@@ -688,3 +766,5 @@ g8_profile_batch:
 .full:
     lea rdi,[g8_p_full]
     jmp sys_write_str
+
+%include "host_multi_gfx803.asm"
