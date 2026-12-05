@@ -1226,13 +1226,15 @@ k_attn_merge_stripes:
 // Same kernargs as the 1w kernels plus +0xf8 u32 T (tokens); grid y = 1.
 // host_device_gfx803.asm launch_ex switches to these when grid_y > 1.
 //
-// Per 256-column step the 128 threads load the x tile of the token group
-// (8 tokens x 256 floats = 8 KiB; thread t: token t >> 4, 16 floats) in the
-// same batch as the weights, store it to LDS, and every lane then reads its
-// 8 columns per token from LDS: one memory wait per step instead of one per
-// token. The loop is software-pipelined: once a step's weights are
-// dequantised and its tile is in LDS, the staging registers are free, so
-// the next step's loads are issued before this step's math. Groups of 16 tokens (weights read once per 15-token chunk) measured
+// Per 256-column step the x tile of the token group (8 tokens x 256 floats
+// = 8 KiB) goes straight from memory into LDS (buffer_load_dword ... lds,
+// wave w: tokens 4w .. 4w + 3, 256 bytes per instruction), and every lane
+// then reads its 8 columns per token from LDS: one memory wait per step
+// instead of one per token, and no VGPRs for the tile. The weights are
+// software-pipelined: once a step's weights are dequantised, the next
+// step's weight loads are issued before this step's math; the next tile
+// is loaded after the math, once every wave is done with this one.
+// Groups of 16 tokens (weights read once per 15-token chunk) measured
 // slower on the RX 580: the extra VGPRs cost occupancy, and LDS reads, not
 // weight reads, bound these kernels. k_gemv_q8_1w_bt therefore computes two
 // rows per half (each x read feeds both); swiglu stays at one row, since two
@@ -1277,26 +1279,30 @@ k_attn_merge_stripes:
 .endm
 
 // Setup shared by both kernels (after Q8_LANE_SETUP, s30 = M, s31 = K):
-// v10 = clamped row * row_stride, v4 = first tile token of this thread,
-// v5 = its LDS write address, v9 = its x byte offset in a token group,
-// s42 = K * 4, s44 = 0 (first token group)
+// v10 = clamped row * row_stride, v9 = lane in wave * 4 (tile load address),
+// s42 = K * 4, s60 = first tile token of this wave, s61-s64 = its 4 tokens'
+// x byte offsets in a token group, s65 = their first LDS row (bytes),
+// s44 = 0 (first token group)
 .macro BT_SETUP
     s_add_u32 s37, s30, -1
     v_min_u32 v9, s37, v3
     v_mul_lo_u32 v10, v9, s32
     s_lshl_b32 s42, s31, 2
-    v_lshrrev_b32 v4, 4, v0
-    v_and_b32 v5, 15, v0
-    v_lshlrev_b32 v5, 6, v5
-    v_mul_lo_u32 v9, v4, s42
-    v_add_u32 v9, vcc, v9, v5
-    v_lshlrev_b32 v27, 10, v4
-    v_add_u32 v5, vcc, v27, v5
+    v_and_b32 v9, 63, v0
+    v_lshlrev_b32 v9, 2, v9
+    v_readfirstlane_b32 s60, v0
+    s_lshr_b32 s60, s60, 6
+    s_lshl_b32 s60, s60, 2
+    s_mul_i32 s61, s60, s42
+    s_add_u32 s62, s61, s42
+    s_add_u32 s63, s62, s42
+    s_add_u32 s64, s63, s42
+    s_lshl_b32 s65, s60, 10
     s_mov_b32 s44, 0
 .endm
 
 // Group start: s40 = tokens (<= 8), x buffer at token s44, offsets reset,
-// s39 = K / 256, s[50:51] = threads whose tile token < s40
+// s39 = K / 256
 .macro BT_GROUP
     s_sub_u32 s40, s43, s44
     s_min_u32 s40, s40, 8
@@ -1306,32 +1312,30 @@ k_attn_merge_stripes:
     v_add_u32 v12, vcc, v10, v7
     v_mov_b32 v13, v9
     s_lshr_b32 s39, s31, 8
-    v_cmp_gt_u32 s[50:51], s40, v4
 .endm
 
-// x tile loads of this step -> v[\t:\t+15]
-.macro BT_TILE_LD t
-    s_mov_b64 s[52:53], exec
-    s_and_b64 exec, exec, s[50:51]
-    buffer_load_dwordx4 v[\t:\t+3], v13, s[8:11], 0 offen
-    buffer_load_dwordx4 v[\t+4:\t+7], v13, s[8:11], 0 offen offset:16
-    buffer_load_dwordx4 v[\t+8:\t+11], v13, s[8:11], 0 offen offset:32
-    buffer_load_dwordx4 v[\t+12:\t+15], v13, s[8:11], 0 offen offset:48
-    s_mov_b64 exec, s[52:53]
+// This step's x tile straight into LDS: this wave's tokens below s40, one
+// 256-byte row piece per instruction (LDS address = M0 + offset + lane * 4).
+// The caller has made sure every wave is done reading the previous tile.
+.macro BT_TILE_DMA
+    .irp i, 0, 1, 2, 3
+    s_add_u32 s69, s60, \i
+    s_cmp_le_u32 s40, s69
+    s_cbranch_scc1 .Ltd_end\@
+    s_add_u32 m0, s65, \i*1024
+    buffer_load_dword v13, s[8:11], s[61+\i] offen lds
+    buffer_load_dword v13, s[8:11], s[61+\i] offen offset:256 lds
+    buffer_load_dword v13, s[8:11], s[61+\i] offen offset:512 lds
+    buffer_load_dword v13, s[8:11], s[61+\i] offen offset:768 lds
+    .endr
+.Ltd_end\@:
+    s_mov_b32 m0, -1
 .endm
 
-// After the loads: all waves done with the previous tile, store this one
-.macro BT_TILE_ST t
+// Step start: this step's tile and weights loaded, every wave's tile part
+// in LDS
+.macro BT_TILE_WAIT
     s_waitcnt vmcnt(0)
-    s_barrier
-    s_mov_b64 s[52:53], exec
-    s_and_b64 exec, exec, s[50:51]
-    ds_write_b128 v5, v[\t:\t+3]
-    ds_write_b128 v5, v[\t+4:\t+7] offset:16
-    ds_write_b128 v5, v[\t+8:\t+11] offset:32
-    ds_write_b128 v5, v[\t+12:\t+15] offset:48
-    s_mov_b64 exec, s[52:53]
-    s_waitcnt lgkmcnt(0)
     s_barrier
 .endm
 
@@ -1400,9 +1404,10 @@ k_attn_merge_stripes:
 // consecutive rows, so every x value read from LDS feeds two rows and a
 // workgroup's x tile serves 8 rows. grid = ((M + 7) / 8, 1, 1)
 // VGPRs: row 0: offsets v11/v12, raw v14-17, w v40-47, acc v48-55;
-// row 1: clamped row * stride v28, offsets v29/v30, raw v72-75, w v32-39,
-// acc v76-83; x v18-25, tile staging v56-71
-// @k k_gemv_q8_1w_bt vgpr=84 sgpr=80 lds=8192 block=128
+// row 1: clamped row * stride v28, offsets v29/v30, raw v2-5, w v32-39,
+// acc v56-63; x v18-25. The row (v3) is only needed for the stores, so it
+// is recomputed there and its register holds row 1's raw weights.
+// @k k_gemv_q8_1w_bt vgpr=64 sgpr=80 lds=8192 block=128
 .p2align 8
 k_gemv_q8_1w_bt:
     s_load_dwordx8 s[24:31], s[0:1], 0x0        // w x y M K
@@ -1432,40 +1437,48 @@ k_gemv_q8_1w_bt:
     BT_GROUP
     v_add_u32 v29, vcc, v28, v6
     v_add_u32 v30, vcc, v28, v7
-    .irp i, 48, 49, 50, 51, 52, 53, 54, 55, 76, 77, 78, 79, 80, 81, 82, 83
+    .irp i, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
     v_mov_b32 v[\i], 0
     .endr
-    // software pipeline: step k + 1's loads go out before step k's math
-    BT_TILE_LD 56
+    s_barrier                                   // previous group's tile read
+    BT_TILE_DMA
     Q8LD s[4:7], v12, v11, 14
-    Q8LD s[4:7], v30, v29, 72
+    Q8LD s[4:7], v30, v29, 2
 .Lb1_k:
-    BT_TILE_ST 56
+    BT_TILE_WAIT
     Q8DQ v12, 14, 40
-    Q8DQ v30, 72, 32
+    Q8DQ v30, 2, 32
     v_add_u32 v29, vcc, 0x110, v29
     v_add_u32 v30, vcc, 0x110, v30
     BT_ADVANCE
     s_cbranch_scc0 .Lb1_math                    // last step: nothing to load
-    BT_TILE_LD 56
+    // software pipeline: step k + 1's weights go out before step k's math
     Q8LD s[4:7], v12, v11, 14
-    Q8LD s[4:7], v30, v29, 72
+    Q8LD s[4:7], v30, v29, 2
 .Lb1_math:
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
     BTX \t, .Lb1_kn
     DOT8 48+\t, 40, 18
-    DOT8 76+\t, 32, 18
+    DOT8 56+\t, 32, 18
     .endr
 .Lb1_kn:
     s_cmp_lg_u32 s39, 0
-    s_cbranch_scc1 .Lb1_k
+    s_cbranch_scc0 .Lb1_done
+    s_barrier                                   // every wave done with the tile
+    BT_TILE_DMA
+    s_branch .Lb1_k
+.Lb1_done:
+    v_lshrrev_b32 v3, 5, v0                     // row 0 again
+    v_lshlrev_b32 v3, 1, v3
+    s_lshl_b32 s36, s2, 3
+    v_add_u32 v3, vcc, s36, v3
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
     BT1_ST \t, .Lb1_r1, 48, v3, a
     .endr
 .Lb1_r1:
     v_add_u32 v16, vcc, 1, v3                   // row 1 (raw regs are free)
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
-    BT1_ST \t, .Lb1_gn, 76, v16, b
+    BT1_ST \t, .Lb1_gn, 56, v16, b
     .endr
 .Lb1_gn:
     s_add_u32 s44, s44, 8
@@ -1477,9 +1490,8 @@ k_gemv_q8_1w_bt:
 // ----------------------------------------------------------------------------
 // k_gemv_q8_swiglu_1w_bt: k_gemv_q8_swiglu_1w for T tokens.
 // grid = ((M + 3) / 4, 1, 1)
-// VGPRs: x v18-25, wu v32-39, wg v40-47, acc g v48-55, acc u v56-63,
-// tile staging v64-79
-// @k k_gemv_q8_swiglu_1w_bt vgpr=80 sgpr=80 lds=8192 block=128
+// VGPRs: x v18-25, wu v32-39, wg v40-47, acc g v48-55, acc u v56-63
+// @k k_gemv_q8_swiglu_1w_bt vgpr=64 sgpr=80 lds=8192 block=128
 .p2align 8
 k_gemv_q8_swiglu_1w_bt:
     s_load_dwordx8 s[24:31], s[0:1], 0x0        // wg x y M K
@@ -1506,17 +1518,17 @@ k_gemv_q8_swiglu_1w_bt:
     .irp i, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
     v_mov_b32 v[\i], 0
     .endr
-    // software pipeline: step k + 1's loads go out before step k's math
-    BT_TILE_LD 64
+    s_barrier                                   // previous group's tile read
+    BT_TILE_DMA
     Q8LD s[4:7], v12, v11, 14
     Q8LD s[16:19], v12, v11, 28
 .Lb2_k:
-    BT_TILE_ST 64
+    BT_TILE_WAIT
     Q8DQ v12, 14, 40
     Q8DQ v12, 28, 32
     BT_ADVANCE
     s_cbranch_scc0 .Lb2_math                    // last step: nothing to load
-    BT_TILE_LD 64
+    // software pipeline: step k + 1's weights go out before step k's math
     Q8LD s[4:7], v12, v11, 14
     Q8LD s[16:19], v12, v11, 28
 .Lb2_math:
@@ -1527,7 +1539,11 @@ k_gemv_q8_swiglu_1w_bt:
     .endr
 .Lb2_kn:
     s_cmp_lg_u32 s39, 0
-    s_cbranch_scc1 .Lb2_k
+    s_cbranch_scc0 .Lb2_done
+    s_barrier                                   // every wave done with the tile
+    BT_TILE_DMA
+    s_branch .Lb2_k
+.Lb2_done:
     .irp t, 0, 1, 2, 3, 4, 5, 6, 7
     s_cmp_le_u32 s40, \t
     s_cbranch_scc1 .Lb2_gn

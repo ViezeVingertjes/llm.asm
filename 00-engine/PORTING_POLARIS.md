@@ -255,13 +255,17 @@ M2 RELEASE_MEM fence signaled rptr=...
   - Result: **sclk 1411 MHz, mclk 2000 MHz**, 49 °C. M3a/M3b pass. Qwen3.5-0.8B decodes at **204 tok/s** (peak 210), up from 35. One token takes 4.6 ms. The Q8 GEMVs read at ~190-200 GB/s, ~75-80% of the 256 GB/s peak.
 - **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs the batched graph in chunks of up to 15 tokens; at 16 and above the graph asks for the HMMA/prefill kernels, which are not ported.
   - The 128 threads of a workgroup load the x tile of the token group (8 tokens × 256 floats) in the same batch as the weights and share it through LDS, so each 256-column step waits on memory once.
-  - A 23-token prompt prefills in 22 ms (~1045 tok/s), and a 15-token chunk's kernels take 15.1 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
+  - A 23-token prompt prefills in 20 ms (~1150 tok/s), and a 15-token chunk's kernels take 13.5 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
   - The two `_bt` GEMVs are bound by LDS reads and occupancy, not by weight reads:
     - Groups of 16 tokens read the weights only once per chunk, yet measured slower (19.7 ms against 18.5 ms for both kernels).
     - Register blocking: in `k_gemv_q8_1w_bt` each 32-lane half computes two consecutive rows. Every x value read from LDS feeds two rows, and a workgroup's x tile serves 8 rows (grid `(M + 7) / 8`; `launch_ex` halves the grid). 84 VGPRs, still 3 waves per SIMD. The kernel went from 14.3 to 10.4 ms per chunk, and the 23-token prefill from 30 to 24 ms.
     - The same for `k_gemv_q8_swiglu_1w_bt` (gate and up weights for two rows) needs 124 VGPRs, so 2 waves per SIMD. It measured slightly slower (4.23 against 4.09 ms), and still slower with the software pipeline (3.94 against 3.83 ms), so swiglu keeps one row per half. Three waves per SIMD (84 VGPRs) cannot fit two rows: the accumulators (2 rows x gate/up x 8 tokens) take 32, the x tile staging 16 and the in-flight raw weights 16 before any dequantised weights. That would need x loaded straight into LDS (LDS DMA) or 4-token groups.
     - Split K (tried, not kept): `k_gemv_q8_1w_bt` split K over grid y (2, 4 or 8 workgroups per row block). Each wrote its partial sums to VRAM and counted itself in with an atomic; the last one added the partials. It was correct, but no faster: 10.39 ms (up to 4 splits) and 10.48 ms (up to 8) against 10.37 ms unsplit. The first version, where the last workgroup added the partials one load at a time, was slower (13.8 ms). Few workgroups are not the limit for the 1024-row matrices.
     - Software pipelining (kept, both kernels): once a step's weights are dequantised and its x tile is in LDS, the staging registers are free, so the next step's loads go out before this step's math, at no VGPR cost. `k_gemv_q8_1w_bt` 10.4 -> 9.6 ms, swiglu 4.08 -> 3.83 ms per chunk; the 23-token prefill 24 -> 22 ms.
+    - x straight into LDS (kept, both kernels): the x tile goes from memory to LDS with `buffer_load_dword ... lds` (gfx8 LDS DMA: LDS address = M0 + offset + lane * 4). Wave w loads tokens 4w .. 4w + 3, 256 bytes per instruction, with the token's x offset in `soffset` and its LDS row in M0 (set back to -1 for the `ds_read`s). The 16 tile staging VGPRs are gone. With one LDS buffer, the next tile is loaded after a step's math, once every wave is past a barrier; the next weights still go out before the math.
+      - `k_gemv_q8_swiglu_1w_bt`: 80 -> 64 VGPRs (4 waves per SIMD), 3.83 -> 3.20 ms per chunk.
+      - `k_gemv_q8_1w_bt`: 84 -> 68 VGPRs gave 9.6 -> 9.30 ms. The row register is only needed for the stores, so it is recomputed there and v2-v5 hold the second row's raw weights: 64 VGPRs (4 waves per SIMD), 8.61 ms.
+      - The 23-token prefill 22 -> 20 ms; decode unchanged (203.9 tok/s).
   - `/profb` profiles one batched chunk op by op.
 - **M4 pacing**:
   - The bring-up pauses (5 s at start, 300 ms before each SMC message, 800 ms per clock level) now sit behind `-DPOL_M4_DEBUG`.
@@ -274,10 +278,31 @@ M2 RELEASE_MEM fence signaled rptr=...
   - At ~1100 tokens: 227.5 tok/s with stripes, 184.1 tok/s with the vector kernel. Both answers are correct.
   - M3b has cases for both kernels and now takes `grid_z` (packed as `grid_y | grid_z << 16`).
   - Test commands: `/fill` adds ~1035 filler tokens to the context; `/stripes` switches between the striped and vector paths.
-- **PowerTune (measured, not enabled) and AVFS (enabled)**:
+- **PowerTune, clock gating and AVFS (all enabled)**:
   - On Linux this board caps package power at 175 W (`power1_cap`). With AVFS it runs level 7 (1411 MHz) at 1193 mV VDDGFX. Bare metal uses the DPM table's base voltage, 1150 mV.
-  - `-DPOL_M4_POWERTUNE` sends Linux's PowerTune sequence after DPM: `EnableCac` 0x53, `TDCLimitEnable` 0x169, `PkgPwrLimitEnable` 0x185, then `PkgPwrSetLimit` 0x187 at 175 W in 8.8.
-  - The SMC accepts all four, and decode speed holds (202 against 204 tok/s). But without the CAC/DIDT weights Linux programs, it estimates ~83 W at idle (0 W without `EnableCac`). The limit would act on an uncalibrated estimate, so the sequence stays off by default.
+  - PowerTune is on by default (`-DPOL_M4_NO_POWERTUNE` turns it off). After DPM starts, M4 follows Linux's `smu7_enable_didt_config`, `smu7_enable_smc_cac`, `smu7_enable_power_containment` and `smu7_power_control_set_level`:
+    1. `GCCACConfig_Polaris10`: 20 command writes to `GC_CAC_CNTL` (`GC_CAC_IND_INDEX` 0x129a / `DATA` 0x129b, index 0) in each of the 4 shader engines, selected with `GRBM_GFX_INDEX`;
+    2. the DIDT registers of SQ, DB, TD and TCP (`DIDT_IND_INDEX` 0x3280 / `DATA` 0x3281: control, OCP, stall, tuning, weights), as Linux left them, each block's `CTRL0` last;
+    3. `Didt_Block_Function` 0x301 with 0x01050303 (SQ, TCP, TD and DB on);
+    4. `EnableCac` 0x53, `TDCLimitEnable` 0x169, `PkgPwrLimitEnable` 0x185, `PkgPwrSetLimit` 0x187 at 175 W, and `OverDriveSetTargetTdp` 0x188 at the VBIOS PowerTune table's `usTDP` (145 W), all in 8.8.
+  - `tools/polaris_dpm_capture.py` reads the 36 DIDT registers from `amdgpu_regs_didt` and the TDP from the VBIOS PowerPlay table.
+  - `/health` now has `pkg_w`: each request asks the SMC for its package power estimate (`GetCurrPkgPwr`).
+  - The estimate is calibrated. Measured with a wall meter, GPU idle at the forced top clocks (1411/2000 MHz on Linux), one CPU core busy on Linux to match bare metal's spinning core:
+
+    | | Wall | SMC estimate |
+    |---|---|---|
+    | Linux, GPU idle at auto clocks | 77.5 W | 33 W |
+    | Linux, forced top clocks | 121 W | 56 W |
+    | Bare metal, forced top clocks, no clock gating | 160 W | 96 W |
+    | Bare metal, forced top clocks, clock gating | 109.6 W | 55 W |
+
+    Without clock gating, bare metal read 40 W more than Linux in the estimate and 39 W more at the wall, so the estimate is calibrated and the difference was real. Clock gating removed it: the estimate now matches Linux (55 against 56 W). At the wall bare metal is 11 W below Linux; the CPU side differs (Linux's other cores and its own load), so only the GPU estimate compares directly.
+  - Clock gating is on by default (`-DPOL_M4_NO_CG` turns it off). On Polaris the SMC runs it (`smu7_update_clock_gatings`). After the fan table, M4 sends one `EnableClockGatingFeature` 0x260 per feature in Linux's Polaris10 `cg_flags`, in Linux's order (17 messages, `smu74.h` masks):
+    1. `vi_common_set_clockgating_state_by_smu`: MC MGCG/LS, SDMA MGCG/LS, HDP MGCG/LS, BIF LS/MGCG, DRM LS, ROM;
+    2. `gfx_v8_0_polaris_update_gfx_clock_gating`: CGCG, CGLS, 3D CG, 3D LS, MGCG (CPF, RLC and others), RLC LS, CP LS.
+
+    M4 prints the resulting registers. All six match Linux: `RLC_CGTT_MGCG_OVERRIDE` ffffffe0, `RLC_CGCG_CGLS_CTRL` and `_3D` 0001003f, `CP_MEM_SLP_CNTL` and `RLC_MEM_SLP_CNTL` 00020201, `HDP_MEM_POWER_LS` 00000903. M2/M3a/M3b pass, decode stays at 203.7 tok/s and prefill at 22 ms: the RLC wakes the GFX clocks for each dispatch without changes to the launch path.
+  - With PowerTune, M3a/M3b pass, decode stays at 203.8 tok/s and prefill at 22 ms for 23 tokens; this model never reaches the limit.
   - `API_GetSclkFrequency` returns an average. With the 20 ms settle of M4c it reads below each level (~1280 MHz at the top), with or without PowerTune. Decode confirms the clock is at full speed.
   - M4 now prints the SMC's package power estimate (`pkg(W)`).
   - AVFS is on by default (`-DPOL_M4_NO_AVFS` turns it off). It follows `polaris10_thermal_avfs_enable`, between the thermal alert and the fan table:
@@ -287,9 +312,7 @@ M2 RELEASE_MEM fence signaled rptr=...
   - Its tables come with the capture. BTCGB/AVFSGB and `MaxVoltage` are inside the DPM table, already captured. `AvfsMeanNSigma` and `AvfsSclkOffsetTable` (header fields 26 and 27) are now their own regions. `tools/polaris_dpm_capture.py` also emits the droop argument and the CKS-off flag.
   - No `PerformBtc`: Linux leaves `avfs_btc_param` at 0 on Polaris, so it never sends it.
   - Result: M4 reads `FEATURE_STATUS.AVS_ON` = 1 (printed as `avfs=`). Levels 3–6 run 100–175 mV lower (level 4: 1006 against 1181 mV), and level 7 runs at 1162 mV (1150 without; Linux 1193). M3a/M3b pass, decode stays at 203.8 tok/s, and `/prof` is unchanged (4.6 ms per token).
-  - The SMC's `GetCurrPkgPwr` still reads 0 W without `EnableCac`, so the power saving is not measured.
+  - AVFS's power saving is not measured yet (`pkg_w` with and without it, under load).
 - Still to do:
-  - Faster batched GEMVs: x loaded straight into LDS (LDS DMA) to free the tile staging VGPRs.
-  - PowerTune with calibrated CAC weights.
   - Prompts of 16 tokens or more in one graph, which needs the HMMA/prefill kernels.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
