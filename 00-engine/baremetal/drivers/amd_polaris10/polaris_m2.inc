@@ -508,6 +508,9 @@ pol_card_init:
     test eax,eax
     jz .out
     call pol_run_m3b
+%ifdef POL_M3B_IGNORE
+    mov eax,1                           ; experiments: run the engine anyway
+%endif
     jmp .out
 .no_mmio:
     lea rdi,[k_pol_nommio]

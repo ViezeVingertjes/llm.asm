@@ -875,85 +875,6 @@ k_moe_router_topk_256:
     s_cbranch_scc1 .Lkr\@
 .endm
 
-// k_gemv_<q>_1w: y[b*M + r] (+)= W[r] . x[b]   (flags bit0: add to y)
-// grid = ((M + 15) / 16, batch, 1), block = 128 (4 rows per half-wave;
-// launch_ex turns the host's (M + 3) / 4 into this)
-// +0 w, +8 x, +0x10 y, +0x18 u32 M, +0x1c u32 K (multiple of 256),
-// +0x20 u32 row_stride, +0x24 u32 flags
-.macro KGEMV_1W name, lane, w, bs
-.p2align 8
-\name:
-    s_load_dwordx8 s[24:31], s[0:1], 0x0
-    s_load_dwordx2 s[32:33], s[0:1], 0x20
-    s_waitcnt lgkmcnt(0)
-    s_mov_b32 m0, -1
-    s_mov_b32 s4, s24
-    s_mov_b32 s5, s25
-    MKV s5, s6, s7
-    s_mov_b32 s8, s26
-    s_mov_b32 s9, s27
-    MKV s9, s10, s11
-    s_mov_b32 s12, s28
-    s_mov_b32 s13, s29
-    MKV s13, s14, s15
-    v_and_b32 v1, 31, v0
-    \lane
-    v_lshrrev_b32 v2, 5, v0
-    v_lshlrev_b32 v2, 2, v2
-    s_lshl_b32 s36, s2, 4
-    v_add_u32 v3, vcc, s36, v2                  // first of this half-wave's 4 rows
-    s_sub_u32 s37, s30, 1                       // rows past M read row M - 1
-    v_min_u32 v36, s37, v3
-    v_mul_lo_u32 v51, v36, s32
-    v_add_u32 v37, vcc, 1, v3
-    v_min_u32 v36, s37, v37
-    v_mul_lo_u32 v52, v36, s32
-    v_add_u32 v37, vcc, 2, v3
-    v_min_u32 v36, s37, v37
-    v_mul_lo_u32 v53, v36, s32
-    v_add_u32 v37, vcc, 3, v3
-    v_min_u32 v36, s37, v37
-    v_mul_lo_u32 v54, v36, s32
-    v_mov_b32 v55, 0
-    v_mov_b32 v56, 0
-    v_mov_b32 v57, 0
-    v_mov_b32 v58, 0
-    s_mul_i32 s36, s3, s31
-    s_lshl_b32 s36, s36, 2
-    v_lshlrev_b32 v13, 5, v1
-    v_add_u32 v13, vcc, s36, v13
-    s_lshr_b32 s39, s31, 8
-.L\name\()_sb:
-    KX8
-    \w v51, v55, 1
-    \w v52, v56, 0
-    \w v53, v57, 0
-    \w v54, v58, 0
-    v_add_u32 v51, vcc, \bs, v51
-    v_add_u32 v52, vcc, \bs, v52
-    v_add_u32 v53, vcc, \bs, v53
-    v_add_u32 v54, vcc, \bs, v54
-    v_add_u32 v13, vcc, 1024, v13
-    s_sub_u32 s39, s39, 1
-    s_cmp_lg_u32 s39, 0
-    s_cbranch_scc1 .L\name\()_sb
-    HSUM32 v55, v36
-    HSUM32 v56, v36
-    HSUM32 v57, v36
-    HSUM32 v58, v36
-    v_cmp_eq_u32 vcc, 0, v1
-    s_and_b64 exec, exec, vcc
-    s_mul_i32 s36, s3, s30
-    v_add_u32 v14, vcc, s36, v3
-    v_lshlrev_b32 v14, 2, v14                   // y offset of the first row
-    KST1 v55, 0
-    KST1 v56, 1
-    KST1 v57, 2
-    KST1 v58, 3
-    s_waitcnt vmcnt(0)
-    s_endpgm
-.endm
-
 // store row v3 + \i (if < M) of the 1w kernels: y (+)= \acc
 .macro KST1 acc, i
     v_add_u32 v37, vcc, \i, v3
@@ -1018,12 +939,1472 @@ k_moe_router_topk_256:
     s_endpgm
 .endm
 
-// @k k_gemv_q4k_1w vgpr=64 sgpr=48 lds=0 block=128
-KGEMV_1W k_gemv_q4k_1w, K45_LANE, Q4K_W, 144
-// @k k_gemv_q5k_1w vgpr=64 sgpr=48 lds=0 block=128
-KGEMV_1W k_gemv_q5k_1w, K45_LANE, Q5K_W, 176
-// @k k_gemv_q6k_1w vgpr=64 sgpr=48 lds=0 block=128
-KGEMV_1W k_gemv_q6k_1w, K6_LANE, Q6K_W, 210
+// x of this batch row into LDS (K floats at LDS 0), all 128 threads
+.macro XLDS
+    s_lshl_b32 s40, s31, 2                      // K * 4 bytes
+    s_mul_i32 s41, s3, s40                      // the batch row's x
+    v_lshlrev_b32 v36, 4, v0
+    s_mov_b32 s42, 0
+.Lxl\@:
+    v_add_u32 v37, vcc, s42, v36
+    v_cmp_gt_u32 vcc, s40, v37
+    s_and_saveexec_b64 s[44:45], vcc
+    s_cbranch_execz .Lxs\@
+    buffer_load_dwordx4 v[24:27], v37, s[8:11], s41 offen glc
+    s_waitcnt vmcnt(0)
+    ds_write_b128 v37, v[24:27]
+.Lxs\@:
+    s_mov_b64 exec, s[44:45]
+    s_add_u32 s42, s42, 2048
+    s_cmp_lt_u32 s42, s40
+    s_cbranch_scc1 .Lxl\@
+    s_waitcnt lgkmcnt(0)
+    s_barrier
+.endm
+
+// lane's x[8] of the super-block at LDS byte v13 -> v[24:31]
+.macro KX8L
+    ds_read_b128 v[24:27], v13
+    ds_read_b128 v[28:31], v13 offset:16
+.endm
+
+// k_gemv_q6k_1w: y[b*M + r] (+)= W[r] . x[b]
+// (flags bit0: add to y). x[b] is read once per workgroup into LDS
+// (K * 4 bytes, launch_ex sets the size); each workgroup then takes G row
+// groups of 16 rows (4 per half-wave), G at +0x28 (launch_ex).
+// grid = (ceil(ceil(M / 16) / G), batch, 1), block = 128
+// +0 w, +8 x, +0x10 y, +0x18 u32 M, +0x1c u32 K (multiple of 256),
+// +0x20 u32 row_stride, +0x24 u32 flags, +0x28 u32 G
+.macro KGEMV_1WL name, bs
+.p2align 8
+\name:
+    s_load_dwordx8 s[24:31], s[0:1], 0x0
+    s_load_dwordx2 s[32:33], s[0:1], 0x20
+    s_load_dword s38, s[0:1], 0x28
+    s_waitcnt lgkmcnt(0)
+    s_mov_b32 m0, -1
+    s_mov_b32 s4, s24
+    s_mov_b32 s5, s25
+    MKV s5, s6, s7
+    s_mov_b32 s8, s26
+    s_mov_b32 s9, s27
+    MKV s9, s10, s11
+    s_mov_b32 s12, s28
+    s_mov_b32 s13, s29
+    MKV s13, s14, s15
+    v_and_b32 v1, 31, v0
+    K6_LANE
+    XLDS
+    s_mul_i32 s46, s2, s38                      // first row group
+    s_add_u32 s47, s46, s38                     // past the last
+.L\name\()_grp:
+    s_lshl_b32 s36, s46, 4
+    s_cmp_ge_u32 s36, s30
+    s_cbranch_scc1 .L\name\()_end
+    v_lshrrev_b32 v3, 5, v0
+    v_lshlrev_b32 v3, 2, v3
+    v_add_u32 v3, vcc, s36, v3                  // first of this half-wave's 4 rows
+    s_sub_u32 s37, s30, 1                       // rows past M read row M - 1
+    v_min_u32 v36, s37, v3
+    v_mul_lo_u32 v51, v36, s32
+    v_add_u32 v37, vcc, 1, v3
+    v_min_u32 v36, s37, v37
+    v_mul_lo_u32 v52, v36, s32
+    v_add_u32 v37, vcc, 2, v3
+    v_min_u32 v36, s37, v37
+    v_mul_lo_u32 v53, v36, s32
+    v_add_u32 v37, vcc, 3, v3
+    v_min_u32 v36, s37, v37
+    v_mul_lo_u32 v54, v36, s32
+    v_mov_b32 v55, 0
+    v_mov_b32 v56, 0
+    v_mov_b32 v57, 0
+    v_mov_b32 v58, 0
+    v_lshlrev_b32 v13, 5, v1                    // LDS byte of the lane's x
+    s_lshr_b32 s39, s31, 8
+.L\name\()_sb:
+    KX8L
+    s_waitcnt lgkmcnt(0)
+    Q6K_W v51, v55, 1
+    Q6K_W v52, v56, 0
+    Q6K_W v53, v57, 0
+    Q6K_W v54, v58, 0
+    v_add_u32 v51, vcc, \bs, v51
+    v_add_u32 v52, vcc, \bs, v52
+    v_add_u32 v53, vcc, \bs, v53
+    v_add_u32 v54, vcc, \bs, v54
+    v_add_u32 v13, vcc, 1024, v13
+    s_sub_u32 s39, s39, 1
+    s_cmp_lg_u32 s39, 0
+    s_cbranch_scc1 .L\name\()_sb
+    HSUM32 v55, v36
+    HSUM32 v56, v36
+    HSUM32 v57, v36
+    HSUM32 v58, v36
+    s_mov_b64 s[44:45], exec
+    v_cmp_eq_u32 vcc, 0, v1
+    s_and_b64 exec, exec, vcc
+    s_mul_i32 s36, s3, s30
+    v_add_u32 v14, vcc, s36, v3
+    v_lshlrev_b32 v14, 2, v14                   // y offset of the first row
+    KST1 v55, 0
+    KST1 v56, 1
+    KST1 v57, 2
+    KST1 v58, 3
+    s_mov_b64 exec, s[44:45]
+    s_add_u32 s46, s46, 1
+    s_cmp_lt_u32 s46, s47
+    s_cbranch_scc1 .L\name\()_grp
+.L\name\()_end:
+    s_waitcnt vmcnt(0)
+    s_endpgm
+.endm
+
+// >>> K45W (generated by tools/gen_k45w.py: edit that, not this)
+// k_gemv_q4k_1w / k_gemv_q5k_1w: y[b*M + r] (+)= W[r] . x[b]  (flags bit0: add)
+// x[b] is copied once per workgroup into LDS (K * 4 bytes, sized by
+// launch_ex). Each 32-lane half-wave takes 2 rows; lane l takes the
+// sub-blocks 2m, 2m + 1 (m = l & 3, 64 values) of super-block l / 4 of every
+// step of 8 super-blocks, so a step reads 8 whole super-blocks of a row with
+// 16-byte loads. Workgroup w takes the groups of 8 rows w, w + N, w + 2N..
+// (N workgroups): the workgroups running at once read neighbouring rows.
+// grid = (ceil(ceil(M / 8) / G), batch, 1), block = 128
+// +0 w, +8 x, +0x10 y, +0x18 u32 M, +0x1c u32 K (multiple of 256),
+// +0x20 u32 row_stride, +0x24 u32 flags, +0x2c u32 N (launch_ex)
+// v7/v8 row bytes, v11/v12 sums, row A: d v13, scale bytes v14-16, qs v17-24,
+// qh v25-32; row B: v33, v34-36, v37-44, v45-52; x v53-60; sum q*x v62/v63,
+// sum x v64; temps v65, v66, v70-72
+// @k k_gemv_q4k_1w vgpr=76 sgpr=56 lds=0 block=128
+.p2align 8
+k_gemv_q4k_1w:
+    s_load_dwordx8 s[24:31], s[0:1], 0x0
+    s_load_dwordx2 s[32:33], s[0:1], 0x20
+    s_load_dword s38, s[0:1], 0x2c                // workgroups in the grid
+    s_waitcnt lgkmcnt(0)
+    s_mov_b32 m0, -1
+    s_mov_b32 s4, s24
+    s_mov_b32 s5, s25
+    MKV s5, s6, s7
+    s_mov_b32 s8, s26
+    s_mov_b32 s9, s27
+    MKV s9, s10, s11
+    s_mov_b32 s12, s28
+    s_mov_b32 s13, s29
+    MKV s13, s14, s15
+    s_lshr_b32 s48, s31, 8                     // super-blocks per row
+    v_and_b32 v1, 31, v0                        // lane
+    v_lshrrev_b32 v2, 2, v1                     // its super-block in the step
+    v_and_b32 v4, 3, v1                         // m: sub-blocks 2m, 2m + 1
+    v_lshlrev_b32 v5, 1, v4                     // j = 2m
+    v_add_u32 v68, vcc, 1, v5                   // j = 2m + 1
+    v_lshlrev_b32 v69, 5, v4                    // 32 m: its qs bytes
+    v_mul_u32_u24 v9, 144, v2                   // its super-block's bytes
+    v_lshlrev_b32 v10, 10, v2
+    v_lshlrev_b32 v67, 8, v4
+    v_add_u32 v10, vcc, v10, v67                // its x bytes in LDS
+    v_cmp_le_u32 s[34:35], 2, v4                // j >= 4
+    XLDS
+    s_mov_b32 s46, s2                           // row groups s2, s2 + N, ...
+.Lk_gemv_q4k_1w_grp:
+    s_lshl_b32 s36, s46, 3                      // 8 rows per group
+    s_cmp_ge_u32 s36, s30
+    s_cbranch_scc1 .Lk_gemv_q4k_1w_end
+    v_lshrrev_b32 v3, 5, v0
+    v_lshlrev_b32 v3, 1, v3
+    v_add_u32 v3, vcc, s36, v3                  // this half-wave's 2 rows
+    s_sub_u32 s37, s30, 1                       // rows past M read row M - 1
+    v_min_u32 v66, s37, v3
+    v_mul_lo_u32 v7, v66, s32
+    v_add_u32 v66, vcc, 1, v3
+    v_min_u32 v66, s37, v66
+    v_mul_lo_u32 v8, v66, s32
+    v_mov_b32 v11, 0
+    v_mov_b32 v12, 0
+    s_mov_b32 s39, 0                            // first super-block of the step
+.Lk_gemv_q4k_1w_step:
+    v_add_u32 v66, vcc, s39, v2
+    v_cmp_gt_u32 s[50:51], s48, v66             // lane's super-block < K / 256
+    v_cndmask_b32 v65, 0, v9, s[50:51]          // else read the step's first
+    s_mul_i32 s49, s39, 144
+    v_add_u32 v65, vcc, s49, v65
+    v_add_u32 v73, vcc, v7, v65
+    buffer_load_dword v13, v73, s[4:7], 0 offen
+    v_add_u32 v66, vcc, v73, v69
+    buffer_load_dwordx4 v[17:20], v66, s[4:7], 0 offen offset:16
+    buffer_load_dwordx4 v[21:24], v66, s[4:7], 0 offen offset:32
+    v_add_u32 v66, vcc, v73, v5
+    buffer_load_ushort v14, v66, s[4:7], 0 offen offset:4     // s[2m], s[2m+1]
+    buffer_load_ushort v15, v66, s[4:7], 0 offen offset:8     // s[2m+4], s[2m+5]
+    buffer_load_ushort v16, v66, s[4:7], 0 offen offset:0     // s[2m-4], s[2m-3]
+    v_add_u32 v74, vcc, v8, v65
+    buffer_load_dword v33, v74, s[4:7], 0 offen
+    v_add_u32 v66, vcc, v74, v69
+    buffer_load_dwordx4 v[37:40], v66, s[4:7], 0 offen offset:16
+    buffer_load_dwordx4 v[41:44], v66, s[4:7], 0 offen offset:32
+    v_add_u32 v66, vcc, v74, v5
+    buffer_load_ushort v34, v66, s[4:7], 0 offen offset:4     // s[2m], s[2m+1]
+    buffer_load_ushort v35, v66, s[4:7], 0 offen offset:8     // s[2m+4], s[2m+5]
+    buffer_load_ushort v36, v66, s[4:7], 0 offen offset:0     // s[2m-4], s[2m-3]
+    v_lshlrev_b32 v67, 8, v4
+    v_cndmask_b32 v67, v67, v10, s[50:51]
+    s_lshl_b32 s49, s39, 10
+    v_add_u32 v67, vcc, s49, v67                // x of the lane's super-block
+    s_waitcnt vmcnt(0)
+    v_cndmask_b32 v13, 0, v13, s[50:51]         // past K: d = dmin = 0
+    v_cndmask_b32 v33, 0, v33, s[50:51]
+    // sub-block j = 2m + 0
+    v_mov_b32 v62, 0
+    v_mov_b32 v63, 0
+    v_mov_b32 v64, 0
+    ds_read_b128 v[53:56], v67 offset:0
+    ds_read_b128 v[57:60], v67 offset:16
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_and_b32 v65, 0x0f0f0f0f, v17
+    v_and_b32 v66, 0x0f0f0f0f, v18
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_and_b32 v65, 0x0f0f0f0f, v37
+    v_and_b32 v66, 0x0f0f0f0f, v38
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:32
+    ds_read_b128 v[57:60], v67 offset:48
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_and_b32 v65, 0x0f0f0f0f, v19
+    v_and_b32 v66, 0x0f0f0f0f, v20
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_and_b32 v65, 0x0f0f0f0f, v39
+    v_and_b32 v66, 0x0f0f0f0f, v40
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:64
+    ds_read_b128 v[57:60], v67 offset:80
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_and_b32 v65, 0x0f0f0f0f, v21
+    v_and_b32 v66, 0x0f0f0f0f, v22
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_and_b32 v65, 0x0f0f0f0f, v41
+    v_and_b32 v66, 0x0f0f0f0f, v42
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:96
+    ds_read_b128 v[57:60], v67 offset:112
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_and_b32 v65, 0x0f0f0f0f, v23
+    v_and_b32 v66, 0x0f0f0f0f, v24
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_and_b32 v65, 0x0f0f0f0f, v43
+    v_and_b32 v66, 0x0f0f0f0f, v44
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    v_bfe_u32 v65, v14, 0, 8                // A = s[j]
+    v_bfe_u32 v66, v15, 0, 8                // B = s[j + 4]
+    v_bfe_u32 v70, v16, 0, 8                // C = s[j - 4]
+    v_and_b32 v71, 63, v65
+    v_and_b32 v72, 63, v66
+    v_and_b32 v53, 15, v66
+    v_lshrrev_b32 v70, 6, v70
+    v_lshlrev_b32 v70, 4, v70
+    v_or_b32 v53, v53, v70
+    v_cndmask_b32 v71, v71, v53, s[34:35]
+    v_lshrrev_b32 v53, 4, v66
+    v_lshrrev_b32 v65, 6, v65
+    v_lshlrev_b32 v65, 4, v65
+    v_or_b32 v53, v53, v65
+    v_cndmask_b32 v72, v72, v53, s[34:35]
+    v_cvt_f32_u32 v71, v71
+    v_cvt_f32_u32 v72, v72
+    v_cvt_f32_f16 v65, v13
+    v_lshrrev_b32 v66, 16, v13
+    v_cvt_f32_f16 v66, v66
+    v_mul_f32 v71, v71, v65
+    v_mul_f32 v72, v72, v66
+    v_mac_f32 v11, v71, v62
+    v_mul_f32 v72, v72, v64
+    v_sub_f32 v11, v11, v72
+    v_bfe_u32 v65, v34, 0, 8                // A = s[j]
+    v_bfe_u32 v66, v35, 0, 8                // B = s[j + 4]
+    v_bfe_u32 v70, v36, 0, 8                // C = s[j - 4]
+    v_and_b32 v71, 63, v65
+    v_and_b32 v72, 63, v66
+    v_and_b32 v53, 15, v66
+    v_lshrrev_b32 v70, 6, v70
+    v_lshlrev_b32 v70, 4, v70
+    v_or_b32 v53, v53, v70
+    v_cndmask_b32 v71, v71, v53, s[34:35]
+    v_lshrrev_b32 v53, 4, v66
+    v_lshrrev_b32 v65, 6, v65
+    v_lshlrev_b32 v65, 4, v65
+    v_or_b32 v53, v53, v65
+    v_cndmask_b32 v72, v72, v53, s[34:35]
+    v_cvt_f32_u32 v71, v71
+    v_cvt_f32_u32 v72, v72
+    v_cvt_f32_f16 v65, v33
+    v_lshrrev_b32 v66, 16, v33
+    v_cvt_f32_f16 v66, v66
+    v_mul_f32 v71, v71, v65
+    v_mul_f32 v72, v72, v66
+    v_mac_f32 v12, v71, v63
+    v_mul_f32 v72, v72, v64
+    v_sub_f32 v12, v12, v72
+    // sub-block j = 2m + 1
+    v_mov_b32 v62, 0
+    v_mov_b32 v63, 0
+    v_mov_b32 v64, 0
+    ds_read_b128 v[53:56], v67 offset:128
+    ds_read_b128 v[57:60], v67 offset:144
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_lshrrev_b32 v65, 4, v17
+    v_lshrrev_b32 v66, 4, v18
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_lshrrev_b32 v65, 4, v37
+    v_lshrrev_b32 v66, 4, v38
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:160
+    ds_read_b128 v[57:60], v67 offset:176
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_lshrrev_b32 v65, 4, v19
+    v_lshrrev_b32 v66, 4, v20
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_lshrrev_b32 v65, 4, v39
+    v_lshrrev_b32 v66, 4, v40
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:192
+    ds_read_b128 v[57:60], v67 offset:208
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_lshrrev_b32 v65, 4, v21
+    v_lshrrev_b32 v66, 4, v22
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_lshrrev_b32 v65, 4, v41
+    v_lshrrev_b32 v66, 4, v42
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:224
+    ds_read_b128 v[57:60], v67 offset:240
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_lshrrev_b32 v65, 4, v23
+    v_lshrrev_b32 v66, 4, v24
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_lshrrev_b32 v65, 4, v43
+    v_lshrrev_b32 v66, 4, v44
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    v_bfe_u32 v65, v14, 8, 8                // A = s[j]
+    v_bfe_u32 v66, v15, 8, 8                // B = s[j + 4]
+    v_bfe_u32 v70, v16, 8, 8                // C = s[j - 4]
+    v_and_b32 v71, 63, v65
+    v_and_b32 v72, 63, v66
+    v_and_b32 v53, 15, v66
+    v_lshrrev_b32 v70, 6, v70
+    v_lshlrev_b32 v70, 4, v70
+    v_or_b32 v53, v53, v70
+    v_cndmask_b32 v71, v71, v53, s[34:35]
+    v_lshrrev_b32 v53, 4, v66
+    v_lshrrev_b32 v65, 6, v65
+    v_lshlrev_b32 v65, 4, v65
+    v_or_b32 v53, v53, v65
+    v_cndmask_b32 v72, v72, v53, s[34:35]
+    v_cvt_f32_u32 v71, v71
+    v_cvt_f32_u32 v72, v72
+    v_cvt_f32_f16 v65, v13
+    v_lshrrev_b32 v66, 16, v13
+    v_cvt_f32_f16 v66, v66
+    v_mul_f32 v71, v71, v65
+    v_mul_f32 v72, v72, v66
+    v_mac_f32 v11, v71, v62
+    v_mul_f32 v72, v72, v64
+    v_sub_f32 v11, v11, v72
+    v_bfe_u32 v65, v34, 8, 8                // A = s[j]
+    v_bfe_u32 v66, v35, 8, 8                // B = s[j + 4]
+    v_bfe_u32 v70, v36, 8, 8                // C = s[j - 4]
+    v_and_b32 v71, 63, v65
+    v_and_b32 v72, 63, v66
+    v_and_b32 v53, 15, v66
+    v_lshrrev_b32 v70, 6, v70
+    v_lshlrev_b32 v70, 4, v70
+    v_or_b32 v53, v53, v70
+    v_cndmask_b32 v71, v71, v53, s[34:35]
+    v_lshrrev_b32 v53, 4, v66
+    v_lshrrev_b32 v65, 6, v65
+    v_lshlrev_b32 v65, 4, v65
+    v_or_b32 v53, v53, v65
+    v_cndmask_b32 v72, v72, v53, s[34:35]
+    v_cvt_f32_u32 v71, v71
+    v_cvt_f32_u32 v72, v72
+    v_cvt_f32_f16 v65, v33
+    v_lshrrev_b32 v66, 16, v33
+    v_cvt_f32_f16 v66, v66
+    v_mul_f32 v71, v71, v65
+    v_mul_f32 v72, v72, v66
+    v_mac_f32 v12, v71, v63
+    v_mul_f32 v72, v72, v64
+    v_sub_f32 v12, v12, v72
+    s_add_u32 s39, s39, 8
+    s_cmp_lt_u32 s39, s48
+    s_cbranch_scc1 .Lk_gemv_q4k_1w_step
+    HSUM32 v11, v72
+    HSUM32 v12, v72
+    s_mov_b64 s[44:45], exec
+    v_cmp_eq_u32 vcc, 0, v1
+    s_and_b64 exec, exec, vcc
+    s_mul_i32 s36, s3, s30
+    v_add_u32 v14, vcc, s36, v3
+    v_lshlrev_b32 v14, 2, v14                   // y offset of the first row
+    KST1 v11, 0
+    KST1 v12, 1
+    s_mov_b64 exec, s[44:45]
+    s_add_u32 s46, s46, s38
+    s_branch .Lk_gemv_q4k_1w_grp
+.Lk_gemv_q4k_1w_end:
+    s_waitcnt vmcnt(0)
+    s_endpgm
+
+// @k k_gemv_q5k_1w vgpr=76 sgpr=56 lds=0 block=128
+.p2align 8
+k_gemv_q5k_1w:
+    s_load_dwordx8 s[24:31], s[0:1], 0x0
+    s_load_dwordx2 s[32:33], s[0:1], 0x20
+    s_load_dword s38, s[0:1], 0x2c                // workgroups in the grid
+    s_waitcnt lgkmcnt(0)
+    s_mov_b32 m0, -1
+    s_mov_b32 s4, s24
+    s_mov_b32 s5, s25
+    MKV s5, s6, s7
+    s_mov_b32 s8, s26
+    s_mov_b32 s9, s27
+    MKV s9, s10, s11
+    s_mov_b32 s12, s28
+    s_mov_b32 s13, s29
+    MKV s13, s14, s15
+    s_lshr_b32 s48, s31, 8                     // super-blocks per row
+    v_and_b32 v1, 31, v0                        // lane
+    v_lshrrev_b32 v2, 2, v1                     // its super-block in the step
+    v_and_b32 v4, 3, v1                         // m: sub-blocks 2m, 2m + 1
+    v_lshlrev_b32 v5, 1, v4                     // j = 2m
+    v_add_u32 v68, vcc, 1, v5                   // j = 2m + 1
+    v_lshlrev_b32 v69, 5, v4                    // 32 m: its qs bytes
+    v_mul_u32_u24 v9, 176, v2                   // its super-block's bytes
+    v_lshlrev_b32 v10, 10, v2
+    v_lshlrev_b32 v67, 8, v4
+    v_add_u32 v10, vcc, v10, v67                // its x bytes in LDS
+    v_cmp_le_u32 s[34:35], 2, v4                // j >= 4
+    XLDS
+    s_mov_b32 s46, s2                           // row groups s2, s2 + N, ...
+.Lk_gemv_q5k_1w_grp:
+    s_lshl_b32 s36, s46, 3                      // 8 rows per group
+    s_cmp_ge_u32 s36, s30
+    s_cbranch_scc1 .Lk_gemv_q5k_1w_end
+    v_lshrrev_b32 v3, 5, v0
+    v_lshlrev_b32 v3, 1, v3
+    v_add_u32 v3, vcc, s36, v3                  // this half-wave's 2 rows
+    s_sub_u32 s37, s30, 1                       // rows past M read row M - 1
+    v_min_u32 v66, s37, v3
+    v_mul_lo_u32 v7, v66, s32
+    v_add_u32 v66, vcc, 1, v3
+    v_min_u32 v66, s37, v66
+    v_mul_lo_u32 v8, v66, s32
+    v_mov_b32 v11, 0
+    v_mov_b32 v12, 0
+    s_mov_b32 s39, 0                            // first super-block of the step
+.Lk_gemv_q5k_1w_step:
+    v_add_u32 v66, vcc, s39, v2
+    v_cmp_gt_u32 s[50:51], s48, v66             // lane's super-block < K / 256
+    v_cndmask_b32 v65, 0, v9, s[50:51]          // else read the step's first
+    s_mul_i32 s49, s39, 176
+    v_add_u32 v65, vcc, s49, v65
+    v_add_u32 v73, vcc, v7, v65
+    buffer_load_dword v13, v73, s[4:7], 0 offen
+    v_add_u32 v66, vcc, v73, v69
+    buffer_load_dwordx4 v[17:20], v66, s[4:7], 0 offen offset:48
+    buffer_load_dwordx4 v[21:24], v66, s[4:7], 0 offen offset:64
+    buffer_load_dwordx4 v[25:28], v73, s[4:7], 0 offen offset:16
+    buffer_load_dwordx4 v[29:32], v73, s[4:7], 0 offen offset:32
+    v_add_u32 v66, vcc, v73, v5
+    buffer_load_ushort v14, v66, s[4:7], 0 offen offset:4     // s[2m], s[2m+1]
+    buffer_load_ushort v15, v66, s[4:7], 0 offen offset:8     // s[2m+4], s[2m+5]
+    buffer_load_ushort v16, v66, s[4:7], 0 offen offset:0     // s[2m-4], s[2m-3]
+    v_add_u32 v74, vcc, v8, v65
+    buffer_load_dword v33, v74, s[4:7], 0 offen
+    v_add_u32 v66, vcc, v74, v69
+    buffer_load_dwordx4 v[37:40], v66, s[4:7], 0 offen offset:48
+    buffer_load_dwordx4 v[41:44], v66, s[4:7], 0 offen offset:64
+    buffer_load_dwordx4 v[45:48], v74, s[4:7], 0 offen offset:16
+    buffer_load_dwordx4 v[49:52], v74, s[4:7], 0 offen offset:32
+    v_add_u32 v66, vcc, v74, v5
+    buffer_load_ushort v34, v66, s[4:7], 0 offen offset:4     // s[2m], s[2m+1]
+    buffer_load_ushort v35, v66, s[4:7], 0 offen offset:8     // s[2m+4], s[2m+5]
+    buffer_load_ushort v36, v66, s[4:7], 0 offen offset:0     // s[2m-4], s[2m-3]
+    v_lshlrev_b32 v67, 8, v4
+    v_cndmask_b32 v67, v67, v10, s[50:51]
+    s_lshl_b32 s49, s39, 10
+    v_add_u32 v67, vcc, s49, v67                // x of the lane's super-block
+    s_waitcnt vmcnt(0)
+    v_cndmask_b32 v13, 0, v13, s[50:51]         // past K: d = dmin = 0
+    v_cndmask_b32 v33, 0, v33, s[50:51]
+    // sub-block j = 2m + 0
+    v_mov_b32 v62, 0
+    v_mov_b32 v63, 0
+    v_mov_b32 v64, 0
+    ds_read_b128 v[53:56], v67 offset:0
+    ds_read_b128 v[57:60], v67 offset:16
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_and_b32 v65, 0x0f0f0f0f, v17
+    v_and_b32 v66, 0x0f0f0f0f, v18
+    v_lshrrev_b32 v70, v5, v25
+    v_lshrrev_b32 v71, v5, v26
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_and_b32 v65, 0x0f0f0f0f, v37
+    v_and_b32 v66, 0x0f0f0f0f, v38
+    v_lshrrev_b32 v70, v5, v45
+    v_lshrrev_b32 v71, v5, v46
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:32
+    ds_read_b128 v[57:60], v67 offset:48
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_and_b32 v65, 0x0f0f0f0f, v19
+    v_and_b32 v66, 0x0f0f0f0f, v20
+    v_lshrrev_b32 v70, v5, v27
+    v_lshrrev_b32 v71, v5, v28
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_and_b32 v65, 0x0f0f0f0f, v39
+    v_and_b32 v66, 0x0f0f0f0f, v40
+    v_lshrrev_b32 v70, v5, v47
+    v_lshrrev_b32 v71, v5, v48
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:64
+    ds_read_b128 v[57:60], v67 offset:80
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_and_b32 v65, 0x0f0f0f0f, v21
+    v_and_b32 v66, 0x0f0f0f0f, v22
+    v_lshrrev_b32 v70, v5, v29
+    v_lshrrev_b32 v71, v5, v30
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_and_b32 v65, 0x0f0f0f0f, v41
+    v_and_b32 v66, 0x0f0f0f0f, v42
+    v_lshrrev_b32 v70, v5, v49
+    v_lshrrev_b32 v71, v5, v50
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:96
+    ds_read_b128 v[57:60], v67 offset:112
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_and_b32 v65, 0x0f0f0f0f, v23
+    v_and_b32 v66, 0x0f0f0f0f, v24
+    v_lshrrev_b32 v70, v5, v31
+    v_lshrrev_b32 v71, v5, v32
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_and_b32 v65, 0x0f0f0f0f, v43
+    v_and_b32 v66, 0x0f0f0f0f, v44
+    v_lshrrev_b32 v70, v5, v51
+    v_lshrrev_b32 v71, v5, v52
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    v_bfe_u32 v65, v14, 0, 8                // A = s[j]
+    v_bfe_u32 v66, v15, 0, 8                // B = s[j + 4]
+    v_bfe_u32 v70, v16, 0, 8                // C = s[j - 4]
+    v_and_b32 v71, 63, v65
+    v_and_b32 v72, 63, v66
+    v_and_b32 v53, 15, v66
+    v_lshrrev_b32 v70, 6, v70
+    v_lshlrev_b32 v70, 4, v70
+    v_or_b32 v53, v53, v70
+    v_cndmask_b32 v71, v71, v53, s[34:35]
+    v_lshrrev_b32 v53, 4, v66
+    v_lshrrev_b32 v65, 6, v65
+    v_lshlrev_b32 v65, 4, v65
+    v_or_b32 v53, v53, v65
+    v_cndmask_b32 v72, v72, v53, s[34:35]
+    v_cvt_f32_u32 v71, v71
+    v_cvt_f32_u32 v72, v72
+    v_cvt_f32_f16 v65, v13
+    v_lshrrev_b32 v66, 16, v13
+    v_cvt_f32_f16 v66, v66
+    v_mul_f32 v71, v71, v65
+    v_mul_f32 v72, v72, v66
+    v_mac_f32 v11, v71, v62
+    v_mul_f32 v72, v72, v64
+    v_sub_f32 v11, v11, v72
+    v_bfe_u32 v65, v34, 0, 8                // A = s[j]
+    v_bfe_u32 v66, v35, 0, 8                // B = s[j + 4]
+    v_bfe_u32 v70, v36, 0, 8                // C = s[j - 4]
+    v_and_b32 v71, 63, v65
+    v_and_b32 v72, 63, v66
+    v_and_b32 v53, 15, v66
+    v_lshrrev_b32 v70, 6, v70
+    v_lshlrev_b32 v70, 4, v70
+    v_or_b32 v53, v53, v70
+    v_cndmask_b32 v71, v71, v53, s[34:35]
+    v_lshrrev_b32 v53, 4, v66
+    v_lshrrev_b32 v65, 6, v65
+    v_lshlrev_b32 v65, 4, v65
+    v_or_b32 v53, v53, v65
+    v_cndmask_b32 v72, v72, v53, s[34:35]
+    v_cvt_f32_u32 v71, v71
+    v_cvt_f32_u32 v72, v72
+    v_cvt_f32_f16 v65, v33
+    v_lshrrev_b32 v66, 16, v33
+    v_cvt_f32_f16 v66, v66
+    v_mul_f32 v71, v71, v65
+    v_mul_f32 v72, v72, v66
+    v_mac_f32 v12, v71, v63
+    v_mul_f32 v72, v72, v64
+    v_sub_f32 v12, v12, v72
+    // sub-block j = 2m + 1
+    v_mov_b32 v62, 0
+    v_mov_b32 v63, 0
+    v_mov_b32 v64, 0
+    ds_read_b128 v[53:56], v67 offset:128
+    ds_read_b128 v[57:60], v67 offset:144
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_lshrrev_b32 v65, 4, v17
+    v_lshrrev_b32 v66, 4, v18
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_lshrrev_b32 v70, v68, v25
+    v_lshrrev_b32 v71, v68, v26
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_lshrrev_b32 v65, 4, v37
+    v_lshrrev_b32 v66, 4, v38
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_lshrrev_b32 v70, v68, v45
+    v_lshrrev_b32 v71, v68, v46
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:160
+    ds_read_b128 v[57:60], v67 offset:176
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_lshrrev_b32 v65, 4, v19
+    v_lshrrev_b32 v66, 4, v20
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_lshrrev_b32 v70, v68, v27
+    v_lshrrev_b32 v71, v68, v28
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_lshrrev_b32 v65, 4, v39
+    v_lshrrev_b32 v66, 4, v40
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_lshrrev_b32 v70, v68, v47
+    v_lshrrev_b32 v71, v68, v48
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:192
+    ds_read_b128 v[57:60], v67 offset:208
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_lshrrev_b32 v65, 4, v21
+    v_lshrrev_b32 v66, 4, v22
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_lshrrev_b32 v70, v68, v29
+    v_lshrrev_b32 v71, v68, v30
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_lshrrev_b32 v65, 4, v41
+    v_lshrrev_b32 v66, 4, v42
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_lshrrev_b32 v70, v68, v49
+    v_lshrrev_b32 v71, v68, v50
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    ds_read_b128 v[53:56], v67 offset:224
+    ds_read_b128 v[57:60], v67 offset:240
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v64, v64, v53
+    v_add_f32 v64, v64, v54
+    v_add_f32 v64, v64, v55
+    v_add_f32 v64, v64, v56
+    v_add_f32 v64, v64, v57
+    v_add_f32 v64, v64, v58
+    v_add_f32 v64, v64, v59
+    v_add_f32 v64, v64, v60
+    v_lshrrev_b32 v65, 4, v23
+    v_lshrrev_b32 v66, 4, v24
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_lshrrev_b32 v70, v68, v31
+    v_lshrrev_b32 v71, v68, v32
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v62, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v62, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v62, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v62, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v62, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v62, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v62, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v62, v72, v60
+    v_lshrrev_b32 v65, 4, v43
+    v_lshrrev_b32 v66, 4, v44
+    v_and_b32 v65, 0x0f0f0f0f, v65
+    v_and_b32 v66, 0x0f0f0f0f, v66
+    v_lshrrev_b32 v70, v68, v51
+    v_lshrrev_b32 v71, v68, v52
+    v_and_b32 v70, 0x01010101, v70
+    v_and_b32 v71, 0x01010101, v71
+    v_lshlrev_b32 v70, 4, v70
+    v_lshlrev_b32 v71, 4, v71
+    v_or_b32 v65, v65, v70
+    v_or_b32 v66, v66, v71
+    v_cvt_f32_ubyte0 v72, v65
+    v_mac_f32 v63, v72, v53
+    v_cvt_f32_ubyte1 v72, v65
+    v_mac_f32 v63, v72, v54
+    v_cvt_f32_ubyte2 v72, v65
+    v_mac_f32 v63, v72, v55
+    v_cvt_f32_ubyte3 v72, v65
+    v_mac_f32 v63, v72, v56
+    v_cvt_f32_ubyte0 v72, v66
+    v_mac_f32 v63, v72, v57
+    v_cvt_f32_ubyte1 v72, v66
+    v_mac_f32 v63, v72, v58
+    v_cvt_f32_ubyte2 v72, v66
+    v_mac_f32 v63, v72, v59
+    v_cvt_f32_ubyte3 v72, v66
+    v_mac_f32 v63, v72, v60
+    v_bfe_u32 v65, v14, 8, 8                // A = s[j]
+    v_bfe_u32 v66, v15, 8, 8                // B = s[j + 4]
+    v_bfe_u32 v70, v16, 8, 8                // C = s[j - 4]
+    v_and_b32 v71, 63, v65
+    v_and_b32 v72, 63, v66
+    v_and_b32 v53, 15, v66
+    v_lshrrev_b32 v70, 6, v70
+    v_lshlrev_b32 v70, 4, v70
+    v_or_b32 v53, v53, v70
+    v_cndmask_b32 v71, v71, v53, s[34:35]
+    v_lshrrev_b32 v53, 4, v66
+    v_lshrrev_b32 v65, 6, v65
+    v_lshlrev_b32 v65, 4, v65
+    v_or_b32 v53, v53, v65
+    v_cndmask_b32 v72, v72, v53, s[34:35]
+    v_cvt_f32_u32 v71, v71
+    v_cvt_f32_u32 v72, v72
+    v_cvt_f32_f16 v65, v13
+    v_lshrrev_b32 v66, 16, v13
+    v_cvt_f32_f16 v66, v66
+    v_mul_f32 v71, v71, v65
+    v_mul_f32 v72, v72, v66
+    v_mac_f32 v11, v71, v62
+    v_mul_f32 v72, v72, v64
+    v_sub_f32 v11, v11, v72
+    v_bfe_u32 v65, v34, 8, 8                // A = s[j]
+    v_bfe_u32 v66, v35, 8, 8                // B = s[j + 4]
+    v_bfe_u32 v70, v36, 8, 8                // C = s[j - 4]
+    v_and_b32 v71, 63, v65
+    v_and_b32 v72, 63, v66
+    v_and_b32 v53, 15, v66
+    v_lshrrev_b32 v70, 6, v70
+    v_lshlrev_b32 v70, 4, v70
+    v_or_b32 v53, v53, v70
+    v_cndmask_b32 v71, v71, v53, s[34:35]
+    v_lshrrev_b32 v53, 4, v66
+    v_lshrrev_b32 v65, 6, v65
+    v_lshlrev_b32 v65, 4, v65
+    v_or_b32 v53, v53, v65
+    v_cndmask_b32 v72, v72, v53, s[34:35]
+    v_cvt_f32_u32 v71, v71
+    v_cvt_f32_u32 v72, v72
+    v_cvt_f32_f16 v65, v33
+    v_lshrrev_b32 v66, 16, v33
+    v_cvt_f32_f16 v66, v66
+    v_mul_f32 v71, v71, v65
+    v_mul_f32 v72, v72, v66
+    v_mac_f32 v12, v71, v63
+    v_mul_f32 v72, v72, v64
+    v_sub_f32 v12, v12, v72
+    s_add_u32 s39, s39, 8
+    s_cmp_lt_u32 s39, s48
+    s_cbranch_scc1 .Lk_gemv_q5k_1w_step
+    HSUM32 v11, v72
+    HSUM32 v12, v72
+    s_mov_b64 s[44:45], exec
+    v_cmp_eq_u32 vcc, 0, v1
+    s_and_b64 exec, exec, vcc
+    s_mul_i32 s36, s3, s30
+    v_add_u32 v14, vcc, s36, v3
+    v_lshlrev_b32 v14, 2, v14                   // y offset of the first row
+    KST1 v11, 0
+    KST1 v12, 1
+    s_mov_b64 exec, s[44:45]
+    s_add_u32 s46, s46, s38
+    s_branch .Lk_gemv_q5k_1w_grp
+.Lk_gemv_q5k_1w_end:
+    s_waitcnt vmcnt(0)
+    s_endpgm
+
+// <<< K45W
+// @k k_gemv_q6k_1w vgpr=64 sgpr=56 lds=0 block=128
+KGEMV_1WL k_gemv_q6k_1w, 210
 // @k k_gemv_q4k vgpr=52 sgpr=48 lds=0 block=32
 KGEMV_GEN k_gemv_q4k, K45_LANE, Q4K_SB, 144, 0
 // @k k_gemv_q5k vgpr=52 sgpr=48 lds=0 block=32

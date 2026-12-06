@@ -91,12 +91,16 @@ class Pack:
             deq.append(row)
         return bytes(raw), deq
 
-    def case(self, name, kernel, grid, args, bufs, tol=1e-4):
-        """args: [(offset, fmt, value)]; bufs: [dict(init=, expect=, arg=, arg2=, flags=, size=)]"""
+    def case(self, name, kernel, grid, args, bufs, tol=1e-4, lds=None):
+        """args: [(offset, fmt, value)]; bufs: [dict(init=, expect=, arg=, arg2=, flags=, size=)];
+        lds: LDS bytes when the launch sizes it (default: the kernel's)"""
         ka = bytearray(256)
         for off, fmt, val in args:
             struct.pack_into("<" + fmt, ka, off, val)
-        self.cases.append((name, self.k[kernel], grid, tol, bytes(ka), bufs))
+        k = dict(self.k[kernel])
+        if lds is not None:
+            k["_LDS"] = lds
+        self.cases.append((name, k, grid, tol, bytes(ka), bufs))
 
     def write(self, path):
         hdr = 16
@@ -635,17 +639,19 @@ def kq_rows(p, kind, rows, k):
     return bytes(raw), out
 
 
-def t_kq_1w(p, kind, m, k, nb, flags):
+def t_kq_1w(p, kind, m, k, nb, flags, g=1):
     raw, w = kq_rows(p, kind, m, k)
     x, y0 = p.u(nb * k), p.u(nb * m)
     exp = []
     for b in range(nb):
         dots = gemv_ref(w, x[b * k:(b + 1) * k])
         exp += [dots[r] + (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
-    p.case(f"k_gemv_{kind}_1w f={flags}", f"k_gemv_{kind}_1w", ((m + 15) // 16, nb),
-           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags)],
+    groups = (m + 15) // 16 if kind == "q6k" else (m + 7) // 8
+    p.case(f"k_gemv_{kind}_1w f={flags} G={g}", f"k_gemv_{kind}_1w", ((groups + g - 1) // g, nb),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags),
+            (0x28, "I", g), (0x2c, "I", (groups + g - 1) // g)],
            [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
-            dict(init=pf(y0), expect=pf(exp), arg=0x10)], tol=2e-4)
+            dict(init=pf(y0), expect=pf(exp), arg=0x10)], tol=2e-4, lds=k * 4)
 
 
 def t_kq_gen(p, kind, m, k, nb):
@@ -811,6 +817,11 @@ def main():
         t_kq_1w(p, "q6k", 9, 512, 2, 1)
         t_kq_1w(p, "q6k", 5, 256, 1, 0)
         t_kq_1w(p, "q5k", 37, 512, 1, 1)
+        t_kq_1w(p, "q5k", 70, 512, 2, 0, g=2)
+        t_kq_1w(p, "q4k", 50, 256, 1, 1, g=3)
+        t_kq_1w(p, "q6k", 70, 512, 1, 0, g=2)
+        t_kq_1w(p, "q5k", 19, 2304, 1, 1, g=2)
+        t_kq_1w(p, "q4k", 9, 2048, 2, 0)
         t_kq_gen(p, "q5k", 7, 512, 2)
         t_kq_gen(p, "q4k", 5, 256, 1)
         t_kq_gen(p, "q6k", 6, 512, 1)

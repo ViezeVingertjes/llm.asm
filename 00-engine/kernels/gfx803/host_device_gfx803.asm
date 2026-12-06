@@ -46,6 +46,7 @@ g8_p_hdr: db 10,'gfx803 /prof: decode graph one dispatch per submit (us, barrier
 g8_p_none: db '/prof: no decode graph yet (send a prompt first)',10,0
 g8_p_ops: db '  ops=',0
 g8_p_us: db '  us=',0
+g8_p_maxs: db '  longest=',0
 g8_p_sep: db '  ',0
 g8_p_base: db 'barrier-only submit us(min)=',0
 g8_p_whole: db 'whole graph in one submit us=',0
@@ -67,6 +68,7 @@ g8_max_batch: dd CHUNK                  ; prefill tokens per batched graph (/pfo
 g8_prof_dyn: db 0                       ; flush_graph times op by op (/profb)
 g8_no_stripes: db 0                     ; /stripes: 1 = vector attention past 1024
 section .bss
+g8_lds_ovr: resd 1                     ; launch_ex: LDS bytes for the next dispatch (0: the table's)
 ctrl: resq 1
 qmd_pool: resq 1
 dec_pool: resq 1
@@ -86,6 +88,7 @@ g8_op_kidx: resd G8_MAXOPS            ; g803_ktab index of each pending op
 g8_dec_kidx: resd G8_MAXOPS           ; same, for the baked decode graph
 g8_p_ticks: resq 64
 g8_p_cnt: resq 64
+g8_p_max: resq 64
 g8_p_base_ticks: resd 1
 program: resq 1
 stage: resq 1
@@ -433,9 +436,44 @@ launch_ex:
     cmp edi,k_gemv_q6k_1w
     jne .kq_done
 .kq16:
-    mov r12d,[args+0x18]
-    add r12d,15
-    shr r12d,4
+    ; x goes to LDS (K floats). Q6_K: each workgroup takes G consecutive
+    ; groups of 16 rows, G such that there are still ~432 workgroups
+    mov eax,[args+0x1c]
+    cmp eax,16384
+    ja bad_shape
+    shl eax,2
+    mov [g8_lds_ovr],eax
+    mov eax,[args+0x18]
+    cmp edi,k_gemv_q6k_1w
+    je .kq_g16
+    add eax,7
+    shr eax,3                       ; row groups of 8 (Q4_K, Q5_K)
+    ; one workgroup per slot the GPU holds at once (76 VGPRs: 3 per CU,
+    ; 36 CUs), each taking groups w, w + N, ...: no half-empty last round
+    mov ecx,3888
+    cmp eax,ecx
+    cmova eax,ecx
+    mov r12d,eax
+    mov [args+0x2c],eax             ; N
+    jmp .kq_done
+.kq_g16:
+    add eax,15
+    shr eax,4                       ; row groups of 16 (Q6_K)
+.kq_groups:
+    mov ecx,eax
+    xor edx,edx
+    mov r8d,432
+    div r8d
+    test eax,eax
+    jnz .kq_g
+    mov eax,1
+.kq_g:
+    mov [args+0x28],eax             ; G
+    mov r8d,eax
+    lea eax,[rcx+r8-1]
+    xor edx,edx
+    div r8d
+    mov r12d,eax
 .kq_done:
     cmp edi,sass_end
     jae .unported
@@ -477,6 +515,12 @@ launch_ex:
     add rcx,r14
     mov r8d,[r13+4]
     mov r9d,[r13+8]
+    mov eax,[g8_lds_ovr]
+    test eax,eax
+    jz .lds_tab
+    mov r9d,eax                     ; LDS sized by the launch
+    mov dword [g8_lds_ovr],0
+.lds_tab:
     push rdi
     call gpu_fill_launch
     pop rdi
@@ -767,7 +811,7 @@ g8_prof_begin:
     push r15
     lea rdi,[g8_p_ticks]
     xor eax,eax
-    mov ecx,128
+    mov ecx,192                     ; ticks, counts, longest op
     rep stosq
     mov r15d,0xffffff
     mov ebx,32
@@ -821,6 +865,10 @@ g8_prof_ops:
     mov ecx,[r15+rbx*4]
     add [g8_p_ticks+rcx*8],rax
     inc qword [g8_p_cnt+rcx*8]
+    cmp rax,[g8_p_max+rcx*8]
+    jbe .not_max
+    mov [g8_p_max+rcx*8],rax
+.not_max:
     inc ebx
     jmp .op
 .done:
@@ -855,6 +903,12 @@ g8_prof_report:
     call sys_write_str
     mov rdi,[g8_p_ticks+rbx*8]
     add r15,rdi
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_p_maxs]
+    call sys_write_str
+    mov rdi,[g8_p_max+rbx*8]
     call g8_ticks_us
     mov rdi,rax
     call sys_print_u64
