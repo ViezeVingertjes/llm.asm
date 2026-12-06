@@ -33,6 +33,13 @@ DECLARE_TYPES k_gemv
 DECLARE_TYPES k_embed
 DECLARE_TYPES k_moe_expert_gate_up_swiglu
 DECLARE_TYPES k_moe_expert_down_accum
+%ifdef GPU_GFX803
+; Qwen4 UD-IQ2_S: the i-quants (types 18, 20, 21, 22 of TABLE in host_graph.asm)
+extern k_gemv_iq3xxs,k_gemv_iq4nl,k_gemv_iq3s,k_gemv_iq2s
+extern k_embed_iq3xxs,k_embed_iq4nl,k_embed_iq3s,k_embed_iq2s
+extern k_moe_expert_gate_up_swiglu_iq3xxs,k_moe_expert_gate_up_swiglu_iq4nl,k_moe_expert_gate_up_swiglu_iq3s,k_moe_expert_gate_up_swiglu_iq2s
+extern k_moe_expert_down_accum_iq3xxs,k_moe_expert_down_accum_iq4nl,k_moe_expert_down_accum_iq3s,k_moe_expert_down_accum_iq2s
+%endif
 extern k_argmax_tiles,k_argmax_token,k_l2_128,k_norm,k_add,k_swiglu,k_attn_gate,k_shared_gate,k_conv4,k_delta128
 extern k_moe_router_topk_sm86,k_rope,k_attn128,k_attn256
 extern k_embed_q8_fast,k_gemv_q8_1w,k_gemv_q8_4w,k_gemv_q8_swiglu_1w,k_gemv_q8_swiglu_4w
@@ -92,7 +99,7 @@ extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gem
 %define ENV_PLE_BASE        224
 %define ENV_PLE_SIZE        232
 ; 240.. gfx803 (Polaris) only: ENV_GPU_SELECT 240, ENV_GPU_COUNT 248 and
-; ENV_VRAM_FREE_DEV 272 are in kernels/gfx803/host_multi_gfx803.asm
+; ENV_VRAM_FREE_DEV 272, ENV_PLE_READ 280 are in kernels/gfx803/host_multi_gfx803.asm
 %define ENV_DISK_READ       256     ; (buf, file offset, bytes) -> data in buf; 0: GGUF in RAM
 %define ENV_DISK_BUF        264     ; 16 MiB + 8 KiB host buffer for ENV_DISK_READ
 
@@ -630,6 +637,11 @@ bm_llm_greedy_head:
     ret
 
 ; eax=tok_id bm_llm_decode_step(edi=tok_id)
+%ifdef G8_PROF_AUTO
+section .data
+g8_pa_n: dd 0
+section .text
+%endif
 bm_llm_decode_step:
     push rbx
     push rbp
@@ -648,6 +660,17 @@ bm_llm_decode_step:
     call sample_logits                  ; decode_step_and_head left the logits in [logits]
     call bm_json_advance
 .picked:
+%ifdef G8_PROF_AUTO
+    inc dword [g8_pa_n]
+    cmp dword [g8_pa_n],10          ; once, at the 10th decoded token
+    jne .no_prof
+    push rax
+    push rax
+    call g8_profile_auto
+    pop rax
+    pop rax
+.no_prof:
+%endif
     push rax
     mov rcx,[bm_env_ptr]
     mov rcx,[rcx+ENV_HUD_METRICS]
@@ -1007,6 +1030,37 @@ sys_write_all:
     pop r12
     pop rbx
     ret
+
+%ifdef G8_TRACE
+; g8_trace: print the string at rdi, then rsi as a decimal number; keeps
+; every register and the flags (progress trace for hangs, -DG8_TRACE)
+g8_trace:
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rsi
+    call sys_write_str
+    pop rdi
+    call sys_print_u64
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    ret
+%endif
 
 sys_write_str:
     push rdi

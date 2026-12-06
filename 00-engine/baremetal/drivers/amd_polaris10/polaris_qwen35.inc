@@ -33,6 +33,7 @@ pol_q35_load_payloads:
     checked
     mov qword [q35_gguf_pa],0
     mov qword [pol_disk_map],0
+    mov qword [pol_ple_map],0
     call pol_disk_load_map              ; a model too big for RAM: on disk
     jnc .map
     mov rdi,[volume]
@@ -84,6 +85,7 @@ pol_q35_load_payloads:
     say k_q35_loaded
     ret
 .map:
+    call pol_disk_load_ple_map         ; Qwen4: the PLE table shard, rows read per token
     ret
 .missing:
     say k_pol_q35_missing
@@ -390,8 +392,20 @@ pol_run_qwen35:
     mov [rbx+208],rax                   ; ENV_LLM_OPS
     lea rax,[os_main_run]
     mov [rbx+216],rax                   ; ENV_OS_RUN
-    mov qword [rbx+224],0               ; ENV_PLE_BASE: no PLE table yet
-    mov qword [rbx+232],0               ; ENV_PLE_SIZE
+    xor eax,eax
+    xor ecx,ecx
+    xor edx,edx
+    mov rsi,[pol_ple_map]
+    test rsi,rsi
+    jz .env_ple
+    mov rax,[rsi+48]
+    add rax,rsi                         ; the shard's GGUF header copy
+    mov rcx,[rsi+8]
+    lea rdx,[pol_ple_read]
+.env_ple:
+    mov [rbx+224],rax                   ; ENV_PLE_BASE (0: no PLE table)
+    mov [rbx+232],rcx                   ; ENV_PLE_SIZE
+    mov [rbx+280],rdx                   ; ENV_PLE_READ: rows come from the disk
     lea rax,[pol_q35_select]
     mov [rbx+240],rax                   ; ENV_GPU_SELECT
     movzx eax,byte [pol_gpus_want]

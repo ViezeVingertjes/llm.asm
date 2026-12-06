@@ -40,14 +40,15 @@ build/polaris10_%.bin: | build
 	else echo "missing $$src[.zst|.xz]: install linux-firmware or set AMD_FW_DIR"; exit 1; fi
 
 # gfx803 kernel pack (llvm-mc with the AMDGPU target)
-GFX803_SRC := ../kernels/gfx803/decode_base.s ../kernels/gfx803/decode_qwen35.s
+GFX803_SRC := ../kernels/gfx803/decode_base.s ../kernels/gfx803/decode_qwen35.s \
+              ../kernels/gfx803/iq_grids.s ../kernels/gfx803/decode_qwen4.s
 # One run writes both files: the .bin owns the recipe and the .inc follows it,
 # so make -j never starts build_gfx803.py twice.
 build/gfx803_kernels.bin: $(GFX803_SRC) ../tools/build_gfx803.py | build
 	python3 ../tools/build_gfx803.py $(GFX803_SRC) build/
 build/gfx803_kernels.inc: build/gfx803_kernels.bin ;
 
-build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
+build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py ../tools/iq_grids.py
 	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@
 
 # what the EFI images link in: microcode and the gfx803 kernel / test packs

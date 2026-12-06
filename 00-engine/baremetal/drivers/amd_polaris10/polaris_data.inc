@@ -214,11 +214,16 @@ k_pol_q35_loading: db 'Loading \EFI\llmasm\QWEN35.GGUF: ',0
 k_pol_q35_missing: db 'No \EFI\llmasm\QWEN35.GGUF on the boot volume: the qwen35 engine will not start',13,10,0
 k_pol_q35_overlap: db 'GGUF or sysmem pool overlaps the engine arena VA 0x400000-0x2400000: engine skipped',13,10,0
 k_pol_disk_path: dw __utf16__('\EFI\llmasm\QWEN35.MAP'),0
-k_pol_disk_loading: db 'Loading \EFI\llmasm\QWEN35.MAP: ',0
+k_pol_disk_loading: db 'Loading a disk map: ',0
+k_pol_ple_path: dw __utf16__('\EFI\llmasm\PLE.MAP'),0
+k_pol_ple_model: db 'PLE table on disk: ',0
+k_pol_ple_ext: db ', extents ',0
+k_pol_ple_ok: db 'disk: PLE map checked (',0
+k_pol_ple_other: db 'PLE.MAP names another disk than QWEN35.MAP: PLE table not used',0
 k_pol_disk_model: db 'model on disk: ',0
 k_pol_disk_hdr: db 'header ',0
 k_pol_disk_ext: db ' KiB, extents ',0
-k_pol_disk_bad: db 'QWEN35.MAP is not a valid map (tools/model_disk_map.py): the qwen35 engine will not start',13,10,0
+k_pol_disk_bad: db 'not a valid disk map (tools/model_disk_map.py): not used',13,10,0
 k_pol_disk_noctl: db 'disk: no AHCI controller usable for the model map',0
 k_pol_disk_nodisk: db 'disk: no SATA disk has the GPT disk GUID of QWEN35.MAP',0
 k_pol_disk_moved: db 'disk: the model file changed or moved (extent at file offset ',0
@@ -345,6 +350,8 @@ pol_q35_devs:     times POL_MAX_DEV db 0 ; engine device -> card
 pol_q35_free:     times POL_MAX_DEV dq 0 ; free engine VRAM per engine device
 pol_disk_map:     dq 0                  ; QWEN35.MAP in RAM (0: the GGUF itself is in RAM)
 pol_disk_map_size: dq 0
+pol_ple_map:      dq 0                  ; PLE.MAP in RAM (0: no PLE table on disk)
+pol_map_tmp:      dq 0
 pol_disk_buf:     dq 0                  ; ENV_DISK_BUF
 pol_disk_dma:     dq 0                  ; AHCI command list, FIS, command table, a sector
 pol_ahci_abar:    dq 0

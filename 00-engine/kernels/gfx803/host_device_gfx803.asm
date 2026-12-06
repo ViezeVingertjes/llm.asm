@@ -33,6 +33,12 @@ g8_m_abytes: db ' bytes ',0
 g8_m_flags: db ' flags ',0
 g8_bad_kernel: db 'gfx803: kernel not ported: ',0
 g8_bad_submit: db 'gfx803: GPU submit timed out',0
+%ifdef G8_TRACE
+g8_t_fwd: db 10,'F',0
+g8_t_run: db ' R',0
+g8_t_ops: db '/',0
+g8_t_ple: db ' P',0
+%endif
 g8_nl: db 10,0
 g8_p_hdr: db 10,'gfx803 /prof: decode graph one dispatch per submit (us, barrier IB subtracted)',10,0
 g8_p_none: db '/prof: no decode graph yet (send a prompt first)',10,0
@@ -106,6 +112,10 @@ device_init:
     cmp dword [g8_ndev],1
     jbe .one
     mov rdi,[dim]
+    cmp byte [is_qwen4],0
+    je .bounce
+    mov rdi,[hc_dim]                ; Qwen4: the four HC streams
+.bounce:
     imul rdi,CHUNK*4
     mov esi,2
     call alloc_checked
@@ -311,8 +321,23 @@ fail_disk:
 ; gfx803 yet.
 bake_static_pool:
 run_static_pool:
+%ifdef G8_STUB_SCAN
+    lea rdi,[g8_scan_pool]
+    call sys_write_str
+    xor eax,eax
+    ret
+%else
     lea rdi,[g8_bad_qwen4]
     jmp fatal
+%endif
+%ifdef G8_STUB_SCAN
+G8_SCAN_MAX equ 256
+g8_scan_msg: db 'stub-scan: unported ',0
+g8_scan_pool: db 'stub-scan: static pool skipped',10,0
+section .bss
+g8_scan_seen: resb G8_SCAN_MAX / 8
+section .text
+%endif
 
 ; Legacy 32-thread launch wrapper: same as launch_ex here (the gfx803 table
 ; gives the block size).
@@ -385,6 +410,31 @@ launch_ex:
     pop rbx
     ret
 .not_bt:
+    ; the i-quant expert kernels take 16 rows per workgroup (4 per wave)
+    cmp edi,k_moe_expert_gate_up_swiglu_iq2s
+    je .ex4
+    cmp edi,k_moe_expert_gate_up_swiglu_iq3xxs
+    je .ex4
+    cmp edi,k_moe_expert_down_accum_iq3xxs
+    je .ex4
+    cmp edi,k_moe_expert_down_accum_iq3s
+    jne .ex_done
+.ex4:
+    add r12d,15
+    shr r12d,4
+.ex_done:
+    ; the K-quant 1w GEMVs take 16 rows per workgroup (4 per half-wave)
+    cmp edi,k_gemv_q4k_1w
+    je .kq16
+    cmp edi,k_gemv_q5k_1w
+    je .kq16
+    cmp edi,k_gemv_q6k_1w
+    jne .kq_done
+.kq16:
+    mov r12d,[args+0x18]
+    add r12d,15
+    shr r12d,4
+.kq_done:
     cmp edi,sass_end
     jae .unported
     mov ebx,[pending]
@@ -466,12 +516,35 @@ launch_ex:
     dec ebx
     jmp .skip
 .named:
+%ifdef G8_STUB_SCAN
+    ; list every unported kernel the graph uses, once, and skip it
+    mov eax,edi
+    sub eax,sass_end
+    cmp eax,G8_SCAN_MAX
+    jae .scan_print
+    bts dword [g8_scan_seen],eax
+    jc .scan_skip
+.scan_print:
+    lea rdi,[g8_scan_msg]
+    call sys_write_str
+    mov rdi,r12
+    call sys_write_str
+    lea rdi,[g8_nl]
+    call sys_write_str
+.scan_skip:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+%else
     lea rdi,[g8_bad_kernel]
     call sys_write_str
     mov rdi,r12
     call sys_write_str
     lea rdi,[g8_nl]
     jmp fatal
+%endif
 
 ; One k_gemm_q8_g8 dispatch for the 1w kargs in [args], T at [args+0xf8]
 g8_gemm:
@@ -507,6 +580,18 @@ g8_upload:
 ; Submit the IB of pool RDI with ESI ops and wait.
 g8_run:
     mov [g8_run_ops],esi
+%ifdef G8_TRACE
+    push rdi
+    push rsi
+    lea rdi,[g8_t_run]
+    mov esi,[g8_cur_dev]
+    call g8_trace
+    lea rdi,[g8_t_ops]
+    mov esi,[g8_run_ops]
+    call g8_trace
+    pop rsi
+    pop rdi
+%endif
     mov [g8_run_pool],rdi
     mov rax,rdi
     lea rdi,[rax+G8_IB_OFF]
@@ -620,6 +705,12 @@ run_decode_pool:
 .go:
     mov rdi,[dec_pool]
     call g8_run
+%ifdef G8_PROBE
+    test r12d,r12d
+    jz .np
+    call g8_probe_head
+.np:
+%endif
     pop rbx
     pop r12
     ret
@@ -829,6 +920,70 @@ g8_profile:
     pop r14
     pop r13
     ret
+
+%ifdef G8_PROF_AUTO
+; Several cards: time each earlier segment of the decode graph whole on its
+; card, then g8_profile (op by op) on the last card's segment (+ head).
+g8_profile_auto:
+    push rbx
+    push r12
+    push r13
+    push r14
+    lea rdi,[g8_pa_hdr]
+    call sys_write_str
+    xor ebx,ebx
+.seg:
+    cmp ebx,[g8_nseg]
+    jae .last
+    mov edi,[g8_seg_dev+rbx*4]
+    call g8_dev_switch
+    call g8_pm_now
+    mov r14d,eax
+    mov rdi,[dec_pool]
+    add rdi,G8_IB_OFF
+    mov esi,[g8_seg_cnt+rbx*4]
+    imul esi,esi,G8_OP_DW
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT]
+    G8_PM_SINCE
+    mov r13d,eax
+    lea rdi,[g8_pa_seg]
+    call sys_write_str
+    mov edi,ebx
+    call sys_print_u64
+    lea rdi,[g8_m_card]
+    call sys_write_str
+    mov edi,[g8_seg_dev+rbx*4]
+    call sys_print_u64
+    lea rdi,[g8_m_ops]
+    call sys_write_str
+    mov edi,[g8_seg_cnt+rbx*4]
+    call sys_print_u64
+    lea rdi,[g8_p_us]
+    call sys_write_str
+    mov edi,r13d
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    inc ebx
+    jmp .seg
+.last:
+    mov edi,[g8_last_dev]
+    call g8_dev_switch
+    lea rdi,[g8_pa_last]
+    call sys_write_str
+    call g8_profile
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+g8_pa_hdr: db 10,'gfx803 auto profile, decode graph per card segment',10,0
+g8_pa_seg: db 'segment ',0
+g8_pa_last: db 'last segment (last card, + head), op by op:',0
+%endif
 
 ; /profb: one prefill chunk of [g8_profb_t] tokens, op by op
 g8_profile_batch:

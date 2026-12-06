@@ -108,7 +108,11 @@ final_norm_name: db 'output_norm.weight',0
 %macro TABLE 1
     dq %1 %+ _f32,%1 %+ _f16,0,0,0,0,0,0,%1 %+ _q8,0,0,0
     dq %1 %+ _q4k,%1 %+ _q5k,%1 %+ _q6k
+%ifdef GPU_GFX803
+    dq 0,0,0,%1 %+ _iq3xxs,0,%1 %+ _iq4nl,%1 %+ _iq3s,%1 %+ _iq2s,%1 %+ _iq4xs,0,0,0,0,0,0,%1 %+ _bf16
+%else
     dq 0,0,0,0,0,0,0,0,%1 %+ _iq4xs,0,0,0,0,0,0,%1 %+ _bf16
+%endif
 %endmacro
 gemv_types: TABLE k_gemv
 embed_types: TABLE k_embed
@@ -901,7 +905,19 @@ graph_alloc:
 
     cmp byte [is_qwen4],0
     je .no_q4_alloc
+%ifdef GPU_GFX803
+    ; Qwen4 buffers on every card (g8_dev_switch swaps sR .. s_ple_hist)
+    mov ebx,[g8_ndev]
+.q4_dev:
+    dec ebx
+    mov edi,ebx
+    call g8_dev_switch
     call qwen4_alloc
+    test ebx,ebx
+    jnz .q4_dev
+%else
+    call qwen4_alloc
+%endif
 .no_q4_alloc:
     cmp byte [use_imma],0
     je .have_imma
@@ -1172,6 +1188,10 @@ clear_state:
     jb .zero
     cmp byte [is_qwen4],0
     je .clear_done
+%ifdef GPU_GFX803
+    movzx edi,byte [g8_layer_dev+1]    ; the PLE history lives on layer 1's card
+    call g8_state_dev
+%endif
     call qwen4_clear_state
 .clear_done:
     ret
@@ -4097,6 +4117,10 @@ emit_forward_layers:
 .same_card:
 %endif
     call emit_one_layer
+%ifdef G8_PROBE
+    mov edi,r12d
+    call g8_probe_layer
+%endif
     inc r12
     add r13,320
     add r14,16
@@ -5416,6 +5440,9 @@ emit_one_layer:
     mov dword [grid_z],1
     mov rsi,[experts]
     inc rsi
+%ifdef GPU_GFX803
+    jmp .router_gemv                ; k_gemv_f32_4w: same arguments
+%endif
     cmp qword [dim],2048
     jne .router_gemv
     cmp qword [batch],1
@@ -6838,6 +6865,15 @@ decode_step_and_head:
 ; Process a chunk at the current absolute position. RSI = host token IDs,
 ; EDX = token count. Uses persistent dec_pool when EDX == 1!
 forward:
+%ifdef G8_TRACE
+    push rdi
+    push rsi
+    lea rdi,[g8_t_fwd]
+    mov rsi,[position]
+    call g8_trace
+    pop rsi
+    pop rdi
+%endif
     test edx,edx
     jz bad_shape
     cmp edx,CHUNK
@@ -6875,6 +6911,41 @@ forward:
     pop rsi
 %endif
 
+%ifdef GPU_GFX803
+    ; gfx803 runs up to g8_max_batch tokens per graph (CHUNK; /pfone: 1),
+    ; Qwen4 one token per graph (no batched i-quant kernels yet). Chunk
+    ; before the PLE stage: each chunk's forward runs it for its tokens.
+    cmp edx,1
+    je .g8_one
+    mov eax,[g8_max_batch]
+    cmp byte [is_qwen4],0
+    je .g8_lim
+    mov eax,1
+.g8_lim:
+    cmp edx,eax
+    jbe .g8_one
+    push rbx
+    push r12
+    push r13
+    mov rbx,rsi
+    mov r12d,edx
+    mov r13d,eax
+.gfx803_chunk:
+    mov rsi,rbx
+    mov edx,r13d
+    cmp r12d,edx
+    cmovb edx,r12d
+    sub r12d,edx
+    lea rbx,[rbx+rdx*4]
+    call forward
+    test r12d,r12d
+    jnz .gfx803_chunk
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.g8_one:
+%endif
     cmp byte [is_qwen4],0
     je .fwd_no_ple
     push rsi
@@ -6884,29 +6955,12 @@ forward:
     pop rsi
 .fwd_no_ple:
 %ifdef GPU_GFX803
-    ; gfx803 runs up to g8_max_batch tokens per graph (CHUNK; /pfone: 1).
+%ifdef G8_PROBE
+    cmp qword [position],0          ; the probe reads the dynamic graph
+    je .dynamic_batch
+%endif
     cmp edx,1
-    je .single
-    cmp edx,[g8_max_batch]
-    jbe .dynamic_batch
-    push rbx
-    push r12
-    mov rbx,rsi
-    mov r12d,edx
-.gfx803_chunk:
-    mov rsi,rbx
-    mov edx,[g8_max_batch]
-    cmp r12d,edx
-    cmovb edx,r12d
-    sub r12d,edx
-    lea rbx,[rbx+rdx*4]
-    call forward
-    test r12d,r12d
-    jnz .gfx803_chunk
-    pop r12
-    pop rbx
-    ret
-.single:
+    jne .dynamic_batch
 %elifdef PROFILE_SINGLE
     jmp .dynamic_batch              ; include one-token layer times in the trace
 %else

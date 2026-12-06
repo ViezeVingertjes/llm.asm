@@ -49,74 +49,18 @@ PX_CI           equ 0x38
 ; map is bad.
 ; ----------------------------------------------------------------------------
 pol_disk_load_map:
-    mov rdi,[volume]
-    lea rsi,[file_handle]
     lea rdx,[k_pol_disk_path]
-    mov ecx,1                           ; EFI_FILE_MODE_READ
-    xor r8d,r8d
-    mov rax,[rdi+8]                     ; Open
-    call efi_call
-    test rax,rax
-    jns .open
-    stc
+    call pol_disk_map_file
+    jnc .open
     ret
 .open:
-    mov qword [io_len],512
-    mov rdi,[file_handle]
-    lea rsi,[file_info_guid]
-    lea rdx,[io_len]
-    lea rcx,[file_info]
-    mov rax,[rdi+64]                    ; GetInfo
-    call efi_call
-    checked
-    mov rax,[file_info+8]
-    cmp rax,64                          ; the map header
-    jb .short
-    mov [pol_disk_map_size],rax
-    say k_pol_disk_loading
-    mov rdx,[pol_disk_map_size]
-    add rdx,4095
-    shr rdx,12
-    xor edi,edi                         ; AllocateAnyPages
-    mov esi,2                           ; EfiLoaderData
-    lea rcx,[pol_disk_map]
-    boot_call 40
-    checked
-    mov rdi,[pol_disk_map]
-    mov rsi,[pol_disk_map_size]
-    call pol_q35_clear_of_arena
-    jc .overlap
-    mov rdi,[pol_disk_map]
-    mov rsi,[pol_disk_map_size]
-    call pol_q35_read_file
-    ; header, extents and the GGUF header copy must all be inside the file
-    mov rsi,[pol_disk_map]
-    mov rax,'LLMDMAP1'
-    cmp [rsi],rax
-    jne .bad
-    cmp dword [rsi+28],512
-    jne .bad
-    mov eax,[rsi+24]
-    test eax,eax
-    jz .bad
-    shl rax,5
-    add rax,64
-    cmp rax,[rsi+48]
-    ja .bad
-    mov rax,[rsi+48]
-    add rax,[rsi+16]
-    jc .bad
-    cmp rax,[pol_disk_map_size]
-    ja .bad
-    mov rax,[rsi+16]
-    cmp rax,[rsi+8]
-    ja .bad
-    cmp rax,GGUF_MIN_HDR                ; the header copy holds a GGUF header
-    jb .bad
+    test rax,rax
+    jz .none
+    mov [pol_disk_map],rax
+    mov [pol_disk_map_size],rdx
+    mov rsi,rax
     mov rax,[rsi+48]
     add rax,rsi
-    cmp dword [rax],0x46554747          ; "GGUF"
-    jne .bad
     mov [q35_gguf_pa],rax
     mov rax,[rsi+8]
     mov [q35_gguf_size],rax
@@ -159,18 +103,146 @@ pol_disk_load_map:
     call nl
     clc
     ret
+.overlap:
+    say k_pol_q35_overlap
+.none:
+    mov qword [q35_gguf_pa],0
+    mov qword [pol_disk_map],0
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; pol_disk_load_ple_map - before ExitBootServices, after pol_disk_load_map:
+; \EFI\llmasm\PLE.MAP maps the PLE N-gram table shard (Qwen4) on the same
+; disk. The engine gathers its rows from the disk per token. Sets pol_ple_map
+; or leaves it 0.
+; ----------------------------------------------------------------------------
+pol_disk_load_ple_map:
+    mov qword [pol_ple_map],0
+    cmp qword [pol_disk_map],0
+    je .out
+    lea rdx,[k_pol_ple_path]
+    call pol_disk_map_file
+    jc .out
+    test rax,rax
+    jz .out
+    mov rsi,[pol_disk_map]
+    mov rcx,[rsi+32]
+    cmp rcx,[rax+32]
+    jne .other
+    mov rcx,[rsi+40]
+    cmp rcx,[rax+40]
+    jne .other
+    mov [pol_ple_map],rax
+    say k_pol_ple_model
+    mov rsi,[pol_ple_map]
+    mov rax,[rsi+8]
+    shr rax,20
+    call print_dec
+    say k_q35_mib
+    say k_pol_ple_ext
+    mov rsi,[pol_ple_map]
+    mov eax,[rsi+24]
+    call print_dec
+    call nl
+.out:
+    ret
+.other:
+    say k_pol_ple_other
+    call nl
+    ret
+
+; rdx = ESP path -> CF set: no such file; otherwise rax = the map in boot
+; memory (0: bad, already reported), rdx = its size
+pol_disk_map_file:
+    push rbx
+    push r12
+    mov rdi,[volume]
+    lea rsi,[file_handle]
+    mov ecx,1                           ; EFI_FILE_MODE_READ
+    xor r8d,r8d
+    mov rax,[rdi+8]                     ; Open
+    call efi_call
+    test rax,rax
+    jns .open
+    pop r12
+    pop rbx
+    stc
+    ret
+.open:
+    mov qword [io_len],512
+    mov rdi,[file_handle]
+    lea rsi,[file_info_guid]
+    lea rdx,[io_len]
+    lea rcx,[file_info]
+    mov rax,[rdi+64]                    ; GetInfo
+    call efi_call
+    checked
+    mov rbx,[file_info+8]
+    cmp rbx,64                          ; the map header
+    jb .short
+    say k_pol_disk_loading
+    mov rdx,rbx
+    add rdx,4095
+    shr rdx,12
+    xor edi,edi                         ; AllocateAnyPages
+    mov esi,2                           ; EfiLoaderData
+    lea rcx,[pol_map_tmp]
+    boot_call 40
+    checked
+    mov r12,[pol_map_tmp]
+    mov rdi,r12
+    mov rsi,rbx
+    call pol_q35_clear_of_arena
+    jc .overlap
+    mov rdi,r12
+    mov rsi,rbx
+    call pol_q35_read_file
+    ; header, extents and the GGUF header copy must all be inside the file
+    mov rsi,r12
+    mov rax,'LLMDMAP1'
+    cmp [rsi],rax
+    jne .bad
+    cmp dword [rsi+28],512
+    jne .bad
+    mov eax,[rsi+24]
+    test eax,eax
+    jz .bad
+    shl rax,5
+    add rax,64
+    cmp rax,[rsi+48]
+    ja .bad
+    mov rax,[rsi+48]
+    add rax,[rsi+16]
+    jc .bad
+    cmp rax,rbx
+    ja .bad
+    mov rax,[rsi+16]
+    cmp rax,[rsi+8]
+    ja .bad
+    cmp rax,GGUF_MIN_HDR                ; the header copy holds a GGUF header
+    jb .bad
+    mov rax,[rsi+48]
+    cmp dword [rsi+rax],0x46554747      ; "GGUF"
+    jne .bad
+    mov rax,r12
+    mov rdx,rbx
+    jmp .out
 .short:
     mov rdi,[file_handle]
     mov rax,[rdi+16]                    ; Close
     call efi_call
 .bad:
     say k_pol_disk_bad
-    jmp .none
+    jmp .zero
 .overlap:
     say k_pol_q35_overlap
-.none:
-    mov qword [q35_gguf_pa],0
-    mov qword [pol_disk_map],0
+.zero:
+    xor eax,eax
+    xor edx,edx
+.out:
+    pop r12
+    pop rbx
     clc
     ret
 
@@ -275,8 +347,59 @@ pol_disk_open:
     jmp .port
 .found:
     mov [pol_ahci_portno],ebx
-    ; every extent's first sector must still be what the map recorded
     mov r12,[pol_disk_map]
+    call pol_disk_verify
+    test eax,eax
+    jz .fail
+    say k_pol_disk_ok
+    mov eax,[pol_ahci_portno]
+    call print_dec
+    say k_pol_disk_ok2
+    mov rsi,[pol_disk_map]
+    mov eax,[rsi+24]
+    call print_dec
+    say k_pol_disk_ok3
+    call nl
+    cmp qword [pol_ple_map],0
+    je .ready
+    mov r12,[pol_ple_map]
+    call pol_disk_verify
+    test eax,eax
+    jz .no_ple
+    say k_pol_ple_ok
+    mov rsi,[pol_ple_map]
+    mov eax,[rsi+24]
+    call print_dec
+    say k_pol_disk_ok3
+    call nl
+    jmp .ready
+.no_ple:
+    mov qword [pol_ple_map],0           ; run without the PLE table
+.ready:
+    mov eax,1
+    jmp .out
+.noctl:
+    say k_pol_disk_noctl
+    call nl
+    jmp .fail
+.nodisk:
+    say k_pol_disk_nodisk
+    call nl
+.fail:
+    xor eax,eax
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; r12 = map: every extent's first sector must still be what the map
+; recorded -> eax = 1
+pol_disk_verify:
+    push r13
+    push r15
     mov r13d,[r12+24]
     lea r15,[r12+64]
 .verify:
@@ -304,15 +427,6 @@ pol_disk_open:
     add r15,32
     dec r13d
     jnz .verify
-    say k_pol_disk_ok
-    mov eax,[pol_ahci_portno]
-    call print_dec
-    say k_pol_disk_ok2
-    mov rsi,[pol_disk_map]
-    mov eax,[rsi+24]
-    call print_dec
-    say k_pol_disk_ok3
-    call nl
     mov eax,1
     jmp .out
 .moved:
@@ -321,22 +435,11 @@ pol_disk_open:
     call print_dec
     say k_pol_disk_moved2
     call nl
-    jmp .fail
-.noctl:
-    say k_pol_disk_noctl
-    call nl
-    jmp .fail
-.nodisk:
-    say k_pol_disk_nodisk
-    call nl
 .fail:
     xor eax,eax
 .out:
     pop r15
-    pop r14
     pop r13
-    pop r12
-    pop rbx
     ret
 
 ; edi = register address, esi = mask, edx = wanted value, ecx = ms -> CF timeout
@@ -508,6 +611,14 @@ pol_ahci_read:
 ;   takes bytes + 1024.
 ; ----------------------------------------------------------------------------
 pol_disk_read:
+    mov rax,[pol_disk_map]
+    jmp pol_map_read
+
+; pol_ple_read(rdi, rsi, rdx) - ENV_PLE_READ: the same from the PLE shard
+pol_ple_read:
+    mov rax,[pol_ple_map]
+
+pol_map_read:
     push rbx
     push rbp
     push r12
@@ -522,7 +633,7 @@ pol_disk_read:
     and r13,-512
     lea r14,[rsi+rdx+511]
     and r14,-512
-    mov r15,[pol_disk_map]
+    mov r15,rax
 .next:
     cmp r13,r14
     jae .ok

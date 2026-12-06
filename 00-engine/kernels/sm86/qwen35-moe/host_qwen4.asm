@@ -298,6 +298,9 @@ qwen4_init_meta:
 
     ; Optional in-file MTP layer (blk.40.nextn.*)
     mov byte [mtp_ready],0
+%ifdef GPU_GFX803
+    jmp .no_mtp                     ; MTP not ported to gfx803 yet
+%endif
     cmp byte [mtp_disabled],0
     jne .no_mtp
     cmp qword [mtp_n_layers],1
@@ -721,6 +724,14 @@ iq4nl_dequant_128:
 qwen4_ple_stage:
     cmp qword [ple_table_base],0
     je .done
+%ifdef GPU_GFX803
+    push rsi
+    push rdx
+    movzx edi,byte [g8_layer_dev+1]    ; layer 1's card owns the PLE buffers
+    call g8_dev_switch
+    pop rdx
+    pop rsi
+%endif
     push rbx
     push rbp
     push r12
@@ -785,8 +796,12 @@ qwen4_ple_stage:
     div qword [ple_vocab+rbx*8]     ; rdx = mixed % vocab[h]
     add rdx,[ple_offset+rbx*8]      ; rdx = row_idx
     imul rdx,[ple_row_bytes]        ; * 72 bytes
+%ifdef GPU_GFX803
+    call g8_ple_row                 ; the row may be on the disk
+%else
     mov rsi,[ple_table_base]
     add rsi,rdx
+%endif
     mov rdi,r15
     push r8
     push r9

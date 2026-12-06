@@ -28,12 +28,14 @@
 %define G8_MAXDEV       4
 %define G8_CTX_Q        7               ; qwords in g8_ctx_vars
 %define G8_NACT         26              ; sx .. s_moe_out (host_graph.asm)
-%define G8_CTX_N        (G8_CTX_Q + G8_NACT)
+%define G8_NQ4          12              ; sR .. s_ple_hist (host_qwen4.asm)
+%define G8_CTX_N        (G8_CTX_Q + G8_NACT + G8_NQ4)
 %define G8_CTX_ROPE     6               ; rope_va's index in g8_ctx_vars
 %define ENV_GPU_SELECT  240
 %define ENV_GPU_COUNT   248
 %define ENV_VRAM_FREE_DEV 272     ; free VRAM per engine device (qwords), 0: ENV_VRAM_FREE
-G8_TL_MAX equ 64*40 + 4
+%define ENV_PLE_READ      280     ; PLE row reader (rdi buf, rsi file offset, rdx bytes), 0: in RAM
+G8_TL_MAX equ 64*40 + 16
 %define G8_L_QKV 16                ; host_graph.asm FIELD QKV (checked there)
 G8_CTX_RESERVE equ (260+350)<<20   ; per card past its weights: activations, DeltaNet state, slack
 
@@ -50,6 +52,8 @@ g8_m_pool: db ' decode pool ',0
 g8_m_dma: db 'gfx803: SDMA copy failed on card ',0
 align 8
 g8_ctx_vars: dq qmd_pool, dec_pool, program, stage, weights, logits, rope_va
+g8_q4_out: dq out_hc_norm, out_hc_down, out_hc_up
+g8_q4_ple: dq ple_key_t, ple_val_t, ple_nk_t, ple_nq_t, ple_nc_t, ple_conv_t
 
 section .data
 g8_ndev: dd 1
@@ -120,6 +124,9 @@ g8_dev_switch:
     add rdi,G8_CTX_Q*8
     mov ecx,G8_NACT
     rep movsq
+    lea rsi,[sR]
+    mov ecx,G8_NQ4
+    rep movsq
     mov [g8_cur_dev],r12d
     mov eax,r12d
     call g8_ctx_slot
@@ -135,6 +142,9 @@ g8_dev_switch:
     add rsi,G8_CTX_Q*8
     lea rdi,[sx]
     mov ecx,G8_NACT
+    rep movsq
+    lea rdi,[sR]
+    mov ecx,G8_NQ4
     rep movsq
     mov rax,[bm_env_ptr]
     mov edi,r12d
@@ -155,24 +165,34 @@ g8_dev_switch:
     ret
 
 ; g8_hop(edi = device): move [batch] rows of the hidden state from this
-; card's sx to that card's sx, and switch to it
+; card to that card, and switch to it. Qwen4's state between layers is the
+; four Hyper-Connection streams sR [batch, 4*dim], the others' sx.
 g8_hop:
     push r12
     push r13
+    push r14
     mov r12d,edi
     mov r13,[batch]
-    imul r13,[dim]
+    lea r14,[sx]
+    mov rax,[dim]
+    cmp byte [is_qwen4],0
+    je .sz
+    lea r14,[sR]
+    mov rax,[hc_dim]
+.sz:
+    imul r13,rax
     shl r13,2
     mov rdi,[g8_bounce]
-    mov rsi,[sx]
+    mov rsi,[r14]
     mov rdx,r13
     call g8_dma
     mov edi,r12d
     call g8_dev_switch
-    mov rdi,[sx]
+    mov rdi,[r14]
     mov rsi,[g8_bounce]
     mov rdx,r13
     call g8_dma
+    pop r14
     pop r13
     pop r12
     ret
@@ -464,6 +484,30 @@ g8_plan:
     dec edi
     mov rsi,[lm_head]
     call g8_tl_add
+    cmp byte [is_qwen4],0
+    je .q4_done
+    ; Qwen4 globals: the output Hyper-Connection on the head's card, the
+    ; PLE block's tensors on layer 1's card
+    xor ebx,ebx
+.q4_out:
+    mov edi,[g8_ndev]
+    dec edi
+    mov rsi,[g8_q4_out+rbx*8]
+    mov rsi,[rsi]
+    call g8_tl_add
+    inc ebx
+    cmp ebx,3
+    jb .q4_out
+    xor ebx,ebx
+.q4_ple:
+    movzx edi,byte [g8_layer_dev+1]
+    mov rsi,[g8_q4_ple+rbx*8]
+    mov rsi,[rsi]
+    call g8_tl_add
+    inc ebx
+    cmp ebx,6
+    jb .q4_ple
+.q4_done:
     xor ebx,ebx
 .rl:
     cmp rbx,[nlayer]
@@ -627,3 +671,220 @@ g8_state_dev:
     sfence
 .out:
     ret
+
+; rdx = byte offset of a PLE row in the table -> rsi = the row (72 bytes).
+; With ENV_PLE_READ the table stays on the disk (Qwen4's 10.7 GiB shard) and
+; the row is read into ENV_DISK_BUF, free once the weights are uploaded.
+; Keeps r8, r9 (and the callee-saved registers).
+g8_ple_row:
+    mov rax,[bm_env_ptr]
+    mov rax,[rax+ENV_PLE_READ]
+    test rax,rax
+    jnz .disk
+    mov rsi,[ple_table_base]
+    add rsi,rdx
+    ret
+.disk:
+    push r8
+    push r9
+    mov rsi,[ple_table_base]
+    sub rsi,[ple_file_base]
+    add rsi,rdx                     ; offset in the shard file
+    mov rdx,[ple_row_bytes]
+    mov rdi,[bm_env_ptr]
+    mov rdi,[rdi+264]               ; ENV_DISK_BUF
+%ifdef G8_TRACE
+    push rdi
+    push rsi
+    lea rdi,[g8_t_ple]
+    call g8_trace
+    pop rsi
+    pop rdi
+%endif
+    call rax
+    test rax,rax
+    jz .fail
+    mov rsi,rax
+    pop r9
+    pop r8
+    ret
+.fail:
+    lea rdi,[g8_bad_ple]
+    jmp fatal
+g8_bad_ple: db 'gfx803: PLE row read from disk failed',10,0
+
+%ifdef G8_PROBE
+; g8_probe_layer(edi = layer): dynamic graph at position 0 only: run what is
+; pending, copy row 0 of sR (Qwen4) and sx to the host, print
+; "L<layer> R nan/inf <n> max*1000 <m>  X ..." (numerics hunt, -DG8_PROBE)
+g8_probe_layer:
+    cmp qword [position],0
+    jne .out
+    mov rax,[target_pool]
+    cmp rax,[qmd_pool]
+    jne .out
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r15d,edi
+    call flush_graph
+    lea rdi,[g8_pr_l]
+    call sys_write_str
+    mov edi,r15d
+    call sys_print_u64
+    cmp byte [is_qwen4],0
+    je .x
+    lea rdi,[g8_pr_r]
+    mov rsi,[sR]
+    mov rdx,[hc_dim]
+    call .one
+.x:
+    lea rdi,[g8_pr_x]
+    mov rsi,[sx]
+    mov rdx,[dim]
+    call .one
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.out:
+    ret
+; rdi tag, rsi va, rdx floats
+.one:
+    push rdx
+    push rsi
+    call sys_write_str
+    pop rsi
+    pop rdx
+    mov r12,rdx
+    shl rdx,2
+    mov rdi,[stage]
+    call g8_dma
+    mov rsi,[stage]
+    xor ecx,ecx
+    xor ebx,ebx                     ; nan/inf count
+    xor r13d,r13d                   ; max |x| bits
+.f:
+    mov eax,[rsi+rcx*4]
+    and eax,0x7fffffff
+    cmp eax,0x7f800000
+    jb .fin
+    inc ebx
+    jmp .nx
+.fin:
+    cmp eax,r13d
+    cmova r13d,eax
+.nx:
+    inc rcx
+    cmp rcx,r12
+    jb .f
+    mov edi,ebx
+    call sys_print_u64
+    lea rdi,[g8_pr_m]
+    call sys_write_str
+    movd xmm0,r13d
+    mulss xmm0,[g8_pr_k]
+    cvttss2si rdi,xmm0
+    call sys_print_u64
+    ret
+g8_pr_k: dd 1000.0
+g8_pr_l: db 10,'L',0
+g8_pr_r: db ' R nan ',0
+g8_pr_x: db ' X nan ',0
+g8_pr_m: db ' max*1e3 ',0
+%endif
+
+%ifdef G8_PROBE
+; g8_probe_head: after a decode graph with the head, first tokens only:
+; "H<pos> N nan .. max*1e3 .. Z nan .. max*1e3 .. argmax <i> gpu <token>"
+; (N: snorm, the head input; Z: logits)
+g8_probe_head:
+    cmp byte [g8_ph_cnt],3
+    jae .out
+    inc byte [g8_ph_cnt]
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    lea rdi,[g8_ph_h]
+    call sys_write_str
+    mov rdi,[position]
+    call sys_print_u64
+    lea rdi,[g8_ph_R]
+    mov rsi,[sR]
+    mov rdx,[hc_dim]
+    call g8_probe_layer.one
+    lea rdi,[g8_ph_Q]
+    mov rsi,[sR_norm]
+    mov rdx,[hc_dim]
+    call g8_probe_layer.one
+    lea rdi,[g8_ph_O]
+    mov rsi,[s_hc_lo]
+    mov rdx,[hc_lr]
+    call g8_probe_layer.one
+    lea rdi,[g8_ph_G]
+    mov rsi,[s_hc_gate]
+    mov rdx,[hc_dim]
+    call g8_probe_layer.one
+    lea rdi,[g8_ph_n]
+    mov rsi,[snorm]
+    mov rdx,[dim]
+    call g8_probe_layer.one
+    lea rdi,[g8_ph_z]
+    mov rsi,[logits]
+    mov rdx,[vocab]
+    call g8_probe_layer.one
+    ; host argmax over the copied logits (finite values only)
+    mov rsi,[stage]
+    xor ecx,ecx
+    xor r14d,r14d
+    mov r15d,0xff800000             ; -inf
+.a:
+    mov eax,[rsi+rcx*4]
+    mov edx,eax
+    and edx,0x7fffffff
+    cmp edx,0x7f800000
+    jae .an
+    movd xmm0,eax
+    movd xmm1,r15d
+    comiss xmm0,xmm1
+    jbe .an
+    mov r15d,eax
+    mov r14,rcx
+.an:
+    inc rcx
+    cmp rcx,[vocab]
+    jb .a
+    lea rdi,[g8_ph_a]
+    call sys_write_str
+    mov rdi,r14
+    call sys_print_u64
+    lea rdi,[g8_ph_g]
+    call sys_write_str
+    mov rax,[state_va]
+    mov edi,[rax+12]
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.out:
+    ret
+g8_ph_cnt: db 0
+g8_ph_h: db 10,'H',0
+g8_ph_n: db ' N nan ',0
+g8_ph_R: db ' R nan ',0
+g8_ph_Q: db ' Rn nan ',0
+g8_ph_O: db ' lo nan ',0
+g8_ph_G: db ' gate nan ',0
+g8_ph_z: db ' Z nan ',0
+g8_ph_a: db ' argmax ',0
+g8_ph_g: db ' gpu ',0
+%endif
