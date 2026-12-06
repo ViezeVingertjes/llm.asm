@@ -336,6 +336,9 @@ hud_wait_tot:   resq 1
 hud_gpu_hist:   resb 40
 hud_tps_hist:   resb 32
 hud_str_buf:    resb 32
+%ifdef GPU_TARGET_POLARIS
+hud_kv_buf:     resb 64             ; tui_fmt_kvarch
+%endif
 reserve_align 64
 q35_hud_metrics: resb 128
 q35_menu_key:   resq 1
