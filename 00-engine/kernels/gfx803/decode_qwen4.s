@@ -67,17 +67,18 @@
     MKV s\d1, s\d2, s\d3
 .endm
 
-// One sign-applied product: \out (+)= grid byte \bsel of \g * (x \xv with
-// the sign bit \j of v8). \first: 1 = write, 0 = accumulate. v26, v27 temps.
+// One sign-applied product: \out (+)= (grid byte \bsel of \g, with the
+// sign bit \j of v8) * x \xv. The grid value is positive, so the sign bit
+// goes straight into its float (v17 = 0x80000000, EXPERT_SETUP).
+// \first: 1 = write, 0 = accumulate. v26, v27 temps.
 .macro IQSPROD out, g, bsel, xv, j, first
     v_lshlrev_b32 v26, 31 - \j, v8
-    v_and_b32 v26, 0x80000000, v26
-    v_xor_b32 v26, \xv, v26
     v_cvt_f32_ubyte\bsel v27, \g
+    v_bfi_b32 v27, v17, v26, v27
 .if \first
-    v_mul_f32 \out, v27, v26
+    v_mul_f32 \out, v27, \xv
 .else
-    v_mac_f32 \out, v27, v26
+    v_mac_f32 \out, v27, \xv
 .endif
 .endm
 
@@ -107,21 +108,16 @@
     v_add_u32 v6, vcc, v2, v4
     buffer_load_ubyte v7, v6, \w, 0 offen offset:2      // qs[g]
     buffer_load_ubyte v8, v6, \w, 0 offen offset:34     // signs[g]
-    v_lshrrev_b32 v9, 2, v4
-    v_add_u32 v9, vcc, v2, v9
+    v_add_u32 v9, vcc, v2, v44                          // + g / 4
     buffer_load_ubyte v10, v9, \w, 0 offen offset:66    // qh[g / 4]
     buffer_load_ubyte v11, v9, \w, 0 offen offset:74    // scales[g / 4]
-    v_and_b32 v12, 3, v4
-    v_lshlrev_b32 v12, 1, v12                           // 2 * (g & 3)
-    v_bfe_u32 v13, v4, 1, 1
-    v_lshlrev_b32 v13, 2, v13                           // 4 * ((g >> 1) & 1)
     s_waitcnt vmcnt(0)
-    v_bfe_u32 v10, v10, v12, 2
+    v_bfe_u32 v10, v10, v42, 2                          // 2 * (g & 3)
     v_lshlrev_b32 v10, 8, v10
     v_or_b32 v7, v7, v10                                // 10-bit grid index
     v_lshlrev_b32 v7, 3, v7
     ds_read_b64 v[14:15], v7
-    v_bfe_u32 v11, v11, v13, 4
+    v_bfe_u32 v11, v11, v43, 4                          // 4 * ((g >> 1) & 1)
     v_lshlrev_b32 v11, 1, v11
     v_or_b32 v11, 1, v11
     v_cvt_f32_u32 v11, v11                              // 2 * sc + 1
@@ -137,19 +133,15 @@
 // Grid table s[52:55], ksigns s[56:59].
 .macro IQ3XXS_GROUP w, acc
     buffer_load_ushort v5, v2, \w, 0 offen              // d
-    v_lshlrev_b32 v6, 1, v4
-    v_add_u32 v6, vcc, v2, v6
+    v_add_u32 v6, vcc, v2, v42                          // + 2 g
     buffer_load_ushort v7, v6, \w, 0 offen offset:2     // qs[2g], qs[2g + 1]
-    v_and_b32 v9, -4, v4                                // 4 * s
-    v_add_u32 v9, vcc, v2, v9
+    v_add_u32 v9, vcc, v2, v43                          // + 4 s
     buffer_load_ushort v10, v9, \w, 0 offen offset:66   // aux low half
     buffer_load_ushort v11, v9, \w, 0 offen offset:68   // aux high half
-    v_and_b32 v12, 3, v4
-    v_mul_u32_u24 v12, 7, v12                           // 7 * l
     s_waitcnt vmcnt(0)
     v_lshlrev_b32 v11, 16, v11
     v_or_b32 v10, v10, v11                              // aux
-    v_bfe_u32 v13, v10, v12, 7
+    v_bfe_u32 v13, v10, v44, 7                          // 7 * l
     ds_read_u8 v8, v13 offset:1024        // ksigns
     v_and_b32 v13, 0xff, v7
     v_lshlrev_b32 v13, 2, v13
@@ -172,36 +164,28 @@
 // IQ3_S (110-byte super-block): two 4-groups 2g, 2g + 1. Grid table s[52:55].
 .macro IQ3S_GROUP w, acc
     buffer_load_ushort v5, v2, \w, 0 offen              // d
-    v_lshlrev_b32 v6, 1, v4
-    v_add_u32 v6, vcc, v2, v6
+    v_add_u32 v6, vcc, v2, v42                          // + 2 g
     buffer_load_ushort v7, v6, \w, 0 offen offset:2     // qs[2g], qs[2g + 1]
     v_add_u32 v6, vcc, v2, v4
     buffer_load_ubyte v8, v6, \w, 0 offen offset:74     // signs[g]
-    v_lshrrev_b32 v9, 2, v4
-    v_add_u32 v9, vcc, v2, v9
+    v_add_u32 v9, vcc, v2, v43                          // + g / 4
     buffer_load_ubyte v10, v9, \w, 0 offen offset:66    // qh[g / 4]
-    v_lshrrev_b32 v9, 3, v4
-    v_add_u32 v9, vcc, v2, v9
+    v_add_u32 v9, vcc, v2, v44                          // + g / 8
     buffer_load_ubyte v11, v9, \w, 0 offen offset:106   // scales[g / 8]
-    v_and_b32 v12, 3, v4
-    v_lshlrev_b32 v12, 1, v12                           // (2g) & 7
-    v_bfe_u32 v13, v4, 2, 1
-    v_lshlrev_b32 v13, 2, v13                           // 4 * (s & 1)
     s_waitcnt vmcnt(0)
-    v_bfe_u32 v9, v10, v12, 1
+    v_bfe_u32 v9, v10, v45, 1                           // (2g) & 7
     v_lshlrev_b32 v9, 8, v9
     v_and_b32 v6, 0xff, v7
     v_or_b32 v6, v6, v9
     v_lshlrev_b32 v6, 2, v6
     ds_read_b32 v14, v6
-    v_add_u32 v12, vcc, 1, v12
-    v_bfe_u32 v9, v10, v12, 1
+    v_bfe_u32 v9, v10, v46, 1                           // (2g + 1) & 7
     v_lshlrev_b32 v9, 8, v9
     v_lshrrev_b32 v6, 8, v7
     v_or_b32 v6, v6, v9
     v_lshlrev_b32 v6, 2, v6
     ds_read_b32 v15, v6
-    v_bfe_u32 v11, v11, v13, 4
+    v_bfe_u32 v11, v11, v47, 4                          // 4 * (s & 1)
     v_lshlrev_b32 v11, 1, v11
     v_or_b32 v11, 1, v11
     v_cvt_f32_u32 v11, v11                              // 1 + 2 * sc
@@ -210,6 +194,32 @@
     s_waitcnt lgkmcnt(0)
     IQDOT8
     v_mac_f32 \acc, v5, v16
+.endm
+
+// per-lane constants of the 8-group g = v4 (lane & 31), set once per kernel
+// for the _GROUP macros (v42..v47)
+.macro IQ2S_PRE
+    v_and_b32 v42, 3, v4
+    v_lshlrev_b32 v42, 1, v42                           // 2 * (g & 3)
+    v_bfe_u32 v43, v4, 1, 1
+    v_lshlrev_b32 v43, 2, v43                           // 4 * ((g >> 1) & 1)
+    v_lshrrev_b32 v44, 2, v4                            // g / 4
+.endm
+.macro IQ3XXS_PRE
+    v_lshlrev_b32 v42, 1, v4                            // 2 g
+    v_and_b32 v43, -4, v4                               // 4 s
+    v_and_b32 v44, 3, v4
+    v_mul_u32_u24 v44, 7, v44                           // 7 l
+.endm
+.macro IQ3S_PRE
+    v_lshlrev_b32 v42, 1, v4                            // 2 g
+    v_lshrrev_b32 v43, 2, v4                            // g / 4
+    v_lshrrev_b32 v44, 3, v4                            // g / 8
+    v_and_b32 v45, 3, v4
+    v_lshlrev_b32 v45, 1, v45                           // (2g) & 7
+    v_add_u32 v46, vcc, 1, v45
+    v_bfe_u32 v47, v4, 2, 1
+    v_lshlrev_b32 v47, 2, v47                           // 4 * (s & 1)
 .endm
 
 // Expert kernels, 4 waves (rows) per workgroup: the grid table (\gbytes at
@@ -276,6 +286,7 @@
     s_mov_b32 s49, s29
     MKV s49, s50, s51
     v_and_b32 v4, 31, v0
+    v_bfrev_b32 v17, 1                          // 0x80000000: IQSPROD's sign mask
     v_bfe_u32 v30, v0, 5, 1                     // half of the wave
     v_mul_u32_u24 v30, \bs, v30
     s_lshr_b32 s63, s16, 9
@@ -304,13 +315,14 @@ kvalues_iq4nl:
 // Each wave takes 4 rows with the same x registers, 4 waves per workgroup:
 // grid = ((n + 15) / 16, batch, count), block = 256 (launch_ex divides the
 // host's n); K a multiple of 512, n a multiple of 4
-.macro EXPERT_GU name, bs, group, table, gbytes
+.macro EXPERT_GU name, bs, group, table, gbytes, pre
 .p2align 8
 \name:
     EXPERT_SETUP \bs
     TABLE_DESC 52, 53, 54, 55, \table
     TABLE_DESC 56, 57, 58, 59, ksigns_iq2xs
     EXPERT_LDS \gbytes, \name
+    \pre
     s_lshl_b32 s28, s18, 2                      // 4 rows of bytes
     s_mul_i32 s62, s3, s22
     s_add_u32 s62, s62, s4                      // slot = b*count + z
@@ -381,13 +393,14 @@ kvalues_iq4nl:
 // Each wave takes 4 rows with the same x registers, 4 waves per workgroup:
 // grid = ((n + 15) / 16, batch, 1), block = 256; K a multiple of 512, n a
 // multiple of 4
-.macro EXPERT_DOWN name, bs, group, table, gbytes
+.macro EXPERT_DOWN name, bs, group, table, gbytes, pre
 .p2align 8
 \name:
     EXPERT_SETUP \bs
     TABLE_DESC 52, 53, 54, 55, \table
     TABLE_DESC 56, 57, 58, 59, ksigns_iq2xs
     EXPERT_LDS \gbytes, \name
+    \pre
     s_lshl_b32 s28, s18, 2                      // 4 rows of bytes
     s_mov_b32 s24, s63                          // chunks per expert
     v_mov_b32 v32, 0                            // sums over the experts, rows 0..3
@@ -465,14 +478,14 @@ kvalues_iq4nl:
 
 .text
 
-// @k k_moe_expert_gate_up_swiglu_iq2s vgpr=44 sgpr=72 lds=8192 block=256
-EXPERT_GU k_moe_expert_gate_up_swiglu_iq2s, 82, IQ2S_GROUP, iq2s_grid, 8192
-// @k k_moe_expert_gate_up_swiglu_iq3xxs vgpr=44 sgpr=72 lds=1152 block=256
-EXPERT_GU k_moe_expert_gate_up_swiglu_iq3xxs, 98, IQ3XXS_GROUP, iq3xxs_grid, 1024
-// @k k_moe_expert_down_accum_iq3xxs vgpr=44 sgpr=72 lds=1152 block=256
-EXPERT_DOWN k_moe_expert_down_accum_iq3xxs, 98, IQ3XXS_GROUP, iq3xxs_grid, 1024
-// @k k_moe_expert_down_accum_iq3s vgpr=44 sgpr=72 lds=2048 block=256
-EXPERT_DOWN k_moe_expert_down_accum_iq3s, 110, IQ3S_GROUP, iq3s_grid, 2048
+// @k k_moe_expert_gate_up_swiglu_iq2s vgpr=48 sgpr=72 lds=8192 block=256
+EXPERT_GU k_moe_expert_gate_up_swiglu_iq2s, 82, IQ2S_GROUP, iq2s_grid, 8192, IQ2S_PRE
+// @k k_moe_expert_gate_up_swiglu_iq3xxs vgpr=48 sgpr=72 lds=1152 block=256
+EXPERT_GU k_moe_expert_gate_up_swiglu_iq3xxs, 98, IQ3XXS_GROUP, iq3xxs_grid, 1024, IQ3XXS_PRE
+// @k k_moe_expert_down_accum_iq3xxs vgpr=48 sgpr=72 lds=1152 block=256
+EXPERT_DOWN k_moe_expert_down_accum_iq3xxs, 98, IQ3XXS_GROUP, iq3xxs_grid, 1024, IQ3XXS_PRE
+// @k k_moe_expert_down_accum_iq3s vgpr=48 sgpr=72 lds=2048 block=256
+EXPERT_DOWN k_moe_expert_down_accum_iq3s, 110, IQ3S_GROUP, iq3s_grid, 2048, IQ3S_PRE
 
 // ----------------------------------------------------------------------------
 // k_moe_router_topk_256: top-k of the router logits (largest first, lowest
