@@ -65,6 +65,9 @@ section .data
 g8_profb_t: dd 15                       ; /profb tokens (15, 64 or 256)
 g8_gemm_min: dd 64                      ; tokens from which Q8 GEMVs become GEMMs (/gemm)
 g8_max_batch: dd CHUNK                  ; prefill tokens per batched graph (/pfone: 1)
+%ifndef G8_KBT_TMIN
+%define G8_KBT_TMIN 4
+%endif
 %ifndef G8_KBT_N
 %define G8_KBT_N 72
 %endif
@@ -397,6 +400,8 @@ launch_ex:
 .kbt_k:
     cmp [args+0x1c],ecx
     ja .not_bt
+    cmp dword [grid_y],G8_KBT_TMIN  ; a 4-token group costs ~3.7 1w ops:
+    jb .not_bt                      ; fewer tokens go one by one
     mov edi,eax
     mov eax,[grid_y]
     mov [args+0xf8],eax
