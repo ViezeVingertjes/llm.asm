@@ -511,8 +511,8 @@ def iq_rows(p, kind, rows, k):
     return bytes(raw), out
 
 
-def t_expert_gu(p, kind):
-    k, n, ne, cnt, nb = 1024, 12, 5, 3, 2
+def t_expert_gu(p, kind, k=1024):
+    n, ne, cnt, nb = 12, 5, 3, 2
     rg, wg = iq_rows(p, kind, ne * n, k)
     ru, wu = iq_rows(p, kind, ne * n, k)
     ids = [4, 0, 2, 1, 3, 4]
@@ -527,17 +527,17 @@ def t_expert_gu(p, kind):
                 u = sum(a * c for a, c in zip(wu[e * n + r], xb))
                 exp.append(silu(g) * u)
     bs = IQ_TYPES[kind][0]
-    p.case(f"k_moe_expert_gu_{kind}", f"k_moe_expert_gate_up_swiglu_{kind}", ((n + 15) // 16, nb, cnt),
+    p.case(f"k_moe_expert_gu_{kind} K={k}", f"k_moe_expert_gate_up_swiglu_{kind}", ((n + 15) // 16, nb, cnt),
            [(0x20, "Q", k), (0x28, "Q", k // 256 * bs), (0x30, "Q", n), (0x38, "Q", cnt)],
            [dict(init=rg, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
             dict(expect=pf(exp), arg=0x10), dict(init=pu(ids), arg=0x18),
             dict(init=ru, arg=0x50, flags=VRAM)], tol=2e-4)
 
 
-def t_expert_down(p, kind):
-    k, n, ne, cnt, nb = 1024, 20, 4, 3, 2
+def t_expert_down(p, kind, k=512, cnt=3):
+    n, ne, nb = 20, 9, 2
     raw, w = iq_rows(p, kind, ne * n, k)
-    ids = [1, 3, 0, 2, 1, 0]
+    ids = [(5 * i + 3) % ne for i in range(nb * cnt)]
     prob = p.u(nb * cnt, 0.05, 0.6)
     x = p.u(nb * cnt * k)
     exp = []
@@ -550,7 +550,7 @@ def t_expert_down(p, kind):
                 acc += prob[sl] * sum(a * c for a, c in zip(w[e * n + r], x[sl * k:(sl + 1) * k]))
             exp.append(acc)
     bs = IQ_TYPES[kind][0]
-    p.case(f"k_moe_expert_down_{kind}", f"k_moe_expert_down_accum_{kind}", ((n + 15) // 16, nb),
+    p.case(f"k_moe_expert_down_{kind} K={k} c={cnt}", f"k_moe_expert_down_accum_{kind}", ((n + 15) // 16, nb),
            [(0x20, "Q", k), (0x28, "Q", k // 256 * bs), (0x30, "Q", n), (0x38, "Q", cnt)],
            [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
             dict(init=pf([7.0] * (nb * n)), expect=pf(exp), arg=0x10), dict(init=pu(ids), arg=0x18),
@@ -654,39 +654,42 @@ def kq_rows(p, kind, rows, k):
     return bytes(raw), out
 
 
+def kq_shift(kind, k, base):
+    """log2 rows per workgroup row group (launch_ex .kq16)"""
+    return base + (3 if k == 256 else 2 if k == 512 and kind != "q6k" else 0)
+
+
 def t_kq_1w(p, kind, m, k, nb, flags, g=1):
     raw, w = kq_rows(p, kind, m, k)
-    x, y0 = p.u(nb * k), p.u(nb * m)
+    x, y0, sc = p.u(nb * k), p.u(nb * m), p.u(nb, -3, 3)
     exp = []
     for b in range(nb):
         dots = gemv_ref(w, x[b * k:(b + 1) * k])
-        exp += [dots[r] + (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
-    groups = (m + 7) // 8
-    if kind == "q6k" and k == 256:
-        groups = (m + 63) // 64
+        exp += [dots[r] * (sigmoid(sc[b]) if flags & 2 else 1.0) +
+                (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
+    groups = (m + (1 << kq_shift(kind, k, 3)) - 1) >> kq_shift(kind, k, 3)
     p.case(f"k_gemv_{kind}_1w f={flags} G={g}", f"k_gemv_{kind}_1w", ((groups + g - 1) // g, nb),
            [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags),
             (0x28, "I", g), (0x2c, "I", (groups + g - 1) // g)],
            [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
-            dict(init=pf(y0), expect=pf(exp), arg=0x10)], tol=2e-4, lds=k * 4)
+            dict(init=pf(y0), expect=pf(exp), arg=0x10), dict(init=pf(sc), arg=0x30)],
+           tol=2e-4, lds=k * 4)
 
 
 def t_kq_bt(p, kind, m, k, nt, flags, n=None):
     raw, w = kq_rows(p, kind, m, k)
-    x, y0 = p.u(nt * k), p.u(nt * m)
+    x, y0, sc = p.u(nt * k), p.u(nt * m), p.u(nt, -3, 3)
     exp = []
     for b in range(nt):
         dots = gemv_ref(w, x[b * k:(b + 1) * k])
-        exp += [dots[r] + (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
-    if kind == "q6k" and k == 256:
-        n = n or (m + 127) // 128
-    else:
-        n = n or (m + 15) // 16
+        exp += [dots[r] * (sigmoid(sc[b]) if flags & 2 else 1.0) +
+                (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
+    n = n or (m + (1 << kq_shift(kind, k, 4)) - 1) >> kq_shift(kind, k, 4)
     p.case(f"k_gemv_{kind}_bt T={nt} f={flags} N={n}", f"k_gemv_{kind}_bt", (n, (nt + 3) // 4),
            [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags),
             (0x2c, "I", n), (0xf8, "I", nt)],
            [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
-            dict(init=pf(y0), expect=pf(exp), arg=0x10)], tol=2e-4,
+            dict(init=pf(y0), expect=pf(exp), arg=0x10), dict(init=pf(sc), arg=0x30)], tol=2e-4,
            lds=k * 16 if kind == "q6k" else k * 17)
 
 
@@ -851,8 +854,12 @@ def main():
         t_router_topk(p)
         t_expert_gu(p, "iq2s")
         t_expert_gu(p, "iq3xxs")
+        t_expert_gu(p, "iq2s", 2048)
+        t_expert_gu(p, "iq3xxs", 2048)
         t_expert_down(p, "iq3xxs")
         t_expert_down(p, "iq3s")
+        t_expert_down(p, "iq3xxs", 512, 8)
+        t_expert_down(p, "iq3s", 512, 8)
     if "k_gemv_q4k_1w" in p.k:
         t_kq_1w(p, "q4k", 13, 512, 2, 1)
         t_kq_1w(p, "q5k", 10, 768, 1, 0)
@@ -870,10 +877,16 @@ def main():
         t_kq_1w(p, "q6k", 13, 4096, 2, 1)
         t_kq_1w(p, "q6k", 6, 8192, 1, 0, g=2)
         t_kq_1w(p, "q6k", 200, 256, 1, 0, g=2)
+        t_kq_1w(p, "q5k", 40, 512, 2, 3)
+        t_kq_1w(p, "q6k", 70, 256, 2, 2)
+        t_kq_1w(p, "q4k", 100, 512, 2, 1)
+        t_kq_1w(p, "q5k", 75, 256, 1, 3)
+        t_kq_1w(p, "q5k", 140, 512, 1, 0, g=2)
         if "k_gemv_q4k_bt" in p.k:
             t_kq_bt(p, "q4k", 13, 512, 6, 1)
             t_kq_bt(p, "q5k", 21, 2048, 4, 0)
             t_kq_bt(p, "q4k", 9, 3840, 3, 0)
+            t_kq_bt(p, "q6k", 40, 4096, 5, 1)
             t_kq_bt(p, "q5k", 30, 256, 9, 1)
             t_kq_bt(p, "q4k", 50, 2048, 5, 1, n=2)
             t_kq_bt(p, "q5k", 70, 512, 8, 0, n=3)
@@ -881,6 +894,12 @@ def main():
             t_kq_bt(p, "q6k", 300, 256, 5, 0)
             t_kq_bt(p, "q6k", 50, 768, 7, 1, n=2)
             t_kq_bt(p, "q6k", 70, 256, 3, 0, n=1)
+            t_kq_bt(p, "q5k", 40, 512, 6, 3)
+            t_kq_bt(p, "q4k", 20, 1024, 5, 2, n=1)
+            t_kq_bt(p, "q6k", 130, 256, 7, 3)
+            t_kq_bt(p, "q5k", 150, 512, 7, 3)
+            t_kq_bt(p, "q4k", 140, 256, 5, 1)
+            t_kq_bt(p, "q5k", 300, 512, 6, 2, n=2)
         t_kq_gen(p, "q5k", 7, 512, 2)
         t_kq_gen(p, "q4k", 5, 256, 1)
         t_kq_gen(p, "q6k", 6, 512, 1)

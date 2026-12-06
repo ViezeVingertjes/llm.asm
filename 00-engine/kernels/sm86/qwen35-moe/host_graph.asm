@@ -3419,8 +3419,10 @@ emit_fast_gemv:
     call launch_ex
     jmp .done
 .try_q5k_gemv:
+%ifndef GPU_GFX803
     test r14d,2
     jnz .fallback
+%endif
     test ecx,255
     jnz .fallback
     mov rax,[rbx+tensor.offset]
@@ -3438,6 +3440,10 @@ emit_fast_gemv:
     add esi,3
     shr esi,2
     mov dword [grid_z],1
+%ifdef GPU_GFX803
+    mov [args+0x30],r15             ; sigmoid scale (flags bit1)
+    jmp .q5_1w                      ; 1w / batched kernels take the scale
+%endif
     cmp dword [rbx+tensor.n],256
     jb .q5_1w
 %ifdef SASS_SM120

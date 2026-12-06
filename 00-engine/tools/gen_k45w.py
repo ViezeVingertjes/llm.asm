@@ -96,6 +96,74 @@ def scale_row(r, s):
     e(f"    v_sub_f32 v{R['acc']}, v{R['acc']}, v72")
 
 
+# Lanes per row: wide (nl = None) 32, the lane's super-block l / 4 of a step of
+# 8; with K = 512 (nl = 3) 8 lanes, super-block (l / 4) & 1; with K = 256
+# (nl = 2) 4 lanes, super-block 0. A narrow half-wave takes 32 / 2^nl row
+# pairs: rows v3 + l >> nl (A) and v3 + 32 / 2^nl + l >> nl (B).
+MODES = ((None, ""), (3, "_k512"), (2, "_k256"))
+
+
+def lane_sb(nl, bs):
+    if nl is None:
+        e("    v_lshrrev_b32 v2, 2, v1                     // its super-block in the step")
+    elif nl == 3:
+        e("    v_bfe_u32 v2, v1, 2, 1                      // its super-block (K = 512)")
+    else:
+        e("    v_mov_b32 v2, 0                             // one super-block (K = 256)")
+    e(f"    v_mul_u32_u24 v9, {bs}, v2                   // its super-block's bytes")
+    e("    v_lshlrev_b32 v10, 10, v2")
+    e("    v_lshlrev_b32 v67, 8, v4")
+    e("    v_add_u32 v10, vcc, v10, v67                // its x bytes in LDS")
+
+
+def pair_rows(nl):
+    """rows per half-wave slot pair: the B row is v3 + rb"""
+    return 1 if nl is None else 32 >> nl
+
+
+def rows_v3(nl):
+    rb = pair_rows(nl)
+    e("    v_lshrrev_b32 v3, 5, v0")
+    e(f"    v_mul_u32_u24 v3, {2 * rb}, v3")
+    e("    v_add_u32 v3, vcc, s36, v3                  // this half-wave's rows")
+    if nl is not None:
+        e(f"    v_lshrrev_b32 v66, {nl}, v1")
+        e("    v_add_u32 v3, vcc, v66, v3                  // the lane's row pair")
+    e("    s_sub_u32 s37, s30, 1                       // rows past M read row M - 1")
+    e("    v_min_u32 v66, s37, v3")
+    e("    v_mul_lo_u32 v7, v66, s32")
+    e(f"    v_add_u32 v66, vcc, {rb}, v3")
+    e("    v_min_u32 v66, s37, v66")
+    e("    v_mul_lo_u32 v8, v66, s32")
+
+
+def row_sum(v, nl):
+    if nl is None:
+        e(f"    HSUM32 v{v}, v72")
+        return
+    for sw in [1 << i for i in range(nl - 1, -1, -1)]:
+        e(f"    ds_swizzle_b32 v72, v{v} offset:swizzle(SWAP,{sw})")
+        e("    s_waitcnt lgkmcnt(0)")
+        e(f"    v_add_f32 v{v}, v{v}, v72")
+
+
+def store_lanes(nl):
+    e("    s_mov_b64 s[44:45], exec")
+    if nl is None:
+        e("    v_cmp_eq_u32 vcc, 0, v1")
+    else:
+        e(f"    v_and_b32 v66, {(1 << nl) - 1}, v1")
+        e("    v_cmp_eq_u32 vcc, 0, v66                    // the row's first lane stores")
+    e("    s_and_b64 exec, exec, vcc")
+
+
+def mode_branches(name):
+    e("    s_cmp_eq_u32 s48, 2")
+    e(f"    s_cbranch_scc1 .L{name}_k512")
+    e("    s_cmp_eq_u32 s48, 1")
+    e(f"    s_cbranch_scc1 .L{name}_k256")
+
+
 def kernel(name, q5, bs):
     e(".p2align 8")
     e(f"{name}:")
@@ -115,35 +183,35 @@ def kernel(name, q5, bs):
     e("    MKV s13, s14, s15")
     e("    s_lshr_b32 s48, s31, 8                     // super-blocks per row")
     e("    v_and_b32 v1, 31, v0                        // lane")
-    e("    v_lshrrev_b32 v2, 2, v1                     // its super-block in the step")
     e("    v_and_b32 v4, 3, v1                         // m: sub-blocks 2m, 2m + 1")
     e("    v_lshlrev_b32 v5, 1, v4                     // j = 2m")
     e("    v_add_u32 v68, vcc, 1, v5                   // j = 2m + 1")
     e("    v_lshlrev_b32 v69, 5, v4                    // 32 m: its qs bytes")
-    e(f"    v_mul_u32_u24 v9, {bs}, v2                   // its super-block's bytes")
-    e("    v_lshlrev_b32 v10, 10, v2")
-    e("    v_lshlrev_b32 v67, 8, v4")
-    e("    v_add_u32 v10, vcc, v10, v67                // its x bytes in LDS")
     e("    v_cmp_le_u32 s[34:35], 2, v4                // j >= 4")
     e("    XLDS")
+    mode_branches(name)
+    for nl, sfx in MODES:
+        body1w(name, name + sfx, q5, bs, nl)
+    e(f".L{name}_end:")
+    e("    s_waitcnt vmcnt(0)")
+    e("    s_endpgm")
+    e()
+
+
+def body1w(name, L, q5, bs, nl):
+    if nl is not None:
+        e(f".L{L}:")
+    lane_sb(nl, bs)
     e("    s_mov_b32 s46, s2                           // row groups s2, s2 + N, ...")
-    e(f".L{name}_grp:")
-    e("    s_lshl_b32 s36, s46, 3                      // 8 rows per group")
+    e(f".L{L}_grp:")
+    e(f"    s_lshl_b32 s36, s46, {3 if nl is None else 8 - nl}                      // rows per group")
     e("    s_cmp_ge_u32 s36, s30")
     e(f"    s_cbranch_scc1 .L{name}_end")
-    e("    v_lshrrev_b32 v3, 5, v0")
-    e("    v_lshlrev_b32 v3, 1, v3")
-    e("    v_add_u32 v3, vcc, s36, v3                  // this half-wave's 2 rows")
-    e("    s_sub_u32 s37, s30, 1                       // rows past M read row M - 1")
-    e("    v_min_u32 v66, s37, v3")
-    e("    v_mul_lo_u32 v7, v66, s32")
-    e("    v_add_u32 v66, vcc, 1, v3")
-    e("    v_min_u32 v66, s37, v66")
-    e("    v_mul_lo_u32 v8, v66, s32")
+    rows_v3(nl)
     e("    v_mov_b32 v11, 0")
     e("    v_mov_b32 v12, 0")
     e("    s_mov_b32 s39, 0                            // first super-block of the step")
-    e(f".L{name}_step:")
+    e(f".L{L}_step:")
     e("    v_add_u32 v66, vcc, s39, v2")
     e("    v_cmp_gt_u32 s[50:51], s48, v66             // lane's super-block < K / 256")
     e("    v_cndmask_b32 v65, 0, v9, s[50:51]          // else read the step's first")
@@ -176,24 +244,18 @@ def kernel(name, q5, bs):
         scale_row("B", s)
     e("    s_add_u32 s39, s39, 8")
     e("    s_cmp_lt_u32 s39, s48")
-    e(f"    s_cbranch_scc1 .L{name}_step")
-    e("    HSUM32 v11, v72")
-    e("    HSUM32 v12, v72")
-    e("    s_mov_b64 s[44:45], exec")
-    e("    v_cmp_eq_u32 vcc, 0, v1")
-    e("    s_and_b64 exec, exec, vcc")
+    e(f"    s_cbranch_scc1 .L{L}_step")
+    row_sum(11, nl)
+    row_sum(12, nl)
+    store_lanes(nl)
     e("    s_mul_i32 s36, s3, s30")
     e("    v_add_u32 v14, vcc, s36, v3")
     e("    v_lshlrev_b32 v14, 2, v14                   // y offset of the first row")
-    e("    KST1 v11, 0")
-    e("    KST1 v12, 1")
+    e("    KST1 v11, 0, s3")
+    e(f"    KST1 v12, {pair_rows(nl)}, s3")
     e("    s_mov_b64 exec, s[44:45]")
     e("    s_add_u32 s46, s46, s38")
-    e(f"    s_branch .L{name}_grp")
-    e(f".L{name}_end:")
-    e("    s_waitcnt vmcnt(0)")
-    e("    s_endpgm")
-    e()
+    e(f"    s_branch .L{L}_grp")
 
 
 # Q6_K (210-byte super-blocks: ql[128], qh[64], int8 scales[16], f16 d).
@@ -365,8 +427,8 @@ def rows6(name, w):
     e("    s_mul_i32 s36, s3, s30")
     e("    v_add_u32 v14, vcc, s36, v3")
     e("    v_lshlrev_b32 v14, 2, v14                   // y offset of the first row")
-    e("    KST1 v11, 0")
-    e(f"    KST1 v12, {rb}")
+    e("    KST1 v11, 0, s3")
+    e(f"    KST1 v12, {rb}, s3")
     e("    s_mov_b64 exec, s[44:45]")
     e("    s_add_u32 s46, s46, s38")
     e(f"    s_branch .L{L}_grp")
@@ -545,15 +607,15 @@ def xaddr(t):
     return 67 if t == 0 else 110 + t
 
 
-def store_bt(acc_a, acc_b, t, L):
+def store_bt(acc_a, acc_b, t, L, rb):
     e(f"    s_cmp_le_u32 s53, {t}")
     e(f"    s_cbranch_scc1 .L{L}_st{t}")
-    e(f"    s_add_u32 s36, s54, {t}")
-    e("    s_mul_i32 s36, s36, s30")
+    e(f"    s_add_u32 s47, s54, {t}")
+    e("    s_mul_i32 s36, s47, s30")
     e("    v_add_u32 v14, vcc, s36, v3")
     e("    v_lshlrev_b32 v14, 2, v14                   // y of token t0 + t, first row")
-    e(f"    KST1 v{acc_a}, 0")
-    e(f"    KST1 v{acc_b}, 1")
+    e(f"    KST1 v{acc_a}, 0, s47")
+    e(f"    KST1 v{acc_b}, {rb}, s47")
     e(f".L{L}_st{t}:")
 
 
@@ -636,32 +698,33 @@ def kernel_bt(name, q5, bs):
     e("    MKV s13, s14, s15")
     e("    s_lshr_b32 s48, s31, 8                     // super-blocks per row")
     e("    v_and_b32 v1, 31, v0                        // lane")
-    e("    v_lshrrev_b32 v2, 2, v1                     // its super-block in the step")
     e("    v_and_b32 v4, 3, v1                         // m: sub-blocks 2m, 2m + 1")
     e("    v_lshlrev_b32 v5, 1, v4                     // j = 2m")
     e("    v_add_u32 v68, vcc, 1, v5                   // j = 2m + 1")
     e("    v_lshlrev_b32 v69, 5, v4                    // 32 m: its qs bytes")
-    e(f"    v_mul_u32_u24 v9, {bs}, v2                   // its super-block's bytes")
-    e("    v_lshlrev_b32 v10, 10, v2")
-    e("    v_lshlrev_b32 v67, 8, v4")
-    e("    v_add_u32 v10, vcc, v10, v67                // its x bytes in LDS")
     e("    v_cmp_le_u32 s[34:35], 2, v4                // j >= 4")
     for ln in [x.replace("{L}", L) for x in _capture(xlds_bt)]:
         e(ln)
+    mode_branches(name)
+    for nl, sfx in MODES:
+        body_bt(name, name + sfx, q5, bs, nl)
+    e(f".L{name}_end:")
+    e("    s_waitcnt vmcnt(0)")
+    e("    s_endpgm")
+    e()
+
+
+def body_bt(name, L, q5, bs, nl):
+    nld = 16 if q5 else 12              # loads per bank
+    if nl is not None:
+        e(f".L{L}:")
+    lane_sb(nl, bs)
     e("    s_mov_b32 s46, s2                           // row groups s2, s2 + N, ...")
     e(f".L{L}_grp:")
-    e("    s_lshl_b32 s36, s46, 4                      // 16 rows per group")
+    e(f"    s_lshl_b32 s36, s46, {4 if nl is None else 9 - nl}                      // rows per group")
     e("    s_cmp_ge_u32 s36, s30")
-    e(f"    s_cbranch_scc1 .L{L}_end")
-    e("    v_lshrrev_b32 v3, 5, v0")
-    e("    v_lshlrev_b32 v3, 1, v3")
-    e("    v_add_u32 v3, vcc, s36, v3                  // this half-wave's 2 rows")
-    e("    s_sub_u32 s37, s30, 1                       // rows past M read row M - 1")
-    e("    v_min_u32 v66, s37, v3")
-    e("    v_mul_lo_u32 v7, v66, s32")
-    e("    v_add_u32 v66, vcc, 1, v3")
-    e("    v_min_u32 v66, s37, v66")
-    e("    v_mul_lo_u32 v8, v66, s32")
+    e(f"    s_cbranch_scc1 .L{name}_end")
+    rows_v3(nl)
     for t in range(TB):
         T = tok(t)
         e(f"    v_mov_b32 v{T['A']}, 0")
@@ -696,21 +759,15 @@ def kernel_bt(name, q5, bs):
     e("    s_waitcnt vmcnt(0)                          // the dummy reads")
     for t in range(TB):
         T = tok(t)
-        e(f"    HSUM32 v{T['A']}, v72")
-        e(f"    HSUM32 v{T['B']}, v72")
-    e("    s_mov_b64 s[44:45], exec")
-    e("    v_cmp_eq_u32 vcc, 0, v1")
-    e("    s_and_b64 exec, exec, vcc")
+        row_sum(T["A"], nl)
+        row_sum(T["B"], nl)
+    store_lanes(nl)
     for t in range(TB):
         T = tok(t)
-        store_bt(T["A"], T["B"], t, L)
+        store_bt(T["A"], T["B"], t, L, pair_rows(nl))
     e("    s_mov_b64 exec, s[44:45]")
     e("    s_add_u32 s46, s46, s38")
     e(f"    s_branch .L{L}_grp")
-    e(f".L{L}_end:")
-    e("    s_waitcnt vmcnt(0)")
-    e("    s_endpgm")
-    e()
 
 
 
@@ -855,12 +912,12 @@ def rows6_bt(name, w):
         T = tok(t)
         e(f"    s_cmp_le_u32 s53, {t}")
         e(f"    s_cbranch_scc1 .L{L}_st{t}")
-        e(f"    s_add_u32 s36, s54, {t}")
-        e("    s_mul_i32 s36, s36, s30")
+        e(f"    s_add_u32 s47, s54, {t}")
+        e("    s_mul_i32 s36, s47, s30")
         e("    v_add_u32 v14, vcc, s36, v3")
         e("    v_lshlrev_b32 v14, 2, v14")
-        e(f"    KST1 v{T['A']}, 0")
-        e(f"    KST1 v{T['B']}, {rb}")
+        e(f"    KST1 v{T['A']}, 0, s47")
+        e(f"    KST1 v{T['B']}, {rb}, s47")
         e(f".L{L}_st{t}:")
     e("    s_mov_b64 exec, s[44:45]")
     e("    s_add_u32 s46, s46, s38")

@@ -379,7 +379,7 @@ launch_ex:
     cmp edi,k_gemv_q8_swiglu_1w
     je .gemm_swiglu
 .bt_sel:
-    ; Q4_K / Q5_K: 4 tokens per workgroup row (K <= 4096: x of 4 tokens in LDS)
+    ; Q4_K / Q5_K / Q6_K: 4 tokens per workgroup row (x of 4 tokens in LDS)
     mov eax,k_gemv_q4k_bt
     cmp edi,k_gemv_q4k_1w
     je .kbt
@@ -390,7 +390,12 @@ launch_ex:
     cmp edi,k_gemv_q6k_1w
     jne .bt_q8
 .kbt:
-    cmp dword [args+0x1c],3840      ; 4 tokens of x (Q4_K/Q5_K skewed): <= 64 KiB
+    mov ecx,3840                    ; 4 tokens of x, Q4_K/Q5_K skewed: <= 64 KiB
+    cmp edi,k_gemv_q6k_1w
+    jne .kbt_k
+    mov ecx,4096                    ; Q6_K: not skewed
+.kbt_k:
+    cmp [args+0x1c],ecx
     ja .not_bt
     mov edi,eax
     mov eax,[grid_y]
@@ -539,9 +544,8 @@ launch_ex:
     cmp edi,k_gemv_q6k_bt
     jne .kq_done
 .kq16:
-    ; x goes to LDS (K floats); groups of 8 rows (64 for Q6_K with
-    ; K = 256), workgroup w takes the
-    ; groups w, w + N, w + 2N.. (N = min(groups, 3888)), so the workgroups
+    ; x goes to LDS (K floats); workgroup w takes the row groups
+    ; w, w + N, w + 2N.. (N = min(groups, 3888)), so the workgroups
     ; running at once read neighbouring rows
     mov eax,[args+0x1c]
     cmp eax,16384
@@ -560,34 +564,36 @@ launch_ex:
     imul eax,eax,17                 ; x of 4 tokens, skewed
 .kq_x1:
     mov [g8_lds_ovr],eax
-    mov eax,[args+0x18]
-    cmp edi,k_gemv_q6k_bt
-    jne .kq_q6
-    cmp dword [args+0x1c],256
-    jne .kq_g16b
-    add eax,127
-    shr eax,7                       ; batched Q6_K, K = 256: groups of 128 rows
-    jmp .kq_n
-.kq_q6:
-    cmp edi,k_gemv_q6k_1w
-    jne .kq_g8
-    cmp dword [args+0x1c],256
-    jne .kq_g8
-    add eax,63
-    shr eax,6                       ; Q6_K with K = 256: groups of 64 rows
-    jmp .kq_n
-.kq_g8:
+    ; rows per group 2^cl: 8 (16 batched: 256 threads); with K = 256 a
+    ; row takes 4 lanes (x8), with K = 512 (Q4_K / Q5_K) 8 lanes (x4)
+    mov ecx,3
     cmp edi,k_gemv_q4k_bt
-    je .kq_g16b
+    je .kq_b
     cmp edi,k_gemv_q5k_bt
-    jne .kq_g8w
-.kq_g16b:
-    add eax,15
-    shr eax,4                       ; batched: groups of 16 rows (256 threads)
-    jmp .kq_n
-.kq_g8w:
-    add eax,7
-    shr eax,3
+    je .kq_b
+    cmp edi,k_gemv_q6k_bt
+    jne .kq_k
+.kq_b:
+    mov ecx,4
+.kq_k:
+    cmp dword [args+0x1c],256
+    jne .kq_k512
+    add ecx,3
+    jmp .kq_g
+.kq_k512:
+    cmp dword [args+0x1c],512
+    jne .kq_g
+    cmp edi,k_gemv_q6k_1w
+    je .kq_g
+    cmp edi,k_gemv_q6k_bt
+    je .kq_g
+    add ecx,2
+.kq_g:
+    mov eax,1
+    shl eax,cl
+    dec eax
+    add eax,[args+0x18]
+    shr eax,cl
 .kq_n:
     mov ecx,3888
     cmp edi,k_gemv_q4k_bt
