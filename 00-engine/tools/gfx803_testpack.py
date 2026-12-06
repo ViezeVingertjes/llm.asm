@@ -646,7 +646,9 @@ def t_kq_1w(p, kind, m, k, nb, flags, g=1):
     for b in range(nb):
         dots = gemv_ref(w, x[b * k:(b + 1) * k])
         exp += [dots[r] + (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
-    groups = (m + 15) // 16 if kind == "q6k" else (m + 7) // 8
+    groups = (m + 7) // 8
+    if kind == "q6k" and k == 256:
+        groups = (m + 63) // 64
     p.case(f"k_gemv_{kind}_1w f={flags} G={g}", f"k_gemv_{kind}_1w", ((groups + g - 1) // g, nb),
            [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags),
             (0x28, "I", g), (0x2c, "I", (groups + g - 1) // g)],
@@ -822,6 +824,12 @@ def main():
         t_kq_1w(p, "q6k", 70, 512, 1, 0, g=2)
         t_kq_1w(p, "q5k", 19, 2304, 1, 1, g=2)
         t_kq_1w(p, "q4k", 9, 2048, 2, 0)
+        t_kq_1w(p, "q6k", 19, 2304, 1, 1, g=2)
+        t_kq_1w(p, "q6k", 11, 768, 2, 0)
+        t_kq_1w(p, "q6k", 100, 256, 2, 1)
+        t_kq_1w(p, "q6k", 13, 4096, 2, 1)
+        t_kq_1w(p, "q6k", 6, 8192, 1, 0, g=2)
+        t_kq_1w(p, "q6k", 200, 256, 1, 0, g=2)
         t_kq_gen(p, "q5k", 7, 512, 2)
         t_kq_gen(p, "q4k", 5, 256, 1)
         t_kq_gen(p, "q6k", 6, 512, 1)

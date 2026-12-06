@@ -1,4 +1,5 @@
-"""Generate the wide Q4_K / Q5_K 1w GEMV kernels (k_gemv_q4k_1w, k_gemv_q5k_1w)
+"""Generate the wide K-quant 1w GEMV kernels (k_gemv_q4k_1w, k_gemv_q5k_1w,
+k_gemv_q6k_1w)
 and splice them into kernels/gfx803/decode_qwen4.s between the markers
 // >>> K45W and // <<< K45W."""
 import sys
@@ -195,6 +196,236 @@ def kernel(name, q5, bs):
     e()
 
 
+# Q6_K (210-byte super-blocks: ql[128], qh[64], int8 scales[16], f16 d).
+# Lane m (m = l & 3) takes half h = m >> 1 and l in 16 (m & 1) .. +15 of every
+# group j = 0..3: 64 values, ql bytes 64h + 16(m & 1) (+32), qh bytes
+# 128 + 32h + 16(m & 1), scales 8h + (m & 1) + 2j. A super-block starts 2 bytes
+# past a dword when its byte offset is, so every 16 bytes are read as 5 dwords
+# from the dword below and shifted with v_alignbyte (the low 2 bits of the
+# address give the shift).
+ROW6 = {
+    "A": dict(d=13, sc=14, ql=17, qh=27, acc=11, sq=62, base=7, va=73),
+    "B": dict(d=33, sc=34, ql=37, qh=47, acc=12, sq=63, base=8, va=74),
+}
+
+
+def align5(r0, a):
+    for i in range(4):
+        e(f"    v_alignbyte_b32 v{r0 + i}, v{r0 + i + 1}, v{r0 + i}, v{a}")
+
+
+def loads6(r):
+    R = ROW6[r]
+    va = R["va"]
+    e(f"    v_add_u32 v{va}, vcc, v{R['base']}, v65         // super-block address")
+    e(f"    buffer_load_ushort v{R['d']}, v{va}, s[4:7], 0 offen offset:208")
+    e(f"    v_and_b32 v66, -4, v{va}")
+    e(f"    v_add_u32 v70, vcc, v66, v5")
+    e(f"    buffer_load_dwordx4 v[{R['ql']}:{R['ql']+3}], v70, s[4:7], 0 offen")
+    e(f"    buffer_load_dword v{R['ql']+4}, v70, s[4:7], 0 offen offset:16")
+    e(f"    buffer_load_dwordx4 v[{R['ql']+5}:{R['ql']+8}], v70, s[4:7], 0 offen offset:32")
+    e(f"    buffer_load_dword v{R['ql']+9}, v70, s[4:7], 0 offen offset:48")
+    e(f"    v_add_u32 v70, vcc, v66, v6")
+    e(f"    buffer_load_dwordx4 v[{R['qh']}:{R['qh']+3}], v70, s[4:7], 0 offen")
+    e(f"    buffer_load_dword v{R['qh']+4}, v70, s[4:7], 0 offen offset:16")
+    e(f"    v_add_u32 v70, vcc, v66, v68")
+    e(f"    buffer_load_dwordx3 v[{R['sc']}:{R['sc']+2}], v70, s[4:7], 0 offen")
+
+
+def fix6(r):
+    R = ROW6[r]
+    va = R["va"]
+    align5(R["ql"], va)
+    align5(R["ql"] + 5, va)
+    align5(R["qh"], va)
+    e(f"    v_alignbyte_b32 v{R['sc']}, v{R['sc']+1}, v{R['sc']}, v{va}")
+    e(f"    v_alignbyte_b32 v{R['sc']+1}, v{R['sc']+2}, v{R['sc']+1}, v{va}")
+    e(f"    v_cndmask_b32 v{R['d']}, 0, v{R['d']}, s[50:51]   // past K: d = 0")
+    e(f"    v_cvt_f32_f16 v{R['d']}, v{R['d']}")
+
+
+def chunk6(r, j, c):
+    R = ROW6[r]
+    for k in range(2):
+        ql = R["ql"] + 5 * (j & 1) + 2 * c + k
+        qh = R["qh"] + 2 * c + k
+        t = 65 + k
+        if j >= 2:
+            e(f"    v_lshrrev_b32 v{t}, 4, v{ql}")
+            e(f"    v_and_b32 v{t}, 0x0f0f0f0f, v{t}")
+        else:
+            e(f"    v_and_b32 v{t}, 0x0f0f0f0f, v{ql}")
+        sh = 4 - 2 * j
+        if sh > 0:
+            e(f"    v_lshlrev_b32 v70, {sh}, v{qh}")
+        elif sh < 0:
+            e(f"    v_lshrrev_b32 v70, {-sh}, v{qh}")
+        e(f"    v_and_b32 v70, 0x30303030, v{qh if sh == 0 else 70}")
+        e(f"    v_or_b32 v{t}, v{t}, v70")
+    for t in range(8):
+        q = "v65" if t < 4 else "v66"
+        e(f"    v_cvt_f32_ubyte{t % 4} v72, {q}")
+        e(f"    v_mac_f32 v{R['sq']}, v72, v{53 + t}")
+
+
+def scale6(r, j):
+    R = ROW6[r]
+    src = R["sc"] + (j >> 1)
+    if j & 1:
+        e(f"    v_add_u32 v70, vcc, 16, v67")
+        e(f"    v_bfe_i32 v65, v{src}, v70, 8              // scale 8h + (m & 1) + 2j")
+    else:
+        e(f"    v_bfe_i32 v65, v{src}, v67, 8              // scale 8h + (m & 1) + 2j")
+    e(f"    v_cvt_f32_i32 v65, v65")
+    e(f"    v_mul_f32 v65, v65, v{R['d']}")
+    e(f"    v_mac_f32 v{R['sq']}, -32.0, v64                // sum (q - 32) x")
+    e(f"    v_mac_f32 v{R['acc']}, v65, v{R['sq']}")
+
+
+
+def rows6(name, w):
+    bs = 210
+    L = f"{name}_{w}"
+    e("    s_mov_b32 s46, s2                           // row groups s2, s2 + N, ...")
+    e(f".L{L}_grp:")
+    if w == "w":
+        e("    s_lshl_b32 s36, s46, 3                      // 8 rows per group")
+    else:
+        e("    s_lshl_b32 s36, s46, 6                      // 64 rows per group")
+    e("    s_cmp_ge_u32 s36, s30")
+    e(f"    s_cbranch_scc1 .L{name}_end")
+    e("    v_lshrrev_b32 v3, 5, v0")
+    if w == "w":
+        e("    v_lshlrev_b32 v3, 1, v3")
+        e("    v_add_u32 v3, vcc, s36, v3                  // this half-wave's 2 rows")
+        rb = 1
+    else:
+        e("    v_lshlrev_b32 v3, 4, v3")
+        e("    v_add_u32 v3, vcc, s36, v3")
+        e("    v_lshrrev_b32 v66, 2, v1")
+        e("    v_add_u32 v3, vcc, v66, v3                  // rows v3 and v3 + 8")
+        rb = 8
+    e("    s_sub_u32 s37, s30, 1                       // rows past M read row M - 1")
+    e("    v_min_u32 v66, s37, v3")
+    e("    v_mul_lo_u32 v7, v66, s32")
+    e(f"    v_add_u32 v66, vcc, {rb}, v3")
+    e("    v_min_u32 v66, s37, v66")
+    e("    v_mul_lo_u32 v8, v66, s32")
+    e("    v_mov_b32 v11, 0")
+    e("    v_mov_b32 v12, 0")
+    e("    s_mov_b32 s39, 0                            // first super-block of the step")
+    e(f".L{L}_step:")
+    e("    v_add_u32 v66, vcc, s39, v2")
+    e("    v_cmp_gt_u32 s[50:51], s48, v66             // lane's super-block < K / 256")
+    e("    v_cndmask_b32 v65, 0, v9, s[50:51]          // else read the step's first")
+    e(f"    s_mul_i32 s49, s39, {bs}")
+    e("    v_add_u32 v65, vcc, s49, v65")
+    loads6("A")
+    loads6("B")
+    e("    v_cndmask_b32 v69, v32, v10, s[50:51]")
+    e("    s_lshl_b32 s49, s39, 10")
+    e("    v_add_u32 v69, vcc, s49, v69                // x of the lane's values")
+    e("    s_waitcnt vmcnt(0)")
+    fix6("A")
+    fix6("B")
+    for j in range(4):
+        e(f"    // group j = {j}: values 32j + 16(m & 1) .. +15 of half h")
+        e("    v_mov_b32 v62, 0")
+        e("    v_mov_b32 v63, 0")
+        e("    v_mov_b32 v64, 0")
+        for c in range(2):
+            off = 128 * j + 32 * c
+            e(f"    ds_read_b128 v[53:56], v69 offset:{off}")
+            e(f"    ds_read_b128 v[57:60], v69 offset:{off + 16}")
+            e("    s_waitcnt lgkmcnt(0)")
+            for t in range(8):
+                e(f"    v_add_f32 v64, v64, v{53 + t}")
+            chunk6("A", j, c)
+            chunk6("B", j, c)
+        scale6("A", j)
+        scale6("B", j)
+    e("    s_add_u32 s39, s39, 8")
+    e("    s_cmp_lt_u32 s39, s48")
+    e(f"    s_cbranch_scc1 .L{L}_step")
+    if w == "w":
+        e("    HSUM32 v11, v72")
+        e("    HSUM32 v12, v72")
+    else:
+        for v in (11, 12):
+            for sw in (2, 1):
+                e(f"    ds_swizzle_b32 v72, v{v} offset:swizzle(SWAP,{sw})")
+                e("    s_waitcnt lgkmcnt(0)")
+                e(f"    v_add_f32 v{v}, v{v}, v72")
+    e("    s_mov_b64 s[44:45], exec")
+    if w == "w":
+        e("    v_cmp_eq_u32 vcc, 0, v1")
+    else:
+        e("    v_cmp_eq_u32 vcc, 0, v4                     // m = 0 stores the row")
+    e("    s_and_b64 exec, exec, vcc")
+    e("    s_mul_i32 s36, s3, s30")
+    e("    v_add_u32 v14, vcc, s36, v3")
+    e("    v_lshlrev_b32 v14, 2, v14                   // y offset of the first row")
+    e("    KST1 v11, 0")
+    e(f"    KST1 v12, {rb}")
+    e("    s_mov_b64 exec, s[44:45]")
+    e("    s_add_u32 s46, s46, s38")
+    e(f"    s_branch .L{L}_grp")
+
+
+def kernel6(name):
+    bs = 210
+    e(".p2align 8")
+    e(f"{name}:")
+    e("    s_load_dwordx8 s[24:31], s[0:1], 0x0")
+    e("    s_load_dwordx2 s[32:33], s[0:1], 0x20")
+    e("    s_load_dword s38, s[0:1], 0x2c                // workgroups in the grid")
+    e("    s_waitcnt lgkmcnt(0)")
+    e("    s_mov_b32 m0, -1")
+    for a, b in (("s4", "s24"), ("s5", "s25")):
+        e(f"    s_mov_b32 {a}, {b}")
+    e("    MKV s5, s6, s7")
+    e("    s_mov_b32 s8, s26")
+    e("    s_mov_b32 s9, s27")
+    e("    MKV s9, s10, s11")
+    e("    s_mov_b32 s12, s28")
+    e("    s_mov_b32 s13, s29")
+    e("    MKV s13, s14, s15")
+    e("    s_lshr_b32 s48, s31, 8                     // super-blocks per row")
+    e("    v_and_b32 v1, 31, v0                        // lane")
+    e("    v_lshrrev_b32 v2, 2, v1                     // its super-block in the step")
+    e("    v_and_b32 v4, 3, v1                         // m")
+    e("    v_lshrrev_b32 v66, 1, v4                    // h")
+    e("    v_and_b32 v65, 1, v4                        // m & 1")
+    e("    v_lshlrev_b32 v67, 3, v65                   // bit of its scales")
+    e("    v_lshlrev_b32 v5, 6, v66")
+    e("    v_lshlrev_b32 v70, 4, v65")
+    e("    v_add_u32 v5, vcc, v5, v70                  // ql bytes 64h + 16(m & 1)")
+    e("    v_lshlrev_b32 v6, 5, v66")
+    e("    v_add_u32 v6, vcc, v6, v70")
+    e("    v_add_u32 v6, vcc, 128, v6                  // qh bytes 128 + 32h + 16(m & 1)")
+    e("    v_lshlrev_b32 v68, 3, v66")
+    e("    v_add_u32 v68, vcc, 192, v68                // scales 192 + 8h")
+    e("    v_lshlrev_b32 v32, 9, v66")
+    e("    v_lshlrev_b32 v70, 6, v65")
+    e("    v_add_u32 v32, vcc, v32, v70                // x bytes 4(128h + 16(m & 1))")
+    e(f"    v_mul_u32_u24 v9, {bs}, v2                   // its super-block's bytes")
+    e("    v_lshlrev_b32 v10, 10, v2")
+    e("    v_add_u32 v10, vcc, v10, v32                // its x bytes in LDS")
+    e("    XLDS")
+    e("    s_cmp_eq_u32 s48, 1")
+    e(f"    s_cbranch_scc1 .L{name}_n")
+    rows6(name, "w")
+    e(f".L{name}_n:")
+    e("    v_mov_b32 v2, 0                             // K = 256: one super-block,")
+    e("    v_mov_b32 v9, 0                             // 4 lanes per row")
+    e("    v_mov_b32 v10, v32")
+    rows6(name, "n")
+    e(f".L{name}_end:")
+    e("    s_waitcnt vmcnt(0)")
+    e("    s_endpgm")
+    e()
+
+
 e("// >>> K45W (generated by tools/gen_k45w.py: edit that, not this)")
 e("// k_gemv_q4k_1w / k_gemv_q5k_1w: y[b*M + r] (+)= W[r] . x[b]  (flags bit0: add)")
 e("// x[b] is copied once per workgroup into LDS (K * 4 bytes, sized by")
@@ -212,6 +443,13 @@ e("// sum x v64; temps v65, v66, v70-72")
 for name, q5, bs in (("k_gemv_q4k_1w", 0, 144), ("k_gemv_q5k_1w", 1, 176)):
     e(f"// @k {name} vgpr=76 sgpr=56 lds=0 block=128")
     kernel(name, q5, bs)
+e("// k_gemv_q6k_1w: the same for Q6_K. v13/v33 d, v14-16/v34-36 scales, ql")
+e("// v17-26/v37-46, qh v27-31/v47-51 (5 dwords each 16 bytes, shifted in place),")
+e("// v5/v6/v68 ql/qh/scale bytes, v67 scale bit, v32/v10 x bytes. With K = 256")
+e("// (one super-block) a row takes 4 lanes instead: a half-wave takes rows")
+e("// r .. r + 15 (A: r + l / 4, B: r + 8 + l / 4), a workgroup 64 rows.")
+e("// @k k_gemv_q6k_1w vgpr=76 sgpr=56 lds=0 block=128")
+kernel6("k_gemv_q6k_1w")
 e("// <<< K45W")
 
 p = sys.argv[1]

@@ -428,7 +428,7 @@ launch_ex:
     add r12d,15
     shr r12d,4
 .ex_done:
-    ; the K-quant 1w GEMVs take 16 rows per workgroup (4 per half-wave)
+    ; the K-quant 1w GEMVs (tools/gen_k45w.py)
     cmp edi,k_gemv_q4k_1w
     je .kq16
     cmp edi,k_gemv_q5k_1w
@@ -436,8 +436,34 @@ launch_ex:
     cmp edi,k_gemv_q6k_1w
     jne .kq_done
 .kq16:
-    ; x goes to LDS (K floats). Q6_K: each workgroup takes G consecutive
-    ; groups of 16 rows, G such that there are still ~432 workgroups
+%ifdef G8_SHAPES                    ; kernel id, M and K of every K-quant 1w GEMV
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push rax
+    mov edi,edi
+    call sys_print_u64              ; kernel, ' ops=' M, ' us=' K
+    lea rdi,[g8_p_ops]
+    call sys_write_str
+    mov edi,[args+0x18]
+    call sys_print_u64
+    lea rdi,[g8_p_us]
+    call sys_write_str
+    mov edi,[args+0x1c]
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    pop rax
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+%endif
+    ; x goes to LDS (K floats); groups of 8 rows (64 for Q6_K with
+    ; K = 256), workgroup w takes the
+    ; groups w, w + N, w + 2N.. (N = min(groups, 3888)), so the workgroups
+    ; running at once read neighbouring rows
     mov eax,[args+0x1c]
     cmp eax,16384
     ja bad_shape
@@ -445,35 +471,25 @@ launch_ex:
     mov [g8_lds_ovr],eax
     mov eax,[args+0x18]
     cmp edi,k_gemv_q6k_1w
-    je .kq_g16
+    jne .kq_g8
+    cmp dword [args+0x1c],256
+    jne .kq_g8
+    add eax,63
+    shr eax,6                       ; Q6_K with K = 256: groups of 64 rows
+    jmp .kq_n
+.kq_g4:
+    add eax,3
+    shr eax,2                       ; Q6_K with K % 4096 = 0: groups of 4
+    jmp .kq_n
+.kq_g8:
     add eax,7
-    shr eax,3                       ; row groups of 8 (Q4_K, Q5_K)
-    ; one workgroup per slot the GPU holds at once (76 VGPRs: 3 per CU,
-    ; 36 CUs), each taking groups w, w + N, ...: no half-empty last round
+    shr eax,3
+.kq_n:
     mov ecx,3888
     cmp eax,ecx
     cmova eax,ecx
     mov r12d,eax
     mov [args+0x2c],eax             ; N
-    jmp .kq_done
-.kq_g16:
-    add eax,15
-    shr eax,4                       ; row groups of 16 (Q6_K)
-.kq_groups:
-    mov ecx,eax
-    xor edx,edx
-    mov r8d,432
-    div r8d
-    test eax,eax
-    jnz .kq_g
-    mov eax,1
-.kq_g:
-    mov [args+0x28],eax             ; G
-    mov r8d,eax
-    lea eax,[rcx+r8-1]
-    xor edx,edx
-    div r8d
-    mov r12d,eax
 .kq_done:
     cmp edi,sass_end
     jae .unported
@@ -863,6 +879,28 @@ g8_prof_ops:
     xor eax,eax
 .pos:
     mov ecx,[r15+rbx*4]
+%ifdef G8_SHAPES
+    cmp rax,18                      ; ops over ~5 us: ' ops=' kernel ' us=' us
+    jb .short
+    push rax
+    push rcx
+    push rax
+    lea rdi,[g8_p_ops]
+    call sys_write_str
+    mov edi,[rsp+8]
+    call sys_print_u64
+    lea rdi,[g8_p_us]
+    call sys_write_str
+    pop rdi
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    pop rcx
+    pop rax
+.short:
+%endif
     add [g8_p_ticks+rcx*8],rax
     inc qword [g8_p_cnt+rcx*8]
     cmp rax,[g8_p_max+rcx*8]
