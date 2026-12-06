@@ -175,6 +175,21 @@ def t_gemv_denorm(p):
             dict(expect=pf(gemv_ref(w, x)), arg=0x10)])
 
 
+def t_q8_sk(p, m, k, nb, flags):
+    raw, w = p.q8_rows(m, k)
+    x, y0 = p.u(nb * k), p.u(nb * m)
+    exp = []
+    for b in range(nb):
+        dots = gemv_ref(w, x[b * k:(b + 1) * k])
+        exp += [dots[r] + (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
+    n = (m + 1) // 2
+    p.case(f"k_gemv_q8_sk M={m} K={k}", "k_gemv_q8_sk", (n, nb),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0x24, "I", flags),
+            (0x2c, "I", n)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(init=pf(y0), expect=pf(exp), arg=0x10)], tol=2e-4, lds=k * 4 + 32)
+
+
 def t_gemv_multi(p):
     k = 1024
     ms = [25, 16, 6, 7]                 # bounds 25, 41, 47 split rows of one wave
@@ -787,6 +802,12 @@ def main():
     t_embed(p)
     t_gemv_single(p)
     t_gemv_multi(p)
+    if "k_gemv_q8_sk" in p.k:
+        t_q8_sk(p, 4, 8192, 1, 0)
+        t_q8_sk(p, 7, 2048, 2, 1)
+        t_q8_sk(p, 33, 4096, 1, 1)
+        t_q8_sk(p, 20, 8192, 1, 0)
+        t_q8_sk(p, 9, 8192, 2, 1)
     t_swiglu(p)
     t_gemv_bt(p, 3, 3)
     t_gemv_bt(p, 11, 0)

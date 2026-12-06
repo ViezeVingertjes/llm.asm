@@ -428,15 +428,42 @@ launch_ex:
     add r12d,15
     shr r12d,4
 .ex_done:
-    ; the K-quant 1w GEMVs (tools/gen_k45w.py)
+    ; decode Q8 GEMVs with few rows (M <= 64) and long K: k_gemv_q8_sk
+    ; splits K over the workgroup, one row per workgroup
+    cmp edi,k_gemv_q8_1w
+    jne .sk_done
+    cmp dword [grid_y],1
+    ja .sk_done
+    test dword [args+0x24],~1
+    jnz .sk_done
+    cmp dword [args+0x18],64
+    ja .sk_done
+    mov eax,[args+0x1c]
+    cmp eax,2048
+    je .sk
+    cmp eax,4096
+    je .sk
+    cmp eax,8192
+    jne .sk_done
+.sk:
+    mov edi,k_gemv_q8_sk
+    mov eax,[args+0x18]             ; N = M workgroups
+    mov r12d,eax
+    mov [args+0x2c],eax
+    mov eax,[args+0x1c]
+    lea eax,[rax*4+32]
+    mov [g8_lds_ovr],eax            ; x and the 4 half-wave sums
+.sk_done:
+%ifdef G8_SHAPES                    ; kernel id, M and K of the 1w GEMVs
     cmp edi,k_gemv_q4k_1w
-    je .kq16
+    je .shp
     cmp edi,k_gemv_q5k_1w
-    je .kq16
+    je .shp
     cmp edi,k_gemv_q6k_1w
-    jne .kq_done
-.kq16:
-%ifdef G8_SHAPES                    ; kernel id, M and K of every K-quant 1w GEMV
+    je .shp
+    cmp edi,k_gemv_q8_1w
+    jne .shp_done
+.shp:
     push rdi
     push rsi
     push rdx
@@ -452,6 +479,14 @@ launch_ex:
     call sys_write_str
     mov edi,[args+0x1c]
     call sys_print_u64
+    lea rdi,[g8_p_maxs]
+    call sys_write_str
+    mov edi,[args+0x24]             ; ' longest=' flags (Q8: total M at 0x44)
+    call sys_print_u64
+    lea rdi,[g8_p_maxs]
+    call sys_write_str
+    mov edi,[args+0x44]
+    call sys_print_u64
     lea rdi,[g8_nl]
     call sys_write_str
     pop rax
@@ -459,7 +494,16 @@ launch_ex:
     pop rdx
     pop rsi
     pop rdi
+.shp_done:
 %endif
+    ; the K-quant 1w GEMVs (tools/gen_k45w.py)
+    cmp edi,k_gemv_q4k_1w
+    je .kq16
+    cmp edi,k_gemv_q5k_1w
+    je .kq16
+    cmp edi,k_gemv_q6k_1w
+    jne .kq_done
+.kq16:
     ; x goes to LDS (K floats); groups of 8 rows (64 for Q6_K with
     ; K = 256), workgroup w takes the
     ; groups w, w + N, w + 2N.. (N = min(groups, 3888)), so the workgroups
