@@ -19,6 +19,8 @@
 ; once, at load.
 ; ============================================================================
 
+PLE_NCQ_MAX     equ 16                  ; PLE rows per NCQ batch
+PLE_NCQ_BYTES   equ 4096 + PLE_NCQ_MAX * 1024 + 4096
 DISK_MAX_SECT   equ 32768               ; 16 MiB per command: 4 PRDT entries of 4 MiB
 GGUF_MIN_HDR    equ 24                  ; magic, version, tensor and KV counts
 DISK_BUF_BYTES  equ (16 << 20) + 8192   ; ENV_DISK_BUF: 16 MiB plus sector alignment
@@ -83,6 +85,17 @@ pol_disk_load_map:
     checked
     mov rdi,[pol_disk_dma]
     mov esi,4096
+    call pol_q35_clear_of_arena
+    jc .overlap
+    ; NCQ PLE batches: 16 command tables and 16 row buffers of their own
+    mov edx,PLE_NCQ_BYTES / 4096
+    xor edi,edi
+    mov esi,2
+    lea rcx,[pol_ncq_buf]
+    boot_call 40
+    checked
+    mov rdi,[pol_ncq_buf]
+    mov esi,PLE_NCQ_BYTES
     call pol_q35_clear_of_arena
     jc .overlap
     say k_pol_disk_model
@@ -376,6 +389,37 @@ pol_disk_open:
 .no_ple:
     mov qword [pol_ple_map],0           ; run without the PLE table
 .ready:
+    ; NCQ for the PLE rows only if the HBA and the disk both have it
+    mov rax,[pol_ahci_abar]
+    test dword [rax+AHCI_CAP],1 << 30   ; SNCQ
+    jz .ncq_no
+    mov byte [pol_ahci_op],0xec         ; IDENTIFY DEVICE
+    mov rdi,[pol_disk_dma]
+    add rdi,DISK_SECT
+    xor esi,esi
+    mov edx,1
+    call pol_ahci_cmd
+    test eax,eax
+    jz .ncq_no
+    mov rsi,[pol_disk_dma]
+    test word [rsi+DISK_SECT+76*2],1 << 8
+    jz .ncq_no
+    movzx eax,word [rsi+DISK_SECT+75*2]
+    and eax,31
+    inc eax
+    cmp eax,PLE_NCQ_MAX
+    jb .ncq_no                          ; queue too short for 16 rows
+    push rax
+    say k_pol_ncq_yes
+    pop rax
+    call print_dec
+    call nl
+    jmp .ncq_done
+.ncq_no:
+    mov byte [pol_ncq_off],1
+    say k_pol_ncq_none
+    call nl
+.ncq_done:
     mov eax,1
     jmp .out
 .noctl:
@@ -525,11 +569,17 @@ pol_ahci_port_stop:
 ; pol_ahci_read(rdi = destination, rsi = LBA, edx = sectors 1..DISK_MAX_SECT)
 ;   -> eax = 1 done
 pol_ahci_read:
+    mov byte [pol_ahci_op],0x25         ; READ DMA EXT
+; the same for any non-queued data-in command (IDENTIFY, READ LOG EXT)
+pol_ahci_cmd:
     push rbx
     push r12
     mov r8,[pol_disk_dma]
     lea r9,[r8+DISK_CT]
-    mov dword [r9],0x00258027           ; H2D register FIS, command, READ DMA EXT
+    movzx eax,byte [pol_ahci_op]
+    shl eax,16
+    or eax,0x8027                       ; H2D register FIS, command
+    mov [r9],eax
     mov eax,esi
     and eax,0xffffff
     or eax,0x40000000                   ; LBA mode
@@ -682,6 +732,217 @@ pol_map_read:
     jmp .out
 .err:
     pop rax
+    xor eax,eax
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; pol_ple_read_multi(rdi = buffer, rsi = n file offsets (qwords, PLE shard),
+;   edx = n (1..16), ecx = bytes per row (<= 512)) - ENV_PLE_READ_MULTI
+;   -> eax = 1 and each offset replaced by its row's address, 0 on failure
+;   (no NCQ, a row across extents, a disk error: the caller reads the rows
+;   one at a time). One READ FPDMA QUEUED per row, all in flight at once
+;   (slot / tag i, command table at buffer + 256 i, the row's one or two
+;   sectors at buffer + 4096 + 1024 i).
+; ----------------------------------------------------------------------------
+pol_ple_read_multi:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    cmp byte [pol_ncq_off],0
+    jne .fail
+    cmp edx,PLE_NCQ_MAX
+    ja .fail
+    mov rdi,[pol_ncq_buf]               ; not the caller's buffer
+    test rdi,rdi
+    jz .fail
+    mov r12,rdi                         ; buffer
+    mov r13,rsi                         ; offsets
+    mov r14d,edx                        ; n
+    mov r15d,ecx                        ; row bytes
+    xor ebp,ebp                         ; slot i
+    xor r11d,r11d                       ; slot mask
+.slot:
+    mov rax,[r13+rbp*8]                 ; file offset
+    mov r8,rax
+    and r8,-512                         ; first sector's byte offset
+    mov r9d,eax
+    and r9d,511
+    add r9d,r15d
+    add r9d,511
+    shr r9d,9                           ; sectors: 1 or 2
+    ; the extent holding the first sector (both sectors must be in it)
+    mov r10,[pol_ple_map]
+    mov ecx,[r10+24]
+    lea rbx,[r10+64]
+.find:
+    test ecx,ecx
+    mov eax,1
+    jz .why
+    mov rax,r8
+    sub rax,[rbx]
+    jb .find_next
+    mov rdx,[rbx+16]
+    shl rdx,9
+    cmp rax,rdx
+    jb .hit
+.find_next:
+    add rbx,32
+    dec ecx
+    jmp .find
+.hit:
+    shr rax,9
+    mov rdx,[rbx+16]
+    sub rdx,rax
+    cmp rdx,r9
+    jae .fits
+    mov eax,2
+    jmp .why                            ; the second sector is in the next extent
+.fits:
+    add rax,[rbx+8]                     ; LBA
+    ; command table i: H2D FIS READ FPDMA QUEUED, one PRD
+    mov rdi,rbp
+    shl rdi,8
+    add rdi,r12
+    mov edx,r9d
+    shl edx,24                          ; features 7:0 = sector count
+    or edx,0x00608027
+    mov [rdi],edx
+    mov edx,eax
+    and edx,0xffffff
+    or edx,0x40000000                   ; device: LBA mode
+    mov [rdi+4],edx
+    mov rdx,rax
+    shr rdx,24
+    and edx,0xffffff                    ; features 15:8 = 0
+    mov [rdi+8],edx
+    mov edx,ebp
+    shl edx,3                           ; count 7:0 = tag << 3
+    mov [rdi+12],edx
+    mov dword [rdi+16],0
+    mov rdx,rbp
+    shl rdx,10
+    lea rdx,[r12+rdx+4096]              ; destination
+    mov [rdi+0x80],rdx
+    mov dword [rdi+0x88],0
+    mov edx,r9d
+    shl edx,9
+    dec edx
+    mov [rdi+0x8c],edx
+    ; command header i
+    mov rdx,[pol_disk_dma]
+    mov rcx,rbp
+    shl rcx,5
+    add rdx,rcx
+    mov dword [rdx],(1 << 16) | 5       ; one PRD, 5-dword FIS, read
+    mov dword [rdx+4],0
+    mov [rdx+8],rdi
+    mov qword [rdx+16],0
+    mov qword [rdx+24],0
+    bts r11d,ebp
+    inc ebp
+    cmp ebp,r14d
+    jb .slot
+    mov r15d,r11d                       ; slot mask (net_now_ms may take r11)
+%ifdef POL_NCQ_TRACE
+    say k_ncq_t_start
+%endif
+    mfence
+    mov rbx,[pol_ahci_port]
+    mov dword [rbx+PX_IS],-1
+    mov [rbx+0x34],r15d                 ; PxSACT
+    mov [rbx+PX_CI],r15d
+    call net_now_ms
+    mov rbp,rax
+.poll:
+    test dword [rbx+PX_IS],1 << 30      ; task file error
+    jnz .err
+    test [rbx+0x34],r15d
+    jz .done
+    pause
+    call net_now_ms
+    sub rax,rbp
+    cmp rax,2000
+    jb .poll
+%ifdef POL_NCQ_TRACE
+    say k_ncq_t_tmo
+%endif
+.err:
+%ifdef POL_NCQ_TRACE
+    say k_ncq_t_err
+%endif
+    ; leave NCQ: restart the port and read the NCQ error log (page 10h),
+    ; which the disk needs before it takes another command; the rows come
+    ; one at a time from now on
+    mov byte [pol_ncq_off],1
+    say k_pol_ncq_err
+    mov eax,[rbx+PX_TFD]
+    call hex
+    say k_pol_ncq_is
+    mov eax,[rbx+PX_IS]
+    call hex
+    say k_pol_ncq_serr
+    mov eax,[rbx+PX_SERR]
+    call hex
+    say k_pol_ncq_sact
+    mov eax,[rbx+0x34]
+    call hex
+    call nl
+    push r13
+    mov r13,rbx
+    call pol_ahci_port_start
+    pop r13
+    mov byte [pol_ahci_op],0x2f         ; READ LOG EXT
+    mov rdi,[pol_disk_dma]
+    add rdi,DISK_SECT
+    mov esi,0x10                        ; log address 10h: NCQ command error
+    mov edx,1
+    call pol_ahci_cmd
+    mov eax,2                           ; a disk error, not a refusal
+    jmp .out
+.done:
+%ifdef POL_NCQ_TRACE
+    say k_ncq_t_done
+%endif
+    ; row i at buffer + 4096 + 1024 i + offset % 512
+    xor ecx,ecx
+.res:
+    mov rax,[r13+rcx*8]
+    and eax,511
+    mov rdx,rcx
+    shl rdx,10
+    lea rax,[r12+rdx+4096]
+    mov rdx,[r13+rcx*8]
+    and edx,511
+    add rax,rdx
+    mov [r13+rcx*8],rax
+    inc ecx
+    cmp ecx,r14d
+    jb .res
+    mov eax,1
+    jmp .out
+.why:
+    cmp byte [pol_ncq_why],4
+    jae .fail
+    inc byte [pol_ncq_why]
+    push rax
+    say k_pol_ncq_fb
+    pop rax
+    call hex
+    say k_pol_ncq_off
+    mov rax,r8
+    call hex
+    call nl
+.fail:
     xor eax,eax
 .out:
     pop r15

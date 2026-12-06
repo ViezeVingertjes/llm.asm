@@ -37,6 +37,8 @@ g8_bad_submit: db 'gfx803: GPU submit timed out',0
 g8_t_fwd: db 10,'F',0
 g8_t_run: db ' R',0
 g8_t_ops: db '/',0
+g8_t_back: db 'r',0
+g8_t_tok: db ' T',0
 g8_t_ple: db ' P',0
 %endif
 g8_nl: db 10,0
@@ -598,6 +600,13 @@ g8_run:
     imul esi,esi,G8_OP_DW
     mov rax,[bm_env_ptr]
     call [rax+ENV_GPU_SUBMIT]
+%ifdef G8_TRACE
+    push rax
+    lea rdi,[g8_t_back]
+    xor esi,esi
+    call g8_trace
+    pop rax
+%endif
     test eax,eax
     jz .tmo
     inc qword [sequence]

@@ -232,6 +232,18 @@ k_pol_disk_ok: db 'disk: AHCI port ',0
 k_pol_disk_ok2: db ', model map checked (',0
 k_pol_disk_ok3: db ' extents)',0
 k_pol_disk_err: db 'disk: read failed  TFD=',0
+k_pol_ncq_none: db 'disk: no NCQ (controller or disk), PLE rows one at a time',0
+k_ncq_t_start:  db 'N',0
+k_ncq_t_done:   db 'n',0
+k_ncq_t_tmo:    db 'T',0
+k_ncq_t_err:    db 'E',0
+k_pol_ncq_yes:  db 'disk: NCQ, queue depth ',0
+k_pol_ncq_is:   db ' IS=',0
+k_pol_ncq_serr: db ' SERR=',0
+k_pol_ncq_sact: db ' SACT=',0
+k_pol_ncq_fb:   db 'disk: PLE batch one row at a time, reason ',0
+k_pol_ncq_off:  db ' offset ',0
+k_pol_ncq_err:  db 'disk: NCQ PLE read failed, one row at a time from now on  TFD=',0
 k_pol_disk_err_is: db ' IS=',0
 k_pol_q35_vram: db `M3c engine VRAM past the BAR window: bytes=`,0
 k_pol_q35_go:  db `M3c starting the qwen35 engine (gfx803 kernels) at 0x400000`,0
@@ -355,6 +367,10 @@ pol_map_tmp:      dq 0
 pol_disk_buf:     dq 0                  ; ENV_DISK_BUF
 pol_disk_dma:     dq 0                  ; AHCI command list, FIS, command table, a sector
 pol_ahci_abar:    dq 0
+pol_ncq_buf:      dq 0                  ; NCQ command tables + rows (PLE_NCQ_BYTES)
+pol_ncq_off:      db 0                  ; 1: no NCQ PLE reads (unsupported or failed)
+pol_ncq_why:      db 0
+pol_ahci_op:      db 0x25               ; pol_ahci_cmd's ATA command
 pol_ahci_port:    dq 0                  ; registers of the port holding the model
 pol_ahci_portno:  dd 0
 pol_gpus_want:    dd 0                  ; NV variable LlmGpus: cards (0: engine decides), bit 8: skip card 0

@@ -34,6 +34,7 @@
 %define ENV_GPU_SELECT  240
 %define ENV_GPU_COUNT   248
 %define ENV_VRAM_FREE_DEV 272     ; free VRAM per engine device (qwords), 0: ENV_VRAM_FREE
+%define ENV_PLE_READ_MULTI 288   ; 16 PLE rows at once (NCQ), 0: one at a time
 %define ENV_PLE_READ      280     ; PLE row reader (rdi buf, rsi file offset, rdx bytes), 0: in RAM
 G8_TL_MAX equ 64*40 + 16
 %define G8_L_QKV 16                ; host_graph.asm FIELD QKV (checked there)
@@ -701,7 +702,27 @@ g8_ple_row:
     pop rsi
     pop rdi
 %endif
+%ifdef G8_PROF_AUTO
+    push rax
+    push rdi
+    push rsi
+    push rdx
+    call g8_pm_now
+    mov [g8_ple_t0],eax
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rax
     call rax
+    push rax
+    call g8_pm_now
+    sub eax,[g8_ple_t0]
+    and eax,0xffffff
+    add [g8_ple_ticks],rax
+    pop rax
+%else
+    call rax
+%endif
     test rax,rax
     jz .fail
     mov rsi,rax
@@ -888,3 +909,129 @@ g8_ph_z: db ' Z nan ',0
 g8_ph_a: db ' argmax ',0
 g8_ph_g: db ' gpu ',0
 %endif
+
+; g8_ple_rows: the 16 PLE rows of a token at once. g8_ple_offs holds their
+; byte offsets in the table; -> eax = 1 and g8_ple_offs their addresses
+; (ENV_PLE_READ_MULTI), eax = 0: read them with g8_ple_row one at a time.
+; Keeps r8, r9 (and the callee-saved registers).
+g8_ple_rows:
+    mov rax,[bm_env_ptr]
+    mov rax,[rax+ENV_PLE_READ_MULTI]
+    test rax,rax
+    jz .no
+    push r8
+    push r9
+%ifdef G8_PLE_CHECK
+    xor edx,edx
+.keep:
+    mov rcx,[g8_ple_offs+rdx*8]
+    mov [g8_ple_chk_off+rdx*8],rcx
+    inc edx
+    cmp edx,16
+    jb .keep
+%endif
+    mov rcx,[ple_table_base]
+    sub rcx,[ple_file_base]
+    xor edx,edx
+.to_file:
+    add [g8_ple_offs+rdx*8],rcx
+    inc edx
+    cmp edx,16
+    jb .to_file
+    push rcx
+    mov rdi,[bm_env_ptr]
+    mov rdi,[rdi+264]               ; ENV_DISK_BUF
+    lea rsi,[g8_ple_offs]
+    mov edx,16
+    mov rcx,[ple_row_bytes]
+%ifdef G8_PROF_AUTO
+    push rax
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    call g8_pm_now
+    mov [g8_ple_t0],eax
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rax
+    call rax
+    push rax
+    call g8_pm_now
+    sub eax,[g8_ple_t0]
+    and eax,0xffffff
+    add [g8_ple_ticks],rax
+    pop rax
+%else
+    call rax
+%endif
+    pop rcx
+    cmp eax,2
+    je .disk_err
+    test eax,eax
+%ifdef G8_PLE_CHECK
+    jz .no_chk
+    ; read every row again one at a time and compare (72 bytes)
+    push rbx
+    push r12
+    push r13
+    xor ebx,ebx
+    xor r13d,r13d                   ; mismatching rows
+.chk:
+    mov r12,[g8_ple_offs+rbx*8]     ; the NCQ row
+    mov rdx,[g8_ple_chk_off+rbx*8]  ; its table offset
+    call g8_ple_row                 ; -> rsi
+    mov rdi,r12
+    mov rcx,[ple_row_bytes]
+    repe cmpsb
+    setne al
+    movzx eax,al
+    add r13d,eax
+    inc ebx
+    cmp ebx,16
+    jb .chk
+    test r13d,r13d
+    jz .chk_ok
+    lea rdi,[g8_t_mis]
+    mov esi,r13d
+    call g8_trace
+.chk_ok:
+    pop r13
+    pop r12
+    pop rbx
+    mov eax,1
+    jmp .ok
+.no_chk:
+%endif
+    jnz .ok
+    xor edx,edx
+.back:
+    sub [g8_ple_offs+rdx*8],rcx     ; table offsets again for g8_ple_row
+    inc edx
+    cmp edx,16
+    jb .back
+.ok:
+    pop r9
+    pop r8
+    ret
+.no:
+    xor eax,eax
+    ret
+.disk_err:
+    lea rdi,[g8_m_ple_err]
+    jmp fatal
+
+section .data
+%ifdef G8_PLE_CHECK
+g8_t_mis: db ' M',0
+section .bss
+g8_ple_chk_off: resq 16
+section .data
+%endif
+g8_m_ple_err: db 'gfx803: PLE rows: NCQ disk read failed (see the disk: line)',10,0
+section .bss
+g8_ple_offs: resq 16
+g8_ple_ok: resb 1
+section .text

@@ -787,8 +787,39 @@ qwen4_ple_stage:
     mov r9,rax                      ; r9 = mixed_3
 
     ; Gather 16 heads (h=0..7 use mixed_2, h=8..15 use mixed_3)
+%ifdef GPU_GFX803
+    ; the 16 rows' offsets first, then all read at once from the disk
+    xor ebx,ebx
+.off:
+    mov rax,r8
+    cmp ebx,8
+    cmovae rax,r9
+    xor edx,edx
+    div qword [ple_vocab+rbx*8]
+    add rdx,[ple_offset+rbx*8]
+    imul rdx,[ple_row_bytes]
+    mov [g8_ple_offs+rbx*8],rdx
+    inc ebx
+    cmp ebx,16
+    jb .off
+    call g8_ple_rows
+    mov [g8_ple_ok],al
+%ifdef G8_PROF_AUTO
+    movzx eax,al
+    add [g8_ple_nm],eax
+    inc dword [g8_ple_nc]
+%endif
+%endif
     xor ebx,ebx                     ; h = 0..15
 .head:
+%ifdef GPU_GFX803
+    mov rdx,[g8_ple_offs+rbx*8]
+    mov rsi,rdx
+    cmp byte [g8_ple_ok],0
+    jne .row_in
+    call g8_ple_row                 ; the row may be on the disk
+.row_in:
+%else
     mov rax,r8
     cmp ebx,8
     cmovae rax,r9
@@ -796,9 +827,6 @@ qwen4_ple_stage:
     div qword [ple_vocab+rbx*8]     ; rdx = mixed % vocab[h]
     add rdx,[ple_offset+rbx*8]      ; rdx = row_idx
     imul rdx,[ple_row_bytes]        ; * 72 bytes
-%ifdef GPU_GFX803
-    call g8_ple_row                 ; the row may be on the disk
-%else
     mov rsi,[ple_table_base]
     add rsi,rdx
 %endif

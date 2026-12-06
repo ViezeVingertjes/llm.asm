@@ -402,6 +402,8 @@ pol_run_qwen35:
     add rax,rsi                         ; the shard's GGUF header copy
     mov rcx,[rsi+8]
     lea rdx,[pol_ple_read]
+    lea rdi,[pol_ple_read_multi]
+    mov [rbx+288],rdi                   ; ENV_PLE_READ_MULTI
 .env_ple:
     mov [rbx+224],rax                   ; ENV_PLE_BASE (0: no PLE table)
     mov [rbx+232],rcx                   ; ENV_PLE_SIZE

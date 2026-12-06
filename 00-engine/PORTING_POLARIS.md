@@ -381,8 +381,9 @@ M2 RELEASE_MEM fence signaled rptr=...
     - the K-quant 1w GEMVs take 4 rows per 32-lane half, reusing each lane's x registers (x was read from L2 once per row: 8 KB per row against 1.1 KB of weights): card 1's q4k/q5k/q6k time 10.9 -> 7.2 ms;
     - the expert kernels load the token's ids and router weights once, copy the grid tables to LDS, and take 4 rows per wave (same x reuse) with 4 waves per workgroup: 5.4 -> 2.4 ms per card;
     - result: **36.7 tok/s**, the same answer; the decode graph takes 11.8 + 12.9 ms per token.
+    - the 16 PLE rows of a token are read in one NCQ batch (`ENV_PLE_READ_MULTI`, `pol_ple_read_multi`: one READ FPDMA QUEUED per row, all in flight, into a 20 KiB buffer of their own) instead of 16 READ DMA EXT one after the other: 2.45 -> 0.7 ms per token, **39.0 tok/s**. The disk open checks NCQ in the HBA (CAP.SNCQ) and the disk (IDENTIFY word 76); on an NCQ error the driver restarts the port, reads log page 10h (the disk takes no other command before it) and goes back to one row at a time. `-DG8_PLE_CHECK` reads every row again one at a time and prints ` M<n>` when rows differ; a token outside the vocabulary now stops the engine (`bm_tok_check`) instead of hanging the detokenizer.
   - Debug builds: `-DG8_TRACE` (progress marks per forward, PLE read and submit), `-DG8_PROBE` (NaN count and max per layer and in the head), `-DG8_PROF_AUTO` (per-card decode profile at the 10th token), `-DG8_STUB_SCAN` (logs unported kernels and skips them).
 - Still to do:
   - Prefill: a chunked DeltaNet recurrence and flash attention for long prompts.
   - Speed: fewer barriers between independent dispatches, DPP reductions, wider loads.
-  - Qwen4: batched prefill, MTP, parallel PLE disk reads, more loads in flight in the K-quant GEMVs (the Q5_K head reads 333 MB per token at ~125 GB/s).
+  - Qwen4: batched prefill, MTP, more loads in flight in the K-quant GEMVs (the Q5_K head reads 333 MB per token at ~125 GB/s).
