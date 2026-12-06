@@ -690,7 +690,7 @@ def t_kq_bt(p, kind, m, k, nt, flags, n=None):
             (0x2c, "I", n), (0xf8, "I", nt)],
            [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
             dict(init=pf(y0), expect=pf(exp), arg=0x10), dict(init=pf(sc), arg=0x30)], tol=2e-4,
-           lds=k * 16 if kind == "q6k" else k * 17)
+           lds=k * 16 if kind == "q6k" else k * 35 // 2)
 
 
 def t_kq_gen(p, kind, m, k, nb):
@@ -885,7 +885,7 @@ def main():
         if "k_gemv_q4k_bt" in p.k:
             t_kq_bt(p, "q4k", 13, 512, 6, 1)
             t_kq_bt(p, "q5k", 21, 2048, 4, 0)
-            t_kq_bt(p, "q4k", 9, 3840, 3, 0)
+            t_kq_bt(p, "q4k", 9, 3584, 3, 0)
             t_kq_bt(p, "q6k", 40, 4096, 5, 1)
             t_kq_bt(p, "q5k", 30, 256, 9, 1)
             t_kq_bt(p, "q4k", 50, 2048, 5, 1, n=2)

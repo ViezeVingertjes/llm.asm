@@ -390,7 +390,7 @@ launch_ex:
     cmp edi,k_gemv_q6k_1w
     jne .bt_q8
 .kbt:
-    mov ecx,3840                    ; 4 tokens of x, Q4_K/Q5_K skewed: <= 64 KiB
+    mov ecx,3584                    ; Q4_K/Q5_K: 4 tokens of x skewed + block sums
     cmp edi,k_gemv_q6k_1w
     jne .kbt_k
     mov ecx,4096                    ; Q6_K: not skewed
@@ -495,6 +495,12 @@ launch_ex:
     je .shp
     cmp edi,k_gemv_q6k_1w
     je .shp
+    cmp edi,k_gemv_q4k_bt
+    je .shp
+    cmp edi,k_gemv_q5k_bt
+    je .shp
+    cmp edi,k_gemv_q6k_bt
+    je .shp
     cmp edi,k_gemv_q8_1w
     jne .shp_done
 .shp:
@@ -561,7 +567,8 @@ launch_ex:
     jmp .kq_x1
 .kq_x4:
     mov eax,[args+0x1c]
-    imul eax,eax,17                 ; x of 4 tokens, skewed
+    imul eax,eax,35
+    shr eax,1                       ; x of 4 tokens, skewed (17 K) + block sums (K / 2)
 .kq_x1:
     mov [g8_lds_ovr],eax
     ; rows per group 2^cl: 8 (16 batched: 256 threads); with K = 256 a

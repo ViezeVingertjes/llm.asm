@@ -494,6 +494,7 @@ def kernel6(name):
 # used for the 4 tokens. Per token t: sums of q x for rows A / B and of x
 # (v91 + 5t .. v93 + 5t), row sums A / B (v94 + 5t, v95 + 5t). T at +0xf8.
 TB = 4
+XB = (156, 164, 172, 180)           # x of the 4 tokens, read before the chunk's math
 QF = {"A": 75, "B": 83}             # the 8 dequantised values of a chunk
 # two banks of row registers: bank 1 = bank 0 (v13-52) + 103 (v116-155)
 ROWS = {0: ROW, 1: {r: {k: (tuple(x + 103 for x in v) if isinstance(v, tuple) else
@@ -544,6 +545,49 @@ def xlds_bt(skew=True):
         e("    s_add_u32 s42, s42, 16384")
         e("    s_cmp_lt_u32 s42, s40")
         e(f"    s_cbranch_scc1 .Lxb{t}_{{L}}")
+    e("    s_waitcnt lgkmcnt(0)")
+    e("    s_barrier")
+    if skew:
+        sx_table()
+
+
+def sx_table():
+    """after the x of the 4 tokens (LDS 4 s55 = v115): sx[b][t] = sum of the
+    32 values of block b of token t, i = 4 b + t at v115 + 4 i"""
+    e("    s_lshl_b32 s41, s55, 2")
+    e("    v_mov_b32 v115, s41                         // the block sums' LDS")
+    e("    s_lshr_b32 s41, s31, 3                      // K / 32 blocks x 4 tokens")
+    e("    v_mov_b32 v36, v0")
+    e(".Lsx_{L}:")
+    e("    v_cmp_gt_u32 vcc, s41, v36")
+    e("    s_and_saveexec_b64 s[42:43], vcc")
+    e("    s_cbranch_execz .Lsxd_{L}")
+    e("    v_and_b32 v29, 3, v36                       // t")
+    e("    v_mul_lo_u32 v29, v29, s55")
+    e("    v_lshrrev_b32 v30, 2, v36                   // b")
+    e("    v_lshlrev_b32 v31, 7, v30")
+    e("    v_add_u32 v29, vcc, v29, v31")
+    e("    v_lshrrev_b32 v31, 1, v30")
+    e("    v_lshlrev_b32 v31, 4, v31")
+    e("    v_add_u32 v29, vcc, v29, v31                // skewed")
+    for h in range(2):
+        for i in range(4):
+            e(f"    ds_read_b128 v[{13 + 4 * i}:{16 + 4 * i}], v29 offset:{64 * h + 16 * i}")
+        e("    s_waitcnt lgkmcnt(0)")
+        if h == 0:
+            e("    v_mov_b32 v31, v13")
+        else:
+            e("    v_add_f32 v31, v31, v13")
+        for r in range(14, 29):
+            e(f"    v_add_f32 v31, v31, v{r}")
+    e("    v_lshlrev_b32 v29, 2, v36")
+    e("    v_add_u32 v29, vcc, v115, v29")
+    e("    ds_write_b32 v29, v31")
+    e("    s_mov_b64 exec, s[42:43]")
+    e("    v_add_u32 v36, vcc, 256, v36")
+    e("    s_branch .Lsx_{L}")
+    e(".Lsxd_{L}:")
+    e("    s_mov_b64 exec, s[42:43]")
     e("    s_waitcnt lgkmcnt(0)")
     e("    s_barrier")
 
@@ -638,6 +682,8 @@ def bank_loads(bank, q5, bs):
 
 
 def bank_math(bank, q5, mask):
+    """per chunk of 8 values the x reads of the 4 tokens go out first, the
+    chunk's weights are unpacked while they come in"""
     global ROW
     keep, ROW = ROW, ROWS[bank]
     e(f"    v_cndmask_b32 v{ROW['A']['d']}, 0, v{ROW['A']['d']}, {mask}   // past K: d = dmin = 0")
@@ -646,32 +692,41 @@ def bank_math(bank, q5, mask):
         e(f"    // sub-block j = 2m + {s_}")
         for t in range(TB):
             T = tok(t)
-            for k in ("sqA", "sqB", "sx"):
+            for k in ("sqA", "sqB"):
                 e(f"    v_mov_b32 v{T[k]}, 0")
         for c in range(4):
             off = s_ * 128 + c * 32
+            for t in range(TB):
+                xb = XB[t]
+                e(f"    ds_read_b128 v[{xb}:{xb + 3}], v{xaddr(t)} offset:{off}")
+                e(f"    ds_read_b128 v[{xb + 4}:{xb + 7}], v{xaddr(t)} offset:{off + 16}")
             unpack_row("A", s_, c, q5)
             unpack_row("B", s_, c, q5)
             for t in range(TB):
                 T = tok(t)
-                e(f"    ds_read_b128 v[53:56], v{xaddr(t)} offset:{off}")
-                e(f"    ds_read_b128 v[57:60], v{xaddr(t)} offset:{off + 16}")
-                e("    s_waitcnt lgkmcnt(0)")
+                xb = XB[t]
+                e(f"    s_waitcnt lgkmcnt({2 * (TB - 1 - t)})")
                 for i in range(8):
-                    e(f"    v_add_f32 v{T['sx']}, v{T['sx']}, v{53 + i}")
+                    e(f"    v_mac_f32 v{T['sqA']}, v{QF['A'] + i}, v{xb + i}")
                 for i in range(8):
-                    e(f"    v_mac_f32 v{T['sqA']}, v{QF['A'] + i}, v{53 + i}")
-                for i in range(8):
-                    e(f"    v_mac_f32 v{T['sqB']}, v{QF['B'] + i}, v{53 + i}")
+                    e(f"    v_mac_f32 v{T['sqB']}, v{QF['B'] + i}, v{xb + i}")
+        if s_ == 0:
+            e("    v_add_u32 v72, vcc, s39, v2")
+            e("    v_lshlrev_b32 v72, 7, v72                   // the lane's super-block: 8 blocks x 16")
+            e("    v_lshlrev_b32 v114, 5, v4")
+            e("    v_add_u32 v114, vcc, v114, v72")
+            e("    v_add_u32 v114, vcc, v115, v114             // sx of block 2m, 4 tokens")
+        e(f"    ds_read_b128 v[{XB[0]}:{XB[0] + 3}], v114 offset:{16 * s_}   // sx of the 4 tokens")
         factors_row("A", s_, 62, 63)
         factors_row("B", s_, 64, 61)
+        e("    s_waitcnt lgkmcnt(0)")
         for t in range(TB):
             T = tok(t)
             e(f"    v_mac_f32 v{T['A']}, v62, v{T['sqA']}")
-            e(f"    v_mul_f32 v72, v63, v{T['sx']}")
+            e(f"    v_mul_f32 v72, v63, v{XB[0] + t}")
             e(f"    v_sub_f32 v{T['A']}, v{T['A']}, v72")
             e(f"    v_mac_f32 v{T['B']}, v64, v{T['sqB']}")
-            e(f"    v_mul_f32 v72, v61, v{T['sx']}")
+            e(f"    v_mul_f32 v72, v61, v{XB[0] + t}")
             e(f"    v_sub_f32 v{T['B']}, v{T['B']}, v72")
     ROW = keep
 
@@ -1022,7 +1077,7 @@ e("// sums v94 + 5t / v95 + 5t, the chunk's dequantised values v75-82 / v83-90."
 e("// The row registers come in two banks (v13-52, v116-155): the next step's")
 e("// loads go out before this step's math.")
 for name, q5, bs in (("k_gemv_q4k_bt", 0, 144), ("k_gemv_q5k_bt", 1, 176)):
-    e(f"// @k {name} vgpr=156 sgpr=64 lds=0 block=256")
+    e(f"// @k {name} vgpr=188 sgpr=64 lds=0 block=256")
     kernel_bt(name, q5, bs)
 e("// k_gemv_q6k_bt: k_gemv_q6k_1w for a batch, 4 tokens and 256 threads per")
 e("// workgroup (groups of 16 rows, 128 with K = 256), x of token t at LDS t K 4")
