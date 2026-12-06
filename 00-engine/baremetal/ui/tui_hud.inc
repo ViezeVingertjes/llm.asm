@@ -819,7 +819,7 @@ tui_probe_hw_info:
 
 tui_query_temp:
 %ifdef GPU_TARGET_POLARIS
-    ret                                 ; no GSP-RM on AMD: the HUD keeps its defaults
+    jmp pol_telemetry_all               ; every card's SMC temperature and VRAM use
 %else
     push rbx
     push rdi
@@ -1326,6 +1326,12 @@ tui_hud_refresh_cards:
     call fb_text1x
 
     ; === Card 3: GDDR6X VRAM ===
+%ifdef GPU_TARGET_POLARIS
+    mov r13d,[pol_vram_total_mib]       ; every card (pol_telemetry_all)
+    mov r15d,[pol_vram_used_mib]
+    test r13,r13
+    jnz .vr_ok
+%endif
     mov r13,[m1_usable_fb]
     shr r13,20
     test r13,r13

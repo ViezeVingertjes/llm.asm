@@ -978,6 +978,10 @@ agent_exec_tool:
     call http_buf_u64
     lea rsi,[k_io_vu]
     call http_buf_puts
+%ifdef GPU_TARGET_POLARIS
+    mov r12d,[pol_vram_total_mib]       ; every card (pol_telemetry_all)
+    mov r13d,[pol_vram_used_mib]
+%else
     mov r12,[m1_usable_fb]
     shr r12,20
     mov rax,[m2_vram_limit]
@@ -988,6 +992,7 @@ agent_exec_tool:
     jns .io_vuok
     xor r13d,r13d
 .io_vuok:
+%endif
     mov rax,r13
     call http_buf_u64
     lea rsi,[k_io_vt]

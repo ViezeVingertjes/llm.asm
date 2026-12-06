@@ -1007,6 +1007,12 @@ wm_draw_topbar:
     lea rsi,[k_tb_bar]
     call http_buf_puts
     ; VRAM used / total GiB (rounded)
+%ifdef GPU_TARGET_POLARIS
+    mov r12d,[pol_vram_total_mib]       ; every card (pol_telemetry_all)
+    mov r13d,[pol_vram_used_mib]
+    test r12,r12
+    jnz .tb_uok
+%endif
     mov r12,[m1_usable_fb]
     shr r12,20
     test r12,r12
@@ -2763,6 +2769,10 @@ tc_os_call:
     mov eax,[hud_temp_c]
     jmp .ret
 .do_vused:
+%ifdef GPU_TARGET_POLARIS
+    mov eax,[pol_vram_used_mib]         ; every card (pol_telemetry_all)
+    jmp .ret
+%endif
     mov rax,[m1_usable_fb]
     shr rax,20
     mov rcx,[m2_vram_limit]
@@ -2773,6 +2783,10 @@ tc_os_call:
     xor eax,eax
     jmp .ret
 .do_vtot:
+%ifdef GPU_TARGET_POLARIS
+    mov eax,[pol_vram_total_mib]
+    jmp .ret
+%endif
     mov rax,[m1_usable_fb]
     shr rax,20
     jmp .ret

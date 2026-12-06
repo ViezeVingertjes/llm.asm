@@ -356,6 +356,8 @@ pol_sys_cur:      dq 0                  ; HAL sysmem bump allocator (0: not set 
 pol_sys_end:      dq 0
 pol_gpu_ops:      times 8 dq 0          ; hal/gpu_ops.inc vtable (pol_hal_publish)
 pol_dev_cur:      dd 0                  ; card whose state is in the block below
+pol_vram_total_mib: dd 0                ; pol_telemetry_all: VRAM of every card
+pol_vram_used_mib:  dd 0                ; and how much of it is allocated
 pol_dev_count:    dd 0                  ; cards found by gpu_probe
 pol_q35_ndev:     dd 0                  ; engine devices (cards that passed)
 pol_q35_devs:     times POL_MAX_DEV db 0 ; engine device -> card

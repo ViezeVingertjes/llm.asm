@@ -549,6 +549,131 @@ pol_query_telemetry:
     pop r15
     ret
 
+; pol_dev_q(ecx = card, rdx = field address in the per-card block) -> rax:
+; the card's copy of that qword without selecting it (the live block for the
+; selected card, its slot for the others)
+pol_dev_q:
+    cmp ecx,[pol_dev_cur]
+    jne .slot
+    mov rax,[rdx]
+    ret
+.slot:
+    push rcx
+    push rdx
+    imul ecx,ecx,POL_DEV_BYTES
+    lea rax,[pol_dev_begin]
+    sub rdx,rax
+    lea rax,[pol_dev_slots]
+    add rax,rcx
+    mov rax,[rax+rdx]
+    pop rdx
+    pop rcx
+    ret
+
+; ----------------------------------------------------------------------------
+; pol_telemetry_all - every card that passed bring-up, without selecting any:
+; [hud_temp_c] = the hottest card's CTF_TEMP, [hud_pstate_num] = 1 if one is
+; GUI_ACTIVE, [pol_vram_total_mib] / [pol_vram_used_mib] summed over the
+; cards (used = VRAM minus what the BAR window and engine allocators still
+; have). Called from the HUD tick (tui_query_temp).
+; ----------------------------------------------------------------------------
+pol_telemetry_all:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    xor ebx,ebx                         ; card
+    xor r12d,r12d                       ; hottest
+    xor r13d,r13d                       ; total bytes
+    xor r14d,r14d                       ; free bytes
+    mov dword [hud_pstate_num],0
+.card:
+    cmp ebx,[pol_dev_count]
+    jae .done
+    lea rax,[pol_dev_ok]
+    cmp byte [rax+rbx],0
+    je .next
+    mov ecx,ebx
+    lea rdx,[pol_mmio]
+    call pol_dev_q
+    mov r15,rax
+    test r15,r15
+    jz .next
+    PWR mmSMC_IND_INDEX_11,ixCG_MULT_THERMAL_STATUS
+    PRD mmSMC_IND_DATA_11
+    and eax,CTF_TEMP_MASK
+    shr eax,CTF_TEMP_SHIFT
+    cmp eax,255
+    jbe .t
+    mov eax,255
+.t:
+    cmp eax,r12d
+    cmova r12d,eax
+    PRD mmGRBM_STATUS
+    shr eax,31                          ; GUI_ACTIVE
+    or [hud_pstate_num],eax
+    mov ecx,ebx
+    lea rdx,[pol_vram_bytes]
+    call pol_dev_q
+    add r13,rax
+    ; free in the BAR window: m2_vram_limit - m2_vram_cur (state.inc for the
+    ; selected card, its saved copy for the others)
+    cmp ebx,[pol_dev_cur]
+    jne .bar_slot
+    mov rax,[m2_vram_limit]
+    sub rax,[m2_vram_cur]
+    jmp .bar_free
+.bar_slot:
+    mov ecx,ebx
+    lea rdx,[pol_m2_vram+16]
+    call pol_dev_q
+    mov rsi,rax
+    lea rdx,[pol_m2_vram+8]
+    call pol_dev_q
+    sub rsi,rax
+    mov rax,rsi
+.bar_free:
+    test rax,rax
+    js .eng
+    add r14,rax
+.eng:
+    ; free past the BAR: the engine allocator's range (empty before the engine)
+    mov ecx,ebx
+    lea rdx,[pol_q35_vram_cur]
+    call pol_dev_q
+    test rax,rax
+    jz .next
+    mov rsi,rax
+    lea rdx,[pol_q35_vram_end]
+    call pol_dev_q
+    sub rax,rsi
+    jb .next
+    add r14,rax
+.next:
+    inc ebx
+    jmp .card
+.done:
+    test r13,r13
+    jz .out
+    mov [hud_temp_c],r12d
+    mov rax,r13
+    shr rax,20
+    mov [pol_vram_total_mib],eax
+    sub r13,r14
+    jae .u
+    xor r13d,r13d
+.u:
+    shr r13,20
+    mov [pol_vram_used_mib],r13d
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 ; pol_read_pkg_w - SMC package power estimate (PPSMC_MSG_GetCurrPkgPwr, W)
 ; -> [hud_pkg_w], once M4 has the SMC running DPM (0 without EnableCac)
 pol_read_pkg_w:
