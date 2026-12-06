@@ -67,7 +67,7 @@ extern k_ple_gate_bcast,k_ple_conv_add,k_moe_gate_up_swiglu_iq4xs,k_mtp_eh_combi
 extern k_gemv_q5k_1w,k_mtp_pack_eh,k_vram_copy_128
 extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gemv_q6k_b2
 %ifdef GPU_GFX803
-extern k_gemv_q8_sk
+extern k_gemv_q8_sk,k_gemv_q4k_bt,k_gemv_q5k_bt,k_gemv_q6k_bt
 %endif
 
 ; Bare-metal environment table passed by BOOTX64.EFI in RDI
@@ -741,6 +741,9 @@ bm_llm_decode_step:
     push rax
     push rax
     call g8_profile_auto
+%ifdef G8_PROFB_AUTO
+    call g8_profile_batch           ; then one prefill chunk (the state is lost)
+%endif
     pop rax
     pop rax
 .no_prof:
@@ -997,6 +1000,20 @@ bm_prefill_ids:
     add [bm_chunk_in],rax
     jmp .lp
 .done:
+%ifdef G8_PF_LOG                        ; ' ops=' prompt tokens ' us=' prefill time
+    lea rdi,[g8_p_ops]
+    call sys_write_str
+    mov rdi,[bm_pf_tok]
+    call sys_print_u64
+    lea rdi,[g8_p_us]
+    call sys_write_str
+    mov rdi,[bm_pf_ticks]
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+%endif
     ret
 
 ; ============================================================================

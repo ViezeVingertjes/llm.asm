@@ -65,6 +65,13 @@ section .data
 g8_profb_t: dd 15                       ; /profb tokens (15, 64 or 256)
 g8_gemm_min: dd 64                      ; tokens from which Q8 GEMVs become GEMMs (/gemm)
 g8_max_batch: dd CHUNK                  ; prefill tokens per batched graph (/pfone: 1)
+%ifndef G8_KBT_N
+%define G8_KBT_N 72
+%endif
+%ifndef G8_Q4_BATCH
+%define G8_Q4_BATCH 32
+%endif
+g8_q4_batch: dd G8_Q4_BATCH             ; the same for Qwen4
 g8_prof_dyn: db 0                       ; flush_graph times op by op (/profb)
 g8_no_stripes: db 0                     ; /stripes: 1 = vector attention past 1024
 section .bss
@@ -372,6 +379,28 @@ launch_ex:
     cmp edi,k_gemv_q8_swiglu_1w
     je .gemm_swiglu
 .bt_sel:
+    ; Q4_K / Q5_K: 4 tokens per workgroup row (K <= 4096: x of 4 tokens in LDS)
+    mov eax,k_gemv_q4k_bt
+    cmp edi,k_gemv_q4k_1w
+    je .kbt
+    mov eax,k_gemv_q5k_bt
+    cmp edi,k_gemv_q5k_1w
+    je .kbt
+    mov eax,k_gemv_q6k_bt
+    cmp edi,k_gemv_q6k_1w
+    jne .bt_q8
+.kbt:
+    cmp dword [args+0x1c],3840      ; 4 tokens of x (Q4_K/Q5_K skewed): <= 64 KiB
+    ja .not_bt
+    mov edi,eax
+    mov eax,[grid_y]
+    mov [args+0xf8],eax
+    add eax,3
+    shr eax,2
+    mov [grid_y],eax
+    call launch_ex
+    jmp .gy_reset
+.bt_q8:
     mov eax,k_gemv_q8_1w_bt
     cmp edi,k_gemv_q8_1w
     je .bt
@@ -502,6 +531,12 @@ launch_ex:
     cmp edi,k_gemv_q5k_1w
     je .kq16
     cmp edi,k_gemv_q6k_1w
+    je .kq16
+    cmp edi,k_gemv_q4k_bt
+    je .kq16
+    cmp edi,k_gemv_q5k_bt
+    je .kq16
+    cmp edi,k_gemv_q6k_bt
     jne .kq_done
 .kq16:
     ; x goes to LDS (K floats); groups of 8 rows (64 for Q6_K with
@@ -512,8 +547,28 @@ launch_ex:
     cmp eax,16384
     ja bad_shape
     shl eax,2
+    cmp edi,k_gemv_q4k_bt
+    je .kq_x4
+    cmp edi,k_gemv_q5k_bt
+    je .kq_x4
+    cmp edi,k_gemv_q6k_bt
+    jne .kq_x1
+    shl eax,2                       ; Q6_K: x of 4 tokens
+    jmp .kq_x1
+.kq_x4:
+    mov eax,[args+0x1c]
+    imul eax,eax,17                 ; x of 4 tokens, skewed
+.kq_x1:
     mov [g8_lds_ovr],eax
     mov eax,[args+0x18]
+    cmp edi,k_gemv_q6k_bt
+    jne .kq_q6
+    cmp dword [args+0x1c],256
+    jne .kq_g16b
+    add eax,127
+    shr eax,7                       ; batched Q6_K, K = 256: groups of 128 rows
+    jmp .kq_n
+.kq_q6:
     cmp edi,k_gemv_q6k_1w
     jne .kq_g8
     cmp dword [args+0x1c],256
@@ -521,15 +576,29 @@ launch_ex:
     add eax,63
     shr eax,6                       ; Q6_K with K = 256: groups of 64 rows
     jmp .kq_n
-.kq_g4:
-    add eax,3
-    shr eax,2                       ; Q6_K with K % 4096 = 0: groups of 4
-    jmp .kq_n
 .kq_g8:
+    cmp edi,k_gemv_q4k_bt
+    je .kq_g16b
+    cmp edi,k_gemv_q5k_bt
+    jne .kq_g8w
+.kq_g16b:
+    add eax,15
+    shr eax,4                       ; batched: groups of 16 rows (256 threads)
+    jmp .kq_n
+.kq_g8w:
     add eax,7
     shr eax,3
 .kq_n:
     mov ecx,3888
+    cmp edi,k_gemv_q4k_bt
+    je .kq_nbt
+    cmp edi,k_gemv_q5k_bt
+    je .kq_nbt
+    cmp edi,k_gemv_q6k_bt
+    jne .kq_ncap
+.kq_nbt:
+    mov ecx,G8_KBT_N                ; batched: few workgroups, x copied once each
+.kq_ncap:
     cmp eax,ecx
     cmova eax,ecx
     mov r12d,eax

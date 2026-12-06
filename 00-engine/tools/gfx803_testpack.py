@@ -671,6 +671,25 @@ def t_kq_1w(p, kind, m, k, nb, flags, g=1):
             dict(init=pf(y0), expect=pf(exp), arg=0x10)], tol=2e-4, lds=k * 4)
 
 
+def t_kq_bt(p, kind, m, k, nt, flags, n=None):
+    raw, w = kq_rows(p, kind, m, k)
+    x, y0 = p.u(nt * k), p.u(nt * m)
+    exp = []
+    for b in range(nt):
+        dots = gemv_ref(w, x[b * k:(b + 1) * k])
+        exp += [dots[r] + (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
+    if kind == "q6k" and k == 256:
+        n = n or (m + 127) // 128
+    else:
+        n = n or (m + 15) // 16
+    p.case(f"k_gemv_{kind}_bt T={nt} f={flags} N={n}", f"k_gemv_{kind}_bt", (n, (nt + 3) // 4),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags),
+            (0x2c, "I", n), (0xf8, "I", nt)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(init=pf(y0), expect=pf(exp), arg=0x10)], tol=2e-4,
+           lds=k * 16 if kind == "q6k" else k * 17)
+
+
 def t_kq_gen(p, kind, m, k, nb):
     raw, w = kq_rows(p, kind, m, k)
     x = p.u(nb * k)
@@ -851,6 +870,17 @@ def main():
         t_kq_1w(p, "q6k", 13, 4096, 2, 1)
         t_kq_1w(p, "q6k", 6, 8192, 1, 0, g=2)
         t_kq_1w(p, "q6k", 200, 256, 1, 0, g=2)
+        if "k_gemv_q4k_bt" in p.k:
+            t_kq_bt(p, "q4k", 13, 512, 6, 1)
+            t_kq_bt(p, "q5k", 21, 2048, 4, 0)
+            t_kq_bt(p, "q4k", 9, 3840, 3, 0)
+            t_kq_bt(p, "q5k", 30, 256, 9, 1)
+            t_kq_bt(p, "q4k", 50, 2048, 5, 1, n=2)
+            t_kq_bt(p, "q5k", 70, 512, 8, 0, n=3)
+            t_kq_bt(p, "q6k", 21, 2048, 6, 1)
+            t_kq_bt(p, "q6k", 300, 256, 5, 0)
+            t_kq_bt(p, "q6k", 50, 768, 7, 1, n=2)
+            t_kq_bt(p, "q6k", 70, 256, 3, 0, n=1)
         t_kq_gen(p, "q5k", 7, 512, 2)
         t_kq_gen(p, "q4k", 5, 256, 1)
         t_kq_gen(p, "q6k", 6, 512, 1)
