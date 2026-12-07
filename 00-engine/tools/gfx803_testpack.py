@@ -493,7 +493,7 @@ def t_attn_merge(p, nhead):
 
 
 IQ_TYPES = {"iq2s": (82, iq_grids.deq_iq2_s), "iq3xxs": (98, iq_grids.deq_iq3_xxs),
-            "iq3s": (110, iq_grids.deq_iq3_s)}
+            "iq3s": (110, iq_grids.deq_iq3_s), "iq4xs": (136, iq_grids.deq_iq4_xs)}
 
 
 def iq_rows(p, kind, rows, k):
@@ -532,6 +532,25 @@ def t_expert_gu(p, kind, k=1024):
            [dict(init=rg, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
             dict(expect=pf(exp), arg=0x10), dict(init=pu(ids), arg=0x18),
             dict(init=ru, arg=0x50, flags=VRAM)], tol=2e-4)
+
+
+def t_expert_gemv(p, kind, k=1024):
+    """k_gemv_<iq>: one expert matrix per slot (gate / up of different types)."""
+    n, ne, cnt, nb = 12, 5, 3, 2
+    rw, w = iq_rows(p, kind, ne * n, k)
+    ids = [4, 0, 2, 1, 3, 4]
+    x = p.u(nb * k)
+    exp = []
+    for b in range(nb):
+        xb = x[b * k:(b + 1) * k]
+        for z in range(cnt):
+            e = ids[b * cnt + z]
+            exp += [sum(a * c for a, c in zip(w[e * n + r], xb)) for r in range(n)]
+    bs = IQ_TYPES[kind][0]
+    p.case(f"k_gemv_{kind} K={k}", f"k_gemv_{kind}", ((n + 15) // 16, nb, cnt),
+           [(0x20, "Q", k), (0x28, "Q", k // 256 * bs), (0x30, "Q", n), (0x38, "Q", cnt)],
+           [dict(init=rw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(expect=pf(exp), arg=0x10), dict(init=pu(ids), arg=0x18)], tol=2e-4)
 
 
 def t_expert_down(p, kind, k=512, cnt=3):
@@ -911,6 +930,17 @@ def main():
         t_hc(p)
         t_ple(p)
         t_misc_q4(p)
+    if "k_moe_router_topk_256" in p.k:          # after the others: their data stays as before
+        t_expert_gu(p, "iq3s")
+        t_expert_gu(p, "iq3s", 2048)
+        t_expert_gu(p, "iq4xs")
+        t_expert_gu(p, "iq4xs", 2048)
+        t_expert_down(p, "iq2s")
+        t_expert_down(p, "iq2s", 512, 8)
+        t_expert_down(p, "iq4xs")
+        t_expert_down(p, "iq4xs", 512, 8)
+        for kind in ("iq2s", "iq3s", "iq4xs"):
+            t_expert_gemv(p, kind, 2048)
     size = p.write(sys.argv[2])
     print(f"{sys.argv[2]}: {size} bytes, {len(p.cases)} cases")
 

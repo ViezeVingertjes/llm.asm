@@ -462,6 +462,20 @@ launch_ex:
     cmp edi,k_moe_expert_down_accum_iq3xxs
     je .ex4
     cmp edi,k_moe_expert_down_accum_iq3s
+    je .ex4
+    cmp edi,k_moe_expert_gate_up_swiglu_iq3s
+    je .ex4
+    cmp edi,k_moe_expert_down_accum_iq2s
+    je .ex4
+    cmp edi,k_moe_expert_gate_up_swiglu_iq4xs
+    je .ex4
+    cmp edi,k_moe_expert_down_accum_iq4xs
+    je .ex4
+    cmp edi,k_gemv_iq2s
+    je .ex4
+    cmp edi,k_gemv_iq3s
+    je .ex4
+    cmp edi,k_gemv_iq4xs
     jne .ex_done
 .ex4:
     add r12d,15

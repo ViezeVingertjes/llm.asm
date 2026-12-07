@@ -6539,6 +6539,9 @@ emit_one_layer:
     OP_EX k_shared_gu_q8_dp4a,[sharedwidth],128,48,1024
     jmp .sh_down
 .sh_float:
+%ifdef GPU_GFX803
+    jmp .sh_gu_1w                       ; gfx803 has the 1w kernel (and its _bt)
+%endif
     ; 4-warp/row for sharedwidth=512 (2048 warps = 25 warps/SM) when dim>=1024!
     cmp qword [dim],1024
     jb .sh_gu_1w

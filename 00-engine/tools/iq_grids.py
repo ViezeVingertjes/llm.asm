@@ -428,6 +428,20 @@ def deq_iq3_s(b):
     return out
 
 
+def deq_iq4_xs(b):
+    """136 bytes: f16 d, u16 scales_h, scales_l[4], qs[128]; 8 sub-blocks of 32
+    (low nibbles 0..15, high 16..31), scale d * (ls - 32) with a 6-bit ls."""
+    d = _f16(b, 0)
+    sh = _struct.unpack_from('<H', b, 2)[0]
+    out = []
+    for ib in range(8):
+        ls = ((b[4 + ib // 2] >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4)
+        dl = d * (ls - 32)
+        q = b[8 + 16 * ib:24 + 16 * ib]
+        out += [dl * IQ4NL_VALUES[v & 15] for v in q] + [dl * IQ4NL_VALUES[v >> 4] for v in q]
+    return out
+
+
 def deq_iq4_nl(b):
     """18 bytes, 32 values: f16 d, 16 bytes of nibbles (low: 0..15, high: 16..31)."""
     d = _f16(b, 0)
