@@ -321,6 +321,15 @@ bm_qwen35_entry:
     setnz dl
     mov [rbx+HM_IS_35B],edx
     mov rax,[data_bytes]
+%ifdef GPU_GFX803
+    xor eax,eax                     ; what the cards hold, not the whole file
+    xor ecx,ecx                     ; (PLE table, MTP stay off the cards)
+.wts_dev:
+    add rax,[g8_w_bytes+rcx*8]
+    inc ecx
+    cmp ecx,[g8_ndev]
+    jb .wts_dev
+%endif
     shr rax,20
     mov [rbx+HM_WTS_MB],rax
     mov [bm_wts_mb],rax

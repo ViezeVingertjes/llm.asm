@@ -946,6 +946,9 @@ tui_push_gpu_sample:
     mov rbx,[gpu_bar0]
     test rbx,rbx
     jz .no_t
+%ifdef GPU_TARGET_POLARIS
+    jmp .no_t                           ; temperature: pol_telemetry_all
+%endif
     mov eax,[rbx+NV_THERM_TSENSOR]
     test eax,0x20000000
     jz .no_t
@@ -970,7 +973,11 @@ tui_push_gpu_sample:
     xor eax,eax
     test rbx,rbx
     jz .got_pct
+%ifdef GPU_TARGET_POLARIS
+    test dword [rbx+mmGRBM_STATUS*4],GRBM_STATUS_GUI_ACTIVE
+%else
     test dword [rbx+NV_PGRAPH_STATUS],1
+%endif
     jz .got_pct
     mov eax,100
 .got_pct:
@@ -1408,15 +1415,16 @@ tui_hud_refresh_cards:
     call tui_draw_seg_bar
     pop r9
 
+    push r9                             ; tui_fmt_u64 clobbers r9
     lea rdi,[hud_str_buf]
     mov esi,ebx
     mov edx,3
     mov cl,' '
     call tui_fmt_u64
+    pop rcx
     mov edi,1204
     mov esi,386
     lea rdx,[hud_str_buf]
-    mov ecx,r9d
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     mov edi,1230
@@ -1505,7 +1513,9 @@ tui_hud_refresh_cards:
     imul rax,434
     xor edx,edx
     div r13
-    mov r14d,eax
+    mov r14d,434                        ; segments never past the track
+    cmp eax,r14d
+    cmovb r14d,eax
     mov edi,ebp
     mov esi,439
     mov edx,r14d
@@ -1518,7 +1528,10 @@ tui_hud_refresh_cards:
     imul rax,434
     xor edx,edx
     div r13
-    mov r14d,eax
+    mov r14d,HUD_IN_X+1+434
+    sub r14d,ebp
+    cmp eax,r14d
+    cmovb r14d,eax
     mov edi,ebp
     mov esi,439
     mov edx,r14d

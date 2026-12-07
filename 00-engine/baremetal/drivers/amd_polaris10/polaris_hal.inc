@@ -271,6 +271,15 @@ pol_hal_wait_u64:
     inc r12d
     test r12d,0x3ff
     jnz .spin
+%ifdef QWEN35_ENGINE
+    ; HUD CORE %: how often the waited-for card's graphics pipe is busy
+    mov rax,[pol_mmio]
+    inc qword [hud_wait_tot]
+    test dword [rax+mmGRBM_STATUS*4],GRBM_STATUS_GUI_ACTIVE
+    jz .idle
+    inc qword [hud_wait_busy]
+.idle:
+%endif
     push rdi
     push rsi
     call net_now_ms
