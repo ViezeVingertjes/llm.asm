@@ -196,6 +196,65 @@
     v_mac_f32 \acc, v5, v16
 .endm
 
+// IQ4_XS (136-byte super-block: f16 d, u16 scales_h, scales_l[4], qs[128]):
+// 8-group g is in 32-value sub-block ib = g / 4 (scale d * (ls - 32), ls =
+// 4 bits of scales_l[ib / 2] | 2 bits of scales_h << 4); its 8 values are the
+// low (g & 2 == 0) or high nibbles of qs[16 ib + 8 (g & 1) ..], each an index
+// into kvalues_iq4nl (LDS 0, signed bytes).
+.macro IQ4XS_GROUP w, acc
+    buffer_load_ushort v5, v2, \w, 0 offen              // d
+    buffer_load_ushort v10, v2, \w, 0 offen offset:2    // scales_h
+    v_add_u32 v9, vcc, v2, v43                          // + ib / 2
+    buffer_load_ubyte v11, v9, \w, 0 offen offset:4     // scales_l[ib / 2]
+    v_add_u32 v6, vcc, v2, v42                          // + 16 ib + 8 (g & 1)
+    buffer_load_dwordx2 v[14:15], v6, \w, 0 offen offset:8
+    s_waitcnt vmcnt(0)
+    v_lshrrev_b32 v14, v46, v14                         // this group's nibbles
+    v_lshrrev_b32 v15, v46, v15
+    v_bfe_u32 v6, v14, 0, 4
+    v_bfe_u32 v7, v14, 8, 4
+    v_bfe_u32 v8, v14, 16, 4
+    v_bfe_u32 v9, v14, 24, 4
+    v_bfe_u32 v12, v15, 0, 4
+    v_bfe_u32 v13, v15, 8, 4
+    v_bfe_u32 v16, v15, 16, 4
+    v_bfe_u32 v26, v15, 24, 4
+    ds_read_i8 v6, v6
+    ds_read_i8 v7, v7
+    ds_read_i8 v8, v8
+    ds_read_i8 v9, v9
+    ds_read_i8 v12, v12
+    ds_read_i8 v13, v13
+    ds_read_i8 v16, v16
+    ds_read_i8 v26, v26
+    v_bfe_u32 v11, v11, v44, 4                          // 4 * (ib & 1)
+    v_bfe_u32 v10, v10, v45, 2                          // 2 * ib
+    v_lshlrev_b32 v10, 4, v10
+    v_or_b32 v11, v11, v10                              // ls
+    v_subrev_u32 v11, vcc, 32, v11
+    v_cvt_f32_i32 v11, v11                              // ls - 32
+    v_cvt_f32_f16 v5, v5
+    v_mul_f32 v5, v5, v11
+    s_waitcnt lgkmcnt(0)
+    v_cvt_f32_i32 v6, v6
+    v_mul_f32 v27, v6, v18
+    v_cvt_f32_i32 v7, v7
+    v_mac_f32 v27, v7, v19
+    v_cvt_f32_i32 v8, v8
+    v_mac_f32 v27, v8, v20
+    v_cvt_f32_i32 v9, v9
+    v_mac_f32 v27, v9, v21
+    v_cvt_f32_i32 v12, v12
+    v_mac_f32 v27, v12, v22
+    v_cvt_f32_i32 v13, v13
+    v_mac_f32 v27, v13, v23
+    v_cvt_f32_i32 v16, v16
+    v_mac_f32 v27, v16, v24
+    v_cvt_f32_i32 v26, v26
+    v_mac_f32 v27, v26, v25
+    v_mac_f32 \acc, v5, v27
+.endm
+
 // per-lane constants of the 8-group g = v4 (lane & 31), set once per kernel
 // for the _GROUP macros (v42..v47)
 .macro IQ2S_PRE
@@ -220,6 +279,21 @@
     v_add_u32 v46, vcc, 1, v45
     v_bfe_u32 v47, v4, 2, 1
     v_lshlrev_b32 v47, 2, v47                           // 4 * (s & 1)
+.endm
+
+.macro IQ4XS_PRE
+    v_lshrrev_b32 v42, 2, v4
+    v_lshlrev_b32 v42, 4, v42                           // 16 ib
+    v_and_b32 v43, 1, v4
+    v_lshlrev_b32 v43, 3, v43
+    v_add_u32 v42, vcc, v42, v43                        // + 8 (g & 1)
+    v_lshrrev_b32 v43, 3, v4                            // ib / 2
+    v_bfe_u32 v44, v4, 2, 1
+    v_lshlrev_b32 v44, 2, v44                           // 4 * (ib & 1)
+    v_lshrrev_b32 v45, 2, v4
+    v_lshlrev_b32 v45, 1, v45                           // 2 * ib
+    v_bfe_u32 v46, v4, 1, 1
+    v_lshlrev_b32 v46, 2, v46                           // 4 * ((g >> 1) & 1)
 .endm
 
 // Expert kernels, 4 waves (rows) per workgroup: the grid table (\gbytes at
@@ -380,6 +454,67 @@ kvalues_iq4nl:
     s_endpgm
 .endm
 
+// One expert matrix, decode: y[(b*count + z)*n + r] = W_e[r] . x[b],
+// e = ids[b*count + z]. The host's GEMV with ids for an expert tensor
+// (gate and up of different types: host_graph .mixed_gate_up, then
+// k_swiglu). Same kernargs and grid as EXPERT_GU, without w_up.
+.macro EXPERT_GEMV name, bs, group, table, gbytes, pre
+.p2align 8
+\name:
+    EXPERT_SETUP \bs
+    TABLE_DESC 52, 53, 54, 55, \table
+    TABLE_DESC 56, 57, 58, 59, ksigns_iq2xs
+    EXPERT_LDS \gbytes, \name
+    \pre
+    s_lshl_b32 s28, s18, 2                      // 4 rows of bytes
+    s_mul_i32 s62, s3, s22
+    s_add_u32 s62, s62, s4                      // slot = b*count + z
+    LOAD_ID s62
+    s_mul_i32 s61, s60, s20
+    s_add_u32 s61, s61, s2
+    s_mul_i32 s61, s61, s18                     // (e*n + r) * row bytes
+    v_add_u32 v2, vcc, s61, v30
+    s_mul_i32 s60, s3, s16
+    s_lshl_b32 s60, s60, 2                      // x + b*K*4
+    v_lshlrev_b32 v3, 5, v0
+    v_add_u32 v3, vcc, s60, v3
+    v_mov_b32 v31, 0                            // rows 0..3
+    v_mov_b32 v34, 0
+    v_mov_b32 v36, 0
+    v_mov_b32 v38, 0
+.L\name\()_k:
+    IQX8
+    \group s[32:35], v31
+    v_add_u32 v2, vcc, s18, v2
+    \group s[32:35], v34
+    v_add_u32 v2, vcc, s18, v2
+    \group s[32:35], v36
+    v_add_u32 v2, vcc, s18, v2
+    \group s[32:35], v38
+    v_add_u32 v2, vcc, s18, v2
+    v_subrev_u32 v2, vcc, s28, v2
+    v_add_u32 v2, vcc, 2 * \bs, v2
+    v_add_u32 v3, vcc, 2048, v3
+    s_sub_u32 s63, s63, 1
+    s_cmp_lg_u32 s63, 0
+    s_cbranch_scc1 .L\name\()_k
+    WSUM64 v31, v33, s60
+    WSUM64 v34, v33, s60
+    WSUM64 v36, v33, s60
+    WSUM64 v38, v33, s60
+    s_mul_i32 s61, s62, s20
+    s_add_u32 s61, s61, s2
+    s_lshl_b32 s61, s61, 2
+    v_mov_b32 v1, s61
+    s_mov_b64 exec, 1
+    buffer_store_dword v31, v1, s[40:43], 0 offen
+    buffer_store_dword v34, v1, s[40:43], 0 offen offset:4
+    buffer_store_dword v36, v1, s[40:43], 0 offen offset:8
+    buffer_store_dword v38, v1, s[40:43], 0 offen offset:12
+    s_waitcnt vmcnt(0)
+    s_endpgm
+.endm
+
 // \g = silu(sum \g) * sum \u over the wave
 .macro EX_GU_ROW g, u
     WSUM64 \g, v33, s60
@@ -486,6 +621,22 @@ EXPERT_GU k_moe_expert_gate_up_swiglu_iq3xxs, 98, IQ3XXS_GROUP, iq3xxs_grid, 102
 EXPERT_DOWN k_moe_expert_down_accum_iq3xxs, 98, IQ3XXS_GROUP, iq3xxs_grid, 1024, IQ3XXS_PRE
 // @k k_moe_expert_down_accum_iq3s vgpr=48 sgpr=72 lds=2048 block=256
 EXPERT_DOWN k_moe_expert_down_accum_iq3s, 110, IQ3S_GROUP, iq3s_grid, 2048, IQ3S_PRE
+// the other mixes of bartowski's IQ2_M (gate / up IQ3_S, down IQ2_S, IQ4_XS)
+// @k k_moe_expert_gate_up_swiglu_iq3s vgpr=48 sgpr=72 lds=2048 block=256
+EXPERT_GU k_moe_expert_gate_up_swiglu_iq3s, 110, IQ3S_GROUP, iq3s_grid, 2048, IQ3S_PRE
+// @k k_moe_expert_down_accum_iq2s vgpr=48 sgpr=72 lds=8192 block=256
+EXPERT_DOWN k_moe_expert_down_accum_iq2s, 82, IQ2S_GROUP, iq2s_grid, 8192, IQ2S_PRE
+// @k k_moe_expert_gate_up_swiglu_iq4xs vgpr=48 sgpr=72 lds=16 block=256
+EXPERT_GU k_moe_expert_gate_up_swiglu_iq4xs, 136, IQ4XS_GROUP, kvalues_iq4nl, 16, IQ4XS_PRE
+// @k k_moe_expert_down_accum_iq4xs vgpr=48 sgpr=72 lds=16 block=256
+EXPERT_DOWN k_moe_expert_down_accum_iq4xs, 136, IQ4XS_GROUP, kvalues_iq4nl, 16, IQ4XS_PRE
+// expert GEMVs for gate / up of different types (IQ2_M layers 0-9, 39)
+// @k k_gemv_iq2s vgpr=48 sgpr=72 lds=8192 block=256
+EXPERT_GEMV k_gemv_iq2s, 82, IQ2S_GROUP, iq2s_grid, 8192, IQ2S_PRE
+// @k k_gemv_iq3s vgpr=48 sgpr=72 lds=2048 block=256
+EXPERT_GEMV k_gemv_iq3s, 110, IQ3S_GROUP, iq3s_grid, 2048, IQ3S_PRE
+// @k k_gemv_iq4xs vgpr=48 sgpr=72 lds=16 block=256
+EXPERT_GEMV k_gemv_iq4xs, 136, IQ4XS_GROUP, kvalues_iq4nl, 16, IQ4XS_PRE
 
 // ----------------------------------------------------------------------------
 // k_moe_router_topk_256: top-k of the router logits (largest first, lowest
@@ -7134,6 +7285,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -7613,6 +7768,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -8123,6 +8282,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -8602,6 +8765,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -9220,6 +9387,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -9699,6 +9870,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -10209,6 +10384,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -10688,6 +10867,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -11371,6 +11554,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -11850,6 +12037,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -12360,6 +12551,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -12839,6 +13034,10 @@ k_gemv_q4k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -13853,6 +14052,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -14396,6 +14599,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -14974,6 +15181,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -15517,6 +15728,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -16207,6 +16422,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -16750,6 +16969,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -17328,6 +17551,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -17871,6 +18098,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -18626,6 +18857,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -19169,6 +19404,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[50:51]
+    v_cndmask_b32 v157, 0, v157, s[50:51]
+    v_cndmask_b32 v158, 0, v158, s[50:51]
+    v_cndmask_b32 v159, 0, v159, s[50:51]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -19747,6 +19986,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72
@@ -20290,6 +20533,10 @@ k_gemv_q5k_bt:
     v_mul_f32 v64, v71, v65
     v_mul_f32 v61, v72, v66
     s_waitcnt lgkmcnt(0)
+    v_cndmask_b32 v156, 0, v156, s[56:57]
+    v_cndmask_b32 v157, 0, v157, s[56:57]
+    v_cndmask_b32 v158, 0, v158, s[56:57]
+    v_cndmask_b32 v159, 0, v159, s[56:57]
     v_mac_f32 v94, v62, v91
     v_mul_f32 v72, v63, v156
     v_sub_f32 v94, v94, v72

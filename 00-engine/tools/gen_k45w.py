@@ -720,6 +720,10 @@ def bank_math(bank, q5, mask):
         factors_row("A", s_, 62, 63)
         factors_row("B", s_, 64, 61)
         e("    s_waitcnt lgkmcnt(0)")
+        # lanes past K read sx beyond the table (LDS nobody wrote): their
+        # dmin is 0, but 0 * NaN is NaN, so their sx is 0 too
+        for t in range(TB):
+            e(f"    v_cndmask_b32 v{XB[0] + t}, 0, v{XB[0] + t}, {mask}")
         for t in range(TB):
             T = tok(t)
             e(f"    v_mac_f32 v{T['A']}, v62, v{T['sqA']}")
