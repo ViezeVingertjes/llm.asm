@@ -800,11 +800,36 @@ g8_run:
     pop rdi
 %endif
     mov [g8_run_pool],rdi
+%ifdef G8_PEROP
+    ; determinism check: one op per submit, each waited on
+    push rbx
+    push r12
+    lea r12,[rdi+G8_IB_OFF]
+    mov ebx,esi
+    mov eax,1
+    test ebx,ebx
+    jz .perop_out
+.perop:
+    mov rdi,r12
+    mov esi,G8_OP_DW
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT]
+    test eax,eax
+    jz .perop_out
+    add r12,G8_OP_DW*4
+    dec ebx
+    jnz .perop
+    mov eax,1
+.perop_out:
+    pop r12
+    pop rbx
+%else
     mov rax,rdi
     lea rdi,[rax+G8_IB_OFF]
     imul esi,esi,G8_OP_DW
     mov rax,[bm_env_ptr]
     call [rax+ENV_GPU_SUBMIT]
+%endif
 %ifdef G8_TRACE
     push rax
     lea rdi,[g8_t_back]

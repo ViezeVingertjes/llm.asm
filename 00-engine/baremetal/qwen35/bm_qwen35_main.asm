@@ -712,6 +712,9 @@ bm_llm_decode_step:
     call bm_json_advance
 .picked:
     call bm_tok_check
+%ifdef G8_DET
+    call g8_det_hash
+%endif
 %ifdef G8_PROF_AUTO
     push rax
     push rax
@@ -770,6 +773,54 @@ bm_llm_decode_step:
     pop rbp
     pop rbx
     ret
+
+%ifdef G8_DET
+; Determinism check: print " <token>:<FNV-1a of the logits>" per decoded
+; token (eax = token, kept). Two runs of the same prompt from /clear, or the
+; baked graph against G8_PEROP (one op per submit), must print the same.
+section .data
+g8_det_sp: db ' ',0
+g8_det_col: db ':',0
+section .text
+g8_det_hash:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rax
+    mov rdi,[stage]
+    mov rsi,[logits]
+    mov rdx,[vocab]
+    shl rdx,2
+    call gpu_dma_copy
+    mov rsi,[stage]
+    mov rcx,[vocab]
+    shl rcx,2
+    mov ebx,0x811c9dc5
+.h: movzx eax,byte [rsi]
+    xor ebx,eax
+    imul ebx,ebx,0x01000193
+    inc rsi
+    dec rcx
+    jnz .h
+    lea rdi,[g8_det_sp]
+    call sys_write_str
+    pop rdi
+    call sys_print_u64
+    lea rdi,[g8_det_col]
+    call sys_write_str
+    mov edi,ebx
+    call sys_print_u64
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+%endif
 
 ; void bm_llm_commit_last(edi=tok_id)
 bm_llm_commit_last:
