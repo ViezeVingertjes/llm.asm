@@ -81,7 +81,7 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 - **Boot & GSP:** Uses **GSP-FMC** (direct RISC-V boot on GSP without SEC2 `BooterLoad`), compute class `0xCEC0` (`BLACKWELL_COMPUTE_B`; `0xCD97` is the 3D class), copy class `0xCAB5`, and QMD v05_00.
 - **ISA (`SM120`):** New Blackwell SASS encodings + warp-level `mma.sync` FP4/FP6/FP8 Tensor Core instructions (`tcgen05` is `sm_100a`/`sm_103a` only). Linux-static port: [`PORTING_SM120.md`](PORTING_SM120.md).
 
-### AMD Polaris (`gfx803`: RX 470/480/570/580/590): Qwen3.5-0.8B runs bare-metal
+### AMD Polaris (`gfx803`: RX 470/480/570/580/590): Qwen3.5 and Qwen4 run bare-metal
 - **Build:** `make TARGET=amd-polaris10` builds `BOOTX64.EFI` with [`baremetal/drivers/amd_polaris10/`](baremetal/drivers/amd_polaris10/).
 - **Bring-up:**
   - SMC firmware start and SMU `LoadUcodes`.
@@ -99,6 +99,7 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 - **Several cards:** the cards the UEFI GOP did not post are posted by an AtomBIOS interpreter; each card has its own driver state and DPM (board captures stay local and opt-in).
 - **One model over several cards:** layers split by weight bytes, the hidden state hops card to card by SDMA (Qwen3.5-0.8B over two RX 580s: same text as one card).
 - **Models bigger than host RAM:** the GGUF stays a file on a SATA disk; a sector map on the ESP lets the driver read it over AHCI (Qwen3.5-9B Q8_0 over two RX 580s: 23.4 tok/s).
+- **Qwen4-35B-A3B** (UD-IQ2_S) over two RX 580s, the PLE table read from disk per token: 46.7 tok/s decode.
 - **Details:** [`PORTING_POLARIS.md`](PORTING_POLARIS.md).
 
 ### AMD RDNA 3 / CDNA (`gfx1100` / `gfx942`)
