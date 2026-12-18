@@ -54,6 +54,8 @@ pol_q35_load_payloads:
     checked
     mov rax,[file_info+8]
     mov [q35_gguf_size],rax
+    cmp rax,GGUF_MIN_HDR                ; magic, version and the two counts
+    jb fail
     say k_pol_q35_loading
     mov rax,[q35_gguf_size]
     shr rax,20

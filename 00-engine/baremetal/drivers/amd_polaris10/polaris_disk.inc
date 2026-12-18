@@ -20,6 +20,7 @@
 ; ============================================================================
 
 DISK_MAX_SECT   equ 32768               ; 16 MiB per command: 4 PRDT entries of 4 MiB
+GGUF_MIN_HDR    equ 24                  ; magic, version, tensor and KV counts
 DISK_BUF_BYTES  equ (16 << 20) + 8192   ; ENV_DISK_BUF: 16 MiB plus sector alignment
 ; pol_disk_dma page: command list, received FIS, command table, one sector
 DISK_CLB        equ 0
@@ -69,6 +70,8 @@ pol_disk_load_map:
     call efi_call
     checked
     mov rax,[file_info+8]
+    cmp rax,64                          ; the map header
+    jb .short
     mov [pol_disk_map_size],rax
     say k_pol_disk_loading
     mov rdx,[pol_disk_map_size]
@@ -108,6 +111,8 @@ pol_disk_load_map:
     mov rax,[rsi+16]
     cmp rax,[rsi+8]
     ja .bad
+    cmp rax,GGUF_MIN_HDR                ; the header copy holds a GGUF header
+    jb .bad
     mov rax,[rsi+48]
     add rax,rsi
     cmp dword [rax],0x46554747          ; "GGUF"
@@ -154,6 +159,10 @@ pol_disk_load_map:
     call nl
     clc
     ret
+.short:
+    mov rdi,[file_handle]
+    mov rax,[rdi+16]                    ; Close
+    call efi_call
 .bad:
     say k_pol_disk_bad
     jmp .none
