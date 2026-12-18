@@ -50,9 +50,18 @@ build/gfx803_kernels.inc: build/gfx803_kernels.bin ;
 build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
 	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin build/nasm.flags
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+# what the EFI images link in: microcode and the gfx803 kernel / test packs
+TARGET_BLOBS := $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin
+# the engine's host code is the sm86 one (graph, GGUF, tokenizer)
+QWEN35_DEPS := $(wildcard ../kernels/gfx803/host_*.asm ../kernels/sm86/qwen35-moe/*.asm ../kernels/sm86/qwen35-moe/*.inc) \
+               build/gfx803_kernels.bin build/gfx803_kernels.inc
+
+# BOOTX64.EFI: the bring-up image (test pack) without the engine
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(TARGET_BLOBS) build/nasm.flags
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(filter-out -DQWEN35_ENGINE,$(BAREMETAL_DEFINES)) $(NASMFLAGS) -f bin $< -o $@
 else
+TARGET_BLOBS := build/manifest.inc build/ga102_blobs.inc
+QWEN35_DEPS :=
 all: build/BOOTX64.EFI build/libgpu.so
 endif
 
@@ -88,10 +97,11 @@ endif
 qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
 		../../shared/tokenizer.asm ../../shared/constants.inc \
 		gpu_strings.inc build/.gsp-chip-$(GSP_CHIP) \
-		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
+		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc) \
+		$(QWEN35_DEPS) build/nasm.flags
 	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR) TARGET_DEFINES="$(TARGET_DEFINES)"
 
-build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin $(TARGET_BLOBS) build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI

@@ -290,6 +290,12 @@ pol_run_qwen35:
     mov [rbx+192],rax
     lea rax,[net_stack_init]
     mov [rbx+200],rax
+    lea rax,[llm_ops_table]
+    mov [rbx+208],rax                   ; ENV_LLM_OPS
+    lea rax,[os_main_run]
+    mov [rbx+216],rax                   ; ENV_OS_RUN
+    mov qword [rbx+224],0               ; ENV_PLE_BASE: no PLE table yet
+    mov qword [rbx+232],0               ; ENV_PLE_SIZE
     lea rdi,[k_pol_q35_go]
     call puts
     call nl

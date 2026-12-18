@@ -283,7 +283,11 @@ k_tab_f3_pre:    db 'F3:',0
 k_tab_f3_none:   db 'APP',0
 k_foc_chat:      db 'FOCUS:CHAT',0
 k_foc_app:       db 'FOCUS:APP ',0
+%ifdef GPU_TARGET_POLARIS
+k_rhdr_hud:      db 'GPU HUD :: RX 580 Polaris10 (gfx803)',0
+%else
 k_rhdr_hud:      db 'GPU HUD :: nvtop (', GPU_CARD, ' ', GPU_CHIP, ')',0
+%endif
 k_rhdr_apps:     db 'APPS :: RAM-FS [1-9 / Enter]',0
 k_rhdr_app_pre:  db 'APP :: ',0
 k_rhdr_app_c:    db ' [C] ',0
@@ -366,7 +370,11 @@ k_q4_eff_low:    db 'Reasoning effort is set to low.',10,0
 k_q4_eff_high:   db 'Reasoning effort is set to high.',10,0
 k_q4_eff_xhigh:  db 'Reasoning effort is set to xhigh.',10,0
 k_agent_sys_prompt:
+%ifdef GPU_TARGET_POLARIS
+db 'You are llm.asm, a self-evolving bare-metal OS running directly on AMD RX 580 GPUs (Zero Linux).',10
+%else
 db 'You are llm.asm, a self-evolving bare-metal OS running directly on ', GPU_CARD, ' (Zero Linux).',10
+%endif
 db 'Left pane = Chat. Right pane (464x664 px) = HUD / Apps / Live C App.',10
 db 'To call a tool, output ONLY:',10
 db '<tool_call>',10
