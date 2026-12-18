@@ -98,6 +98,7 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
   - Attention past 1024 tokens: striped kernels.
 - **Several cards:** the cards the UEFI GOP did not post are posted by an AtomBIOS interpreter; each card has its own driver state and DPM (board captures stay local and opt-in).
 - **One model over several cards:** layers split by weight bytes, the hidden state hops card to card by SDMA (Qwen3.5-0.8B over two RX 580s: same text as one card).
+- **Models bigger than host RAM:** the GGUF stays a file on a SATA disk; a sector map on the ESP lets the driver read it over AHCI (Qwen3.5-9B Q8_0 over two RX 580s: 23.4 tok/s).
 - **Details:** [`PORTING_POLARIS.md`](PORTING_POLARIS.md).
 
 ### AMD RDNA 3 / CDNA (`gfx1100` / `gfx942`)
