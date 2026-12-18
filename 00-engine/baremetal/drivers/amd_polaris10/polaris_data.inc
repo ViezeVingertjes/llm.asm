@@ -247,6 +247,10 @@ k_pol_post_calls:  db ` calls=`,0
 k_pol_post_hash:   db ` hash=`,0
 k_pol_post_after:  db ` | memsize after=`,0
 k_pol_post_norom:  db ` no ATOM ROM`,0
+k_pol_post_dryfail: db ` | dry run failed: not POSTed`,0
+; device/vendor dwords POST accepts (the SKUs of pci_ids.inc), 0 ends
+pol_post_ids:      dd 0x67df1002, 0x6fdf1002, 0x67c41002, 0x67c71002, 0
+pol_post_dry_res:  dd 0
 align 8
 pol_trace_guid: dd 0x6c6c6d61
                 dw 0x736d, 0x4f53
@@ -282,6 +286,7 @@ k_pol_m4_steps: db `M4 steps 1-3 regs a-n tables A-F: `,0
 k_pol_m4_ramp: db `M4 sclk level:MHz/plane1 mV/plane2 mV`,0
 k_pol_m4_mramp: db `M4 mclk level:MHz`,0
 k_pol_m4_msgs: db `M4 SMC msgs (id:resp)`,0
+k_pol_m4_partial: db `M4 FAILED part-way: clock / voltage state unknown, this card is left out (no workload)`,0
 k_pol_m4_mismatch: db `M4 no local DPM capture matches this card (polaris_dpm_board.inc): boot clocks`,0
 k_pol_m3_oom:  db `M3 out of HAL memory`,0
 k_pol_m3_pass: db `*** M3a PASS: 5 gfx803 decode kernels match the CPU reference on Polaris ***`,0
@@ -354,6 +359,7 @@ pol_m3b_cpu:      times 16 dq 0         ; and its CPU address
 pol_m3b_ok:       dd 0
 pol_m4_bad:       dd 0
 pol_smc_dpm:      db 0
+pol_m4_opt:       db 0                  ; pol_m4_msg_opt in flight
 align 8, db 0
 pol_dpm_brd:      dq 0                  ; this card's DPM capture (M4)
 pol_q35_vram_cur: dq 0                  ; engine VRAM past the BAR (pol_q35_alloc)

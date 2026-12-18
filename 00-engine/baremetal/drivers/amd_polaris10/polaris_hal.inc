@@ -33,6 +33,8 @@ POL_M2C_BASE         equ 0x3000
 POL_M2C_GROUPS       equ 4              ; 4 x 256 threads
 
 ; ----------------------------------------------------------------------------
+; pol_hal_alloc(rdi = bytes, rsi = flags) -> rax = GPU VA (0 = out of memory)
+; ----------------------------------------------------------------------------
 ; Sizes are checked against what is left before they are rounded up, so a
 ; huge request cannot wrap to a small one.
 pol_hal_alloc:

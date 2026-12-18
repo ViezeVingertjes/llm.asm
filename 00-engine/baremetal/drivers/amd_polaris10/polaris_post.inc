@@ -4,11 +4,14 @@
 ; Board firmware runs the AMD GOP only on the boot VGA card; on any other
 ; Polaris card the GOP's DriverBinding.Start returns EFI_UNSUPPORTED (with or
 ; without a monitor), so its memory stays untrained (CONFIG_MEMSIZE = 0).
-; Before ExitBootServices the loader walks every 1002:67DF PciIo handle and,
-; for each card with CONFIG_MEMSIZE = 0, runs the VBIOS's own ASIC_Init
-; table through the AtomBIOS interpreter (polaris_atom.inc), as Linux does:
-;   1. a dry run, whose hash / op / write counts must match tools/atombios.py,
-;   2. the real run on the card's registers.
+; Before ExitBootServices the loader walks every PciIo handle of a supported
+; Polaris SKU (pci_ids.inc: 1002:67DF/6FDF/67C4/67C7) and, for each card with
+; CONFIG_MEMSIZE = 0, runs the VBIOS's own ASIC_Init table through the
+; AtomBIOS interpreter (polaris_atom.inc), as Linux does:
+;   1. a dry run (no register access; its hash / op / write counts can be
+;      checked against tools/atombios.py),
+;   2. the real run on the card's registers, only when the dry run ended
+;      cleanly (no abort, no unknown opcode or table).
 ; Each card logs one line; every step also lands in the non-volatile
 ; variable LlmPost, readable from Linux if the machine hangs.
 ; ============================================================================
@@ -99,8 +102,15 @@ pol_post_all:
     mov r14,[pol_pciio]
     mov edx,0                           ; config offset 0: device/vendor
     call .cfg32
-    cmp eax,0x67df1002
-    jne .next
+    lea rdx,[pol_post_ids]
+.sku:
+    cmp dword [rdx],0
+    je .next
+    cmp eax,[rdx]
+    je .sku_ok
+    add rdx,4
+    jmp .sku
+.sku_ok:
     mov rdi,r14
     lea rsi,[pol_post_loc]
     lea rdx,[pol_post_loc+8]
@@ -144,9 +154,15 @@ pol_post_all:
     mov al,1
     call atom_asic_init
     pol_tr 0x02
+    mov [pol_post_dry_res],eax
     pol_post_say k_pol_post_dry
     call hex
     call .counts
+    cmp dword [pol_post_dry_res],0
+    je .dry_ok
+    pol_post_say k_pol_post_dryfail    ; nothing was written: leave the card cold
+    jmp .line_end
+.dry_ok:
     ; the real thing
     mov eax,[atom_hash]
     pol_tr 0x03                         ; dry hash, real run starts

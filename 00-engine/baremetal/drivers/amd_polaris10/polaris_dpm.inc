@@ -21,6 +21,11 @@
 %define PPSMC_MSG_Voltage_Cntl_Enable   0x109
 %define PPSMC_MSG_PCIeDPM_Disable       0x13d
 %define PPSMC_MSG_SCLKDPM_SetEnabledMask 0x145
+; pol_run_m4 results
+POL_M4_SKIPPED  equ 0
+POL_M4_APPLIED  equ 1
+POL_M4_PARTIAL  equ 2
+
 %ifndef POL_M4_SCLK_CAP
 %define POL_M4_SCLK_CAP 99              ; SCLK DPM levels the ramp may use (tests)
 %endif
@@ -31,6 +36,7 @@
 %define PPSMC_MSG_API_GetSclkFrequency  0x200
 %define PPSMC_MSG_API_GetMclkFrequency  0x201
 %define PPSMC_MSG_DisableEDCController  0x317
+%define PPSMC_Result_UnknownCmd         0xFE
 %define PPSMC_MSG_EnableCac             0x053
 %define PPSMC_MSG_TDCLimitEnable        0x169
 %define PPSMC_MSG_PkgPwrLimitEnable     0x185
@@ -181,6 +187,14 @@ pol_hex_short:
     pop rbx
     ret
 
+; pol_m4_msg_opt: a message the SMC firmware may not know: its "unknown
+; command" (0xFE) is not a failure
+pol_m4_msg_opt:
+    mov byte [pol_m4_opt],1
+    call pol_m4_msg
+    mov byte [pol_m4_opt],0
+    ret
+
 ; edi = message, esi = argument -> eax = response; prints " id:resp" and
 ; counts responses other than 1 in [pol_m4_bad]
 pol_m4_msg:
@@ -199,6 +213,11 @@ pol_m4_msg:
     mov r12d,eax
     cmp eax,1
     je .ok
+    cmp byte [pol_m4_opt],0
+    je .bad
+    cmp eax,PPSMC_Result_UnknownCmd
+    je .ok
+.bad:
     inc dword [pol_m4_bad]
 .ok:
     mov al,':'
@@ -291,7 +310,9 @@ pol_m4_clocks:
     ret
 
 ; ----------------------------------------------------------------------------
-; pol_run_m4 -> eax = 1 when DPM runs at the top levels, 0 otherwise
+; pol_run_m4 -> eax = POL_M4_SKIPPED (no matching capture: nothing written,
+; boot clocks), POL_M4_APPLIED, or POL_M4_PARTIAL (a step failed after the
+; SMC was touched: the card's clock / voltage state is unknown)
 ; ----------------------------------------------------------------------------
 ; DPM board descriptor (boards/b<bus><devfn>.inc, one per card, local to the
 ; machine it was captured on: see polaris_dpm_board.inc)
@@ -500,7 +521,7 @@ pol_run_m4:
     call pol_m4_msg
     mov edi,PPSMC_MSG_DisableEDCController
     xor esi,esi
-    call pol_m4_msg
+    call pol_m4_msg_opt                 ; Polaris10 SMC images answer 0xFE
     mov edi,ixSCLK_PWRMGT_CNTL
     mov esi,SCLK_PWRMGT_OFF
     xor edx,edx
@@ -760,7 +781,6 @@ pol_run_m4:
     lea rdi,[k_pol_m4_after]
     call puts
     call pol_m4_clocks
-    mov byte [pol_smc_dpm],1            ; pol_read_pkg_w may message the SMC
     ; clock gating state (Linux on this board: ffffffe0 0001003f 0001003f
     ; 00020201 00020201 00000903)
     lea rdi,[k_pol_m4_cg]
@@ -772,15 +792,17 @@ pol_run_m4:
     PSHOW k_pol_cg_rlc,mmRLC_MEM_SLP_CNTL
     PSHOW k_pol_cg_hdp,mmHDP_MEM_POWER_LS
     call nl
-    xor eax,eax
+    mov eax,POL_M4_PARTIAL
     cmp dword [pol_m4_bad],0
-    sete al
+    jne .out
+    mov byte [pol_smc_dpm],1            ; pol_read_pkg_w may message the SMC
+    mov eax,POL_M4_APPLIED
     jmp .out
 .mismatch:
     lea rdi,[k_pol_m4_mismatch]
     call puts
     call nl
-    xor eax,eax
+    mov eax,POL_M4_SKIPPED
 .out:
     pop r15
     pop r13

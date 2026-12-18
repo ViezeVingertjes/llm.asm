@@ -393,7 +393,15 @@ pol_card_init:
     call pol_run_m2c
     test eax,eax
     jz .out
-    call pol_run_m4                     ; rated clocks (failure: stay at boot clocks)
+    call pol_run_m4                     ; rated clocks (no capture: boot clocks)
+    cmp eax,POL_M4_PARTIAL
+    jne .m4_done
+    lea rdi,[k_pol_m4_partial]
+    call puts
+    call nl
+    xor eax,eax                         ; the card stays out of the engine
+    jmp .out
+.m4_done:
     call pol_run_m3
     test eax,eax
     jz .out
