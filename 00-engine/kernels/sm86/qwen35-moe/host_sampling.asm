@@ -18,6 +18,9 @@ sample_mass:    resq 262144
 sample_ids:     resd 262144
 sample_history: resd 65536
 sample_seen:    resd 8192
+%ifdef GPU_GFX803
+sample_logit_wc: resq 1                 ; WC sysmem copy of the logits: 0 = not tried yet, -1 = no room
+%endif
 %ifndef BAREMETAL_BRIDGE
 sample_logit_sys: resq 1                ; cached sysmem logits: 0 = not tried yet, -1 = allocation failed
 %endif
@@ -242,6 +245,35 @@ sample_logits:
     mov r12,[sample_logit_sys]
     jmp .loaded
 .stage:
+%elifdef GPU_GFX803
+    ; [stage] is VRAM behind the PCIe BAR: the copy below read it at ~135 MB/s,
+    ; ~7 ms per token for Qwen4's 248320 logits. The DMA goes to the WC
+    ; system-RAM pool instead, and the streaming loads read DRAM. If the pool
+    ; has no room, fall back to [stage] (tried once).
+    mov rdi,[sample_logit_wc]
+    cmp rdi,-1
+    je .stage
+    test rdi,rdi
+    jnz .wc_dma
+    mov rdi,[vocab]
+    shl rdi,2
+    mov esi,2                           ; WC system-RAM pool
+    call gpu_alloc
+    test rax,rax
+    jnz .wc_ok
+    mov qword [sample_logit_wc],-1
+    jmp .stage
+.wc_ok:
+    mov [sample_logit_wc],rax
+    mov rdi,rax
+.wc_dma:
+    mov rsi,[logits]
+    mov rdx,[vocab]
+    shl rdx,2
+    call gpu_dma_copy
+    mov rsi,[sample_logit_wc]
+    jmp .stream
+.stage:
 %endif
     mov rdi,[stage]
     mov rsi,[logits]
@@ -252,6 +284,7 @@ sample_logits:
     ; uncached bus read (dword loads made sampling ~10x slower than decoding).
     ; Copy it once to RAM with 64-byte streaming loads, then work on the copy.
     mov rsi,[stage]
+.stream:
     lea rdi,[sample_logit_buf]
     mov rcx,[vocab]
     add rcx,15
