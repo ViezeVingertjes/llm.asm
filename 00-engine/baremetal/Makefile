@@ -56,7 +56,7 @@ TARGET_BLOBS := $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc 
 QWEN35_DEPS := $(wildcard ../kernels/gfx803/host_*.asm ../kernels/sm86/qwen35-moe/*.asm ../kernels/sm86/qwen35-moe/*.inc) \
                build/gfx803_kernels.bin build/gfx803_kernels.inc
 
-# BOOTX64.EFI: the bring-up image (test pack) without the engine
+# BOOTX64.EFI: the bring-up image (POST, DPM, test pack) without the engine
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(TARGET_BLOBS) build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(filter-out -DQWEN35_ENGINE,$(BAREMETAL_DEFINES)) $(NASMFLAGS) -f bin $< -o $@
 else
