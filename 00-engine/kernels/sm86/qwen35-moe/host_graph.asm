@@ -3272,7 +3272,7 @@ emit_fast_gemv:
     test eax,eax
     jnz .done
 %endif
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .try_q4k_gemv
     mov eax,[rbx+tensor.n]
     test eax,63
