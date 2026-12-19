@@ -509,6 +509,27 @@ launch_ex:
     lea eax,[rax*4+32]
     mov [g8_lds_ovr],eax            ; x and the 4 half-wave sums
 .sk_done:
+    ; tall-K Q8 GEMVs with few rows (64 < M <= 1024, K % 4096 == 0, batch 1,
+    ; no flags): k_gemv_q8_r2k8, two rows per group with K split 8 ways
+    cmp edi,k_gemv_q8_1w
+    jne .r2_done
+    cmp dword [grid_y],1
+    ja .r2_done
+    cmp dword [args+0x24],0
+    jne .r2_done
+    mov eax,[args+0x18]
+    cmp eax,64
+    jbe .r2_done
+    cmp eax,1024
+    ja .r2_done
+    test eax,1
+    jnz .r2_done
+    test dword [args+0x1c],4095
+    jnz .r2_done
+    shr eax,1
+    mov r12d,eax
+    mov edi,k_gemv_q8_r2k8
+.r2_done:
 %ifdef G8_SHAPES                    ; kernel id, M and K of the 1w GEMVs
     cmp edi,k_gemv_q4k_1w
     je .shp
@@ -802,6 +823,8 @@ g8_is_gemv:
     cmp eax,k_gemv_q8_1w
     je .y
     cmp eax,k_gemv_q8_sk
+    je .y
+    cmp eax,k_gemv_q8_r2k8
     je .y
     cmp eax,k_gemv_q4k_1w
     je .y

@@ -190,6 +190,15 @@ def t_q8_sk(p, m, k, nb, flags):
             dict(init=pf(y0), expect=pf(exp), arg=0x10)], tol=2e-4, lds=k * 4 + 32)
 
 
+def t_q8_r2k8(p, m, k):
+    raw, w = p.q8_rows(m, k)
+    x = p.u(k)
+    p.case(f"k_gemv_q8_r2k8 M={m} K={k}", "k_gemv_q8_r2k8", (m // 2, 1),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0x24, "I", 0)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(expect=pf(gemv_ref(w, x)), arg=0x10)], tol=2e-4)
+
+
 def t_gemv_multi(p):
     k = 1024
     ms = [25, 16, 6, 7]                 # bounds 25, 41, 47 split rows of one wave
@@ -968,6 +977,9 @@ def main():
             t_expert_gemv(p, kind, 2048)
     if "k_hc_write_norm4" in p.k:               # last: the data of the others stays as before
         t_hc2048(p)
+    if "k_gemv_q8_r2k8" in p.k:
+        t_q8_r2k8(p, 98, 8192)
+        t_q8_r2k8(p, 66, 4096)
     size = p.write(sys.argv[2])
     print(f"{sys.argv[2]}: {size} bytes, {len(p.cases)} cases")
 

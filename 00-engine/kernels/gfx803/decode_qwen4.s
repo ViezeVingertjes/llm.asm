@@ -25879,3 +25879,141 @@ k_gemv_q8_sk:
 .Lq8sk_end:
     s_endpgm
 // <<< Q8SK
+
+
+// ----------------------------------------------------------------------------
+// k_gemv_q8_r2k8: y[r] = W[r] . x for Q8_0, batch 1, no flags, for the tall-K
+// GEMVs with too few rows to fill the GPU with k_gemv_q8_1w (M = 256, K = 8192
+// in the HC read: 64 groups of 4 rows). Two rows per 256-thread group; the
+// eight 32-lane halves split K: half h takes the 256-column chunks h + 8 j.
+// Each step loads two chunks of x (once for both rows) and both rows' quants
+// and scales: 12 loads in flight. Partial sums meet in LDS, threads 0 and 1
+// store. Lane l: block l >> 2 of the chunk, quants 8 (l & 3) .. +7.
+// grid = (M / 2, 1, 1), block = 256, M even, K multiple of 4096
+// +0 w, +8 x, +0x10 y, +0x18 u32 M, +0x1c u32 K, +0x20 u32 row_stride
+// v20-35 x of the two chunks, v36-51 quants / scales, v52 v53 row sums
+// @k k_gemv_q8_r2k8 vgpr=60 sgpr=56 lds=64 block=256
+.macro Q8R_DOT q0, q1, q2, sc, x, acc
+    v_alignbyte_b32 v54, \q1, \q0, v9
+    v_alignbyte_b32 v55, \q2, \q1, v9
+    v_cvt_f32_f16 v56, \sc
+    v_bfe_i32 v58, v54, 0, 8
+    v_cvt_f32_i32 v58, v58
+    v_mul_f32 v57, v58, v[\x]
+    v_bfe_i32 v58, v54, 8, 8
+    v_cvt_f32_i32 v58, v58
+    v_mac_f32 v57, v58, v[\x+1]
+    v_bfe_i32 v58, v54, 16, 8
+    v_cvt_f32_i32 v58, v58
+    v_mac_f32 v57, v58, v[\x+2]
+    v_ashrrev_i32 v58, 24, v54
+    v_cvt_f32_i32 v58, v58
+    v_mac_f32 v57, v58, v[\x+3]
+    v_bfe_i32 v58, v55, 0, 8
+    v_cvt_f32_i32 v58, v58
+    v_mac_f32 v57, v58, v[\x+4]
+    v_bfe_i32 v58, v55, 8, 8
+    v_cvt_f32_i32 v58, v58
+    v_mac_f32 v57, v58, v[\x+5]
+    v_bfe_i32 v58, v55, 16, 8
+    v_cvt_f32_i32 v58, v58
+    v_mac_f32 v57, v58, v[\x+6]
+    v_ashrrev_i32 v58, 24, v55
+    v_cvt_f32_i32 v58, v58
+    v_mac_f32 v57, v58, v[\x+7]
+    v_mac_f32 \acc, v56, v57
+.endm
+.p2align 8
+k_gemv_q8_r2k8:
+    s_load_dwordx8 s[24:31], s[0:1], 0x0        // w x y M K
+    s_load_dword s32, s[0:1], 0x20              // row_stride
+    s_waitcnt lgkmcnt(0)
+    s_mov_b32 m0, -1
+    s_mov_b32 s4, s24
+    s_mov_b32 s5, s25
+    MKV s5, s6, s7
+    s_mov_b32 s8, s26
+    s_mov_b32 s9, s27
+    MKV s9, s10, s11
+    s_mov_b32 s12, s28
+    s_mov_b32 s13, s29
+    MKV s13, s14, s15
+    Q8_LANE_SETUP                               // v1 lane, v6 v7 v8
+    v_lshrrev_b32 v2, 5, v0                     // h
+    s_lshl_b32 s33, s2, 1                       // first row
+    s_mul_i32 s34, s33, s32
+    v_mul_u32_u24 v3, 0x110, v2                 // h * 272
+    v_add_u32 v3, vcc, s34, v3
+    v_add_u32 v11, vcc, v3, v6                  // scale offset
+    v_add_u32 v10, vcc, v3, v7                  // quant offset
+    v_and_b32 v9, 3, v10                        // the same in every chunk and row
+    v_and_b32 v10, -4, v10
+    v_lshlrev_b32 v12, 10, v2
+    v_add_u32 v12, vcc, v12, v8                 // x offset
+    s_mov_b32 s40, 0                            // chunk j, row 0
+    s_mov_b32 s41, s32                          // chunk j, row 1
+    s_movk_i32 s42, 0x880                       // chunk j + 8, row 0
+    s_add_u32 s43, s32, 0x880                   // chunk j + 8, row 1
+    s_movk_i32 s45, 0x2000                      // x of chunk j + 8
+    v_mov_b32 v52, 0
+    v_mov_b32 v53, 0
+    s_lshr_b32 s35, s31, 12                     // steps: K / 4096
+.Lq8r_k:
+    buffer_load_dwordx4 v[20:23], v12, s[8:11], 0 offen
+    buffer_load_dwordx4 v[24:27], v12, s[8:11], 0 offen offset:16
+    buffer_load_dwordx4 v[28:31], v12, s[8:11], s45 offen
+    buffer_load_dwordx4 v[32:35], v12, s[8:11], s45 offen offset:16
+    buffer_load_dwordx3 v[36:38], v10, s[4:7], s40 offen
+    buffer_load_ushort v39, v11, s[4:7], s40 offen
+    buffer_load_dwordx3 v[40:42], v10, s[4:7], s41 offen
+    buffer_load_ushort v43, v11, s[4:7], s41 offen
+    buffer_load_dwordx3 v[44:46], v10, s[4:7], s42 offen
+    buffer_load_ushort v47, v11, s[4:7], s42 offen
+    buffer_load_dwordx3 v[48:50], v10, s[4:7], s43 offen
+    buffer_load_ushort v51, v11, s[4:7], s43 offen
+    v_add_u32 v10, vcc, 0x1100, v10             // 16 chunks on
+    v_add_u32 v11, vcc, 0x1100, v11
+    v_add_u32 v12, vcc, 0x4000, v12
+    s_waitcnt vmcnt(6)
+    Q8R_DOT v36, v37, v38, v39, 20, v52
+    s_waitcnt vmcnt(4)
+    Q8R_DOT v40, v41, v42, v43, 20, v53
+    s_waitcnt vmcnt(2)
+    Q8R_DOT v44, v45, v46, v47, 28, v52
+    s_waitcnt vmcnt(0)
+    Q8R_DOT v48, v49, v50, v51, 28, v53
+    s_add_u32 s35, s35, -1
+    s_cmp_lg_u32 s35, 0
+    s_cbranch_scc1 .Lq8r_k
+    HSUM32 v52, v54
+    HSUM32 v53, v54
+    v_cmp_eq_u32 vcc, 0, v1
+    s_and_saveexec_b64 s[36:37], vcc
+    v_lshlrev_b32 v3, 2, v2
+    ds_write_b32 v3, v52
+    ds_write_b32 v3, v53 offset:32
+    s_waitcnt lgkmcnt(0)
+    s_mov_b64 exec, s[36:37]
+    s_barrier
+    v_cmp_gt_u32 vcc, 2, v0
+    s_and_b64 exec, exec, vcc
+    s_cbranch_execz .Lq8r_end
+    v_lshlrev_b32 v3, 5, v0
+    ds_read2_b32 v[20:21], v3 offset1:1
+    ds_read2_b32 v[22:23], v3 offset0:2 offset1:3
+    ds_read2_b32 v[24:25], v3 offset0:4 offset1:5
+    ds_read2_b32 v[26:27], v3 offset0:6 offset1:7
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v20, v20, v21
+    v_add_f32 v22, v22, v23
+    v_add_f32 v24, v24, v25
+    v_add_f32 v26, v26, v27
+    v_add_f32 v20, v20, v22
+    v_add_f32 v24, v24, v26
+    v_add_f32 v20, v20, v24
+    v_add_u32 v3, vcc, s33, v0
+    v_lshlrev_b32 v3, 2, v3
+    buffer_store_dword v20, v3, s[12:15], 0 offen
+.Lq8r_end:
+    s_waitcnt vmcnt(0)
+    s_endpgm
