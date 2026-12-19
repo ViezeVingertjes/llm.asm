@@ -95,10 +95,12 @@
     IQSPROD v16, v15, 3, v25, 7, 0
 .endm
 
-// x[8] of this lane -> v[18:25] (x buffer s[36:39], byte offset v3)
+// x[8] of this lane -> v[18:25] (x buffer s[36:39], byte offset v3). Every
+// wave of the grid reads the same x: without glc the vector L1 serves the
+// repeats (each dispatch's ACQUIRE_MEM drops L1, so x is never stale).
 .macro IQX8
-    buffer_load_dwordx4 v[18:21], v3, s[36:39], 0 offen glc
-    buffer_load_dwordx4 v[22:25], v3, s[36:39], 0 offen offset:16 glc
+    buffer_load_dwordx4 v[18:21], v3, s[36:39], 0 offen
+    buffer_load_dwordx4 v[22:25], v3, s[36:39], 0 offen offset:16
 .endm
 
 // IQ2_S (82-byte super-block at byte v2 of \w): \acc += this lane's 8-group
@@ -128,6 +130,45 @@
     IQDOT8
     v_mac_f32 \acc, v5, v16
 .endm
+
+// IQ2_S in two halves, so one group's loads are in flight while another
+// is computed (the expert kernels' IQ2S_GROUP waited on every group).
+// IQ2S_ADDR: v6 = v2 + g, v9 = v2 + g / 4 for the super-block at byte v2.
+.macro IQ2S_ADDR
+    v_add_u32 v6, vcc, v2, v4
+    v_add_u32 v9, vcc, v2, v44
+.endm
+// five loads of this lane's group into d, q, s, h, c (after IQ2S_ADDR)
+.macro IQ2S_LD w, d, q, s, h, c
+    buffer_load_ushort \d, v2, \w, 0 offen            // d
+    buffer_load_ubyte \q, v6, \w, 0 offen offset:2    // qs[g]
+    buffer_load_ubyte \s, v6, \w, 0 offen offset:34   // signs[g]
+    buffer_load_ubyte \h, v9, \w, 0 offen offset:66   // qh[g / 4]
+    buffer_load_ubyte \c, v9, \w, 0 offen offset:74   // scales[g / 4]
+.endm
+// \acc += the group loaded into d, q, s, h, c (vmcnt already waited);
+// IQ2S_GROUP's arithmetic. Clobbers v5, v7, v8, v10, v11, v14..v16, v26, v27.
+.macro IQ2S_CALC d, q, s, h, c, acc
+    v_bfe_u32 v10, \h, v42, 2                           // 2 * (g & 3)
+    v_lshlrev_b32 v10, 8, v10
+    v_or_b32 v7, \q, v10                                // 10-bit grid index
+    v_lshlrev_b32 v7, 3, v7
+    ds_read_b64 v[14:15], v7
+    v_bfe_u32 v11, \c, v43, 4                           // 4 * ((g >> 1) & 1)
+    v_lshlrev_b32 v11, 1, v11
+    v_or_b32 v11, 1, v11
+    v_cvt_f32_u32 v11, v11                              // 2 * sc + 1
+    v_cvt_f32_f16 v5, \d
+    v_mul_f32 v5, v5, v11
+    v_mul_f32 v5, 0x3e000000, v5                        // d * (0.5 + sc) * 0.25
+    v_mov_b32 v8, \s
+    s_waitcnt lgkmcnt(0)
+    IQDOT8
+    v_mac_f32 \acc, v5, v16
+.endm
+// The pipelined IQ2_S loops use two register sets, v48..v57 and v58..v67
+// (five per group, two groups per set); at most 12 loads are in flight
+// (gfx8 counts 15).
 
 // IQ3_XXS (98-byte super-block): sub-block s = g / 4, 8-group l = g & 3.
 // Grid table s[52:55], ksigns s[56:59].
@@ -419,6 +460,37 @@ kvalues_iq4nl:
     v_mov_b32 v39, 0
 .L\name\()_k:
     IQX8
+.ifc \group,IQ2S_GROUP
+    // row r's gate and up load while row r - 1's are computed
+    IQ2S_ADDR
+    IQ2S_LD s[32:35], v48, v49, v50, v51, v52
+    IQ2S_LD s[48:51], v53, v54, v55, v56, v57
+    v_add_u32 v2, vcc, s18, v2
+    IQ2S_ADDR
+    s_waitcnt vmcnt(0)
+    IQ2S_LD s[32:35], v58, v59, v60, v61, v62
+    IQ2S_LD s[48:51], v63, v64, v65, v66, v67
+    IQ2S_CALC v48, v49, v50, v51, v52, v31
+    IQ2S_CALC v53, v54, v55, v56, v57, v32
+    v_add_u32 v2, vcc, s18, v2
+    IQ2S_ADDR
+    s_waitcnt vmcnt(0)
+    IQ2S_LD s[32:35], v48, v49, v50, v51, v52
+    IQ2S_LD s[48:51], v53, v54, v55, v56, v57
+    IQ2S_CALC v58, v59, v60, v61, v62, v34
+    IQ2S_CALC v63, v64, v65, v66, v67, v35
+    v_add_u32 v2, vcc, s18, v2
+    IQ2S_ADDR
+    s_waitcnt vmcnt(0)
+    IQ2S_LD s[32:35], v58, v59, v60, v61, v62
+    IQ2S_LD s[48:51], v63, v64, v65, v66, v67
+    IQ2S_CALC v48, v49, v50, v51, v52, v36
+    IQ2S_CALC v53, v54, v55, v56, v57, v37
+    s_waitcnt vmcnt(0)
+    IQ2S_CALC v58, v59, v60, v61, v62, v38
+    IQ2S_CALC v63, v64, v65, v66, v67, v39
+    v_add_u32 v2, vcc, s18, v2
+.else
     \group s[32:35], v31
     \group s[48:51], v32
     v_add_u32 v2, vcc, s18, v2
@@ -431,6 +503,7 @@ kvalues_iq4nl:
     \group s[32:35], v38
     \group s[48:51], v39
     v_add_u32 v2, vcc, s18, v2
+.endif
     v_subrev_u32 v2, vcc, s28, v2
     v_add_u32 v2, vcc, 2 * \bs, v2
     v_add_u32 v3, vcc, 2048, v3
@@ -572,6 +645,27 @@ kvalues_iq4nl:
     s_mov_b32 s63, s24
 .L\name\()_k:
     IQX8
+.ifc \group,IQ2S_GROUP
+    // rows 2 and 3 load while rows 0 and 1 are computed
+    IQ2S_ADDR
+    IQ2S_LD s[32:35], v48, v49, v50, v51, v52
+    v_add_u32 v2, vcc, s18, v2
+    IQ2S_ADDR
+    IQ2S_LD s[32:35], v53, v54, v55, v56, v57
+    v_add_u32 v2, vcc, s18, v2
+    IQ2S_ADDR
+    s_waitcnt vmcnt(0)
+    IQ2S_LD s[32:35], v58, v59, v60, v61, v62
+    v_add_u32 v2, vcc, s18, v2
+    IQ2S_ADDR
+    IQ2S_LD s[32:35], v63, v64, v65, v66, v67
+    IQ2S_CALC v48, v49, v50, v51, v52, v31
+    IQ2S_CALC v53, v54, v55, v56, v57, v34
+    s_waitcnt vmcnt(0)
+    IQ2S_CALC v58, v59, v60, v61, v62, v35
+    IQ2S_CALC v63, v64, v65, v66, v67, v36
+    v_add_u32 v2, vcc, s18, v2
+.else
     \group s[32:35], v31
     v_add_u32 v2, vcc, s18, v2
     \group s[32:35], v34
@@ -580,6 +674,7 @@ kvalues_iq4nl:
     v_add_u32 v2, vcc, s18, v2
     \group s[32:35], v36
     v_add_u32 v2, vcc, s18, v2
+.endif
     v_subrev_u32 v2, vcc, s28, v2
     v_add_u32 v2, vcc, 2 * \bs, v2
     v_add_u32 v3, vcc, 2048, v3
@@ -613,7 +708,7 @@ kvalues_iq4nl:
 
 .text
 
-// @k k_moe_expert_gate_up_swiglu_iq2s vgpr=48 sgpr=72 lds=8192 block=256
+// @k k_moe_expert_gate_up_swiglu_iq2s vgpr=68 sgpr=72 lds=8192 block=256
 EXPERT_GU k_moe_expert_gate_up_swiglu_iq2s, 82, IQ2S_GROUP, iq2s_grid, 8192, IQ2S_PRE
 // @k k_moe_expert_gate_up_swiglu_iq3xxs vgpr=48 sgpr=72 lds=1152 block=256
 EXPERT_GU k_moe_expert_gate_up_swiglu_iq3xxs, 98, IQ3XXS_GROUP, iq3xxs_grid, 1024, IQ3XXS_PRE
@@ -624,7 +719,7 @@ EXPERT_DOWN k_moe_expert_down_accum_iq3s, 110, IQ3S_GROUP, iq3s_grid, 2048, IQ3S
 // the other mixes of bartowski's IQ2_M (gate / up IQ3_S, down IQ2_S, IQ4_XS)
 // @k k_moe_expert_gate_up_swiglu_iq3s vgpr=48 sgpr=72 lds=2048 block=256
 EXPERT_GU k_moe_expert_gate_up_swiglu_iq3s, 110, IQ3S_GROUP, iq3s_grid, 2048, IQ3S_PRE
-// @k k_moe_expert_down_accum_iq2s vgpr=48 sgpr=72 lds=8192 block=256
+// @k k_moe_expert_down_accum_iq2s vgpr=68 sgpr=72 lds=8192 block=256
 EXPERT_DOWN k_moe_expert_down_accum_iq2s, 82, IQ2S_GROUP, iq2s_grid, 8192, IQ2S_PRE
 // @k k_moe_expert_gate_up_swiglu_iq4xs vgpr=48 sgpr=72 lds=16 block=256
 EXPERT_GU k_moe_expert_gate_up_swiglu_iq4xs, 136, IQ4XS_GROUP, kvalues_iq4nl, 16, IQ4XS_PRE
