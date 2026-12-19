@@ -23924,6 +23924,87 @@ VEC_GATE k_shared_gate, 0
     s_barrier
 .endm
 
+// \v = sum of \v over the 256-thread group, in every thread: swizzle inside
+// each 32-lane half, then the 8 half sums through LDS [0, 32). One barrier.
+// \t clobbered, v[24:31] clobbered; full exec, m0 = -1
+.macro BSUM256F v, t
+    HSUM32 \v, \t
+    v_lshrrev_b32 \t, 5, v0
+    v_lshlrev_b32 \t, 2, \t
+    ds_write_b32 \t, \v
+    s_waitcnt lgkmcnt(0)
+    s_barrier
+    v_mov_b32 \t, 0
+    ds_read2_b32 v[24:25], \t offset1:1
+    ds_read2_b32 v[26:27], \t offset0:2 offset1:3
+    ds_read2_b32 v[28:29], \t offset0:4 offset1:5
+    ds_read2_b32 v[30:31], \t offset0:6 offset1:7
+    s_waitcnt lgkmcnt(0)
+    v_add_f32 v24, v24, v25
+    v_add_f32 v26, v26, v27
+    v_add_f32 v28, v28, v29
+    v_add_f32 v30, v30, v31
+    v_add_f32 v24, v24, v26
+    v_add_f32 v28, v28, v30
+    v_add_f32 \v, v24, v28
+.endm
+
+// The dim-2048 HC kernels: thread t holds elements 8t .. 8t+7 of a stream,
+// two dwordx4 at byte offsets 32t and 32t + 16 from the stream base.
+.macro HC8_LD a, r, lo, hi, g=
+    buffer_load_dwordx4 \lo, \a, \r, 0 offen \g
+    buffer_load_dwordx4 \hi, \a, \r, 0 offen offset:16 \g
+.endm
+
+.macro HC8_ST a, r, lo, hi
+    buffer_store_dwordx4 \lo, \a, \r, 0 offen
+    buffer_store_dwordx4 \hi, \a, \r, 0 offen offset:16
+.endm
+
+// \acc = sum of v[8:15]^2
+.macro HC8_SQ acc
+    v_mul_f32 \acc, v8, v8
+    v_mac_f32 \acc, v9, v9
+    v_mac_f32 \acc, v10, v10
+    v_mac_f32 \acc, v11, v11
+    v_mac_f32 \acc, v12, v12
+    v_mac_f32 \acc, v13, v13
+    v_mac_f32 \acc, v14, v14
+    v_mac_f32 \acc, v15, v15
+.endm
+
+// v[8:15] += v[16:23] * \g
+.macro HC8_MAC g
+    v_mac_f32 v8, v16, \g
+    v_mac_f32 v9, v17, \g
+    v_mac_f32 v10, v18, \g
+    v_mac_f32 v11, v19, \g
+    v_mac_f32 v12, v20, \g
+    v_mac_f32 v13, v21, \g
+    v_mac_f32 v14, v22, \g
+    v_mac_f32 v15, v23, \g
+.endm
+
+// v[16:23] = v[8:15] * \sc * v[16:23] (x times rsqrt times the norm weight)
+.macro HC8_NORM sc
+    v_mul_f32 v16, v16, \sc
+    v_mul_f32 v17, v17, \sc
+    v_mul_f32 v18, v18, \sc
+    v_mul_f32 v19, v19, \sc
+    v_mul_f32 v20, v20, \sc
+    v_mul_f32 v21, v21, \sc
+    v_mul_f32 v22, v22, \sc
+    v_mul_f32 v23, v23, \sc
+    v_mul_f32 v16, v8, v16
+    v_mul_f32 v17, v9, v17
+    v_mul_f32 v18, v10, v18
+    v_mul_f32 v19, v11, v19
+    v_mul_f32 v20, v12, v20
+    v_mul_f32 v21, v13, v21
+    v_mul_f32 v22, v14, v22
+    v_mul_f32 v23, v15, v23
+.endm
+
 // ----------------------------------------------------------------------------
 // k_hc_broadcast: dst[b, c, d] = src[b, d], c = 0..3
 // grid = ((dim + 255) / 256, batch, 1), block = 256
@@ -23982,6 +24063,8 @@ k_hc_norm4:
     s_mul_i32 s35, s2, s30
     s_lshl_b32 s35, s35, 2                      // w + c*dim*4
     v_lshlrev_b32 v3, 2, v0
+    s_cmpk_eq_u32 s30, 2048
+    s_cbranch_scc1 .Lq4hn_fast
     v_mov_b32 v5, 0
     v_mov_b32 v1, v0
 .Lq4hn_sq:
@@ -24023,6 +24106,81 @@ k_hc_norm4:
 .Lq4hn_end:
     s_waitcnt vmcnt(0)
     s_endpgm
+// dim == 2048: each thread holds its 8 elements, all loads in flight at once
+.Lq4hn_fast:
+    v_lshlrev_b32 v1, 5, v0
+    v_add_u32 v2, vcc, s34, v1
+    HC8_LD v2, s[4:7], v[8:11], v[12:15], glc
+    v_add_u32 v6, vcc, s35, v1
+    HC8_LD v6, s[8:11], v[16:19], v[20:23]
+    s_waitcnt vmcnt(2)
+    HC8_SQ v5
+    BSUM256F v5, v4
+    v_mul_f32 v5, s32, v5
+    v_add_f32 v5, s31, v5
+    v_rsq_f32 v5, v5
+    s_waitcnt vmcnt(0)
+    HC8_NORM v5
+    HC8_ST v2, s[12:15], v[16:19], v[20:23]
+    s_waitcnt vmcnt(0)
+    s_endpgm
+
+// ----------------------------------------------------------------------------
+// k_hc_write_norm4: the residual write of a block and the next HC norm, dim 2048
+//   R[b, c, :] += bo[b, :] * 2 * sigmoid(inj[b, c] * 0.25)
+//   y[b, c, :]  = R[b, c, :] * rsqrt(mean(R^2) + eps) * w[c, :]
+// grid = (4, batch, 1), block = 256; each group owns one stream (b, c)
+// +0 R, +8 bo, +0x10 inj ([batch, 4]), +0x18 w ([4, dim]), +0x20 y,
+// +0x28 u32 dim (2048), +0x2c f32 eps, +0x30 f32 1/dim
+// @k k_hc_write_norm4 vgpr=36 sgpr=56 lds=64 block=256
+.p2align 8
+k_hc_write_norm4:
+    s_load_dwordx8 s[24:31], s[0:1], 0x0        // R bo inj w
+    s_load_dwordx4 s[32:35], s[0:1], 0x20       // y dim eps
+    s_load_dword s36, s[0:1], 0x30
+    s_waitcnt lgkmcnt(0)
+    s_mov_b32 m0, -1
+    s_lshl_b32 s38, s3, 2
+    s_add_u32 s38, s38, s2                      // b*4 + c
+    s_lshl_b32 s39, s38, 2
+    s_add_u32 s28, s28, s39
+    s_addc_u32 s29, s29, 0
+    s_load_dword s40, s[28:29], 0x0 glc         // inj[b, c]
+    BUF s4, s5, s6, s7, s24, s25
+    BUF s8, s9, s10, s11, s26, s27
+    BUF s12, s13, s14, s15, s30, s31
+    BUF s16, s17, s18, s19, s32, s33
+    s_mul_i32 s38, s38, s34
+    s_lshl_b32 s38, s38, 2                      // (b*4 + c) * dim * 4
+    s_mul_i32 s39, s3, s34
+    s_lshl_b32 s39, s39, 2                      // b * dim * 4
+    s_mul_i32 s41, s2, s34
+    s_lshl_b32 s41, s41, 2                      // c * dim * 4
+    v_lshlrev_b32 v1, 5, v0
+    v_add_u32 v2, vcc, s38, v1
+    HC8_LD v2, s[4:7], v[8:11], v[12:15], glc
+    v_add_u32 v6, vcc, s39, v1
+    HC8_LD v6, s[8:11], v[16:19], v[20:23], glc
+    s_waitcnt lgkmcnt(0)
+    v_mov_b32 v4, s40
+    v_mul_f32 v4, 0.25, v4
+    SIGMOID v4
+    v_add_f32 v4, v4, v4
+    s_waitcnt vmcnt(0)
+    HC8_MAC v4
+    HC8_ST v2, s[4:7], v[8:11], v[12:15]
+    v_add_u32 v6, vcc, s41, v1
+    HC8_LD v6, s[12:15], v[16:19], v[20:23]
+    HC8_SQ v5
+    BSUM256F v5, v4
+    v_mul_f32 v5, s36, v5
+    v_add_f32 v5, s35, v5
+    v_rsq_f32 v5, v5
+    s_waitcnt vmcnt(0)
+    HC8_NORM v5
+    HC8_ST v2, s[16:19], v[16:19], v[20:23]
+    s_waitcnt vmcnt(0)
+    s_endpgm
 
 // ----------------------------------------------------------------------------
 // k_hc_down_silu: lo[i] = silu(lo[i] * inv_hc), i < count
@@ -24053,7 +24211,7 @@ k_hc_down_silu:
 // k_hc_gate_mean: out[b, d] = 0.25 * sum_c xn[b, c, d] * sigmoid(gr[b, c, d])
 // grid = ((dim + 255) / 256, batch, 1), block = 256
 // +0 xn, +8 gr, +0x10 out, +0x18 u32 dim
-// @k k_hc_gate_mean vgpr=12 sgpr=40 lds=0 block=256
+// @k k_hc_gate_mean vgpr=16 sgpr=40 lds=0 block=256
 .p2align 8
 k_hc_gate_mean:
     s_load_dwordx8 s[24:31], s[0:1], 0x0
@@ -24070,19 +24228,27 @@ k_hc_gate_mean:
     s_lshl_b32 s33, s32, 2                      // b*4*dim
     v_add_u32 v2, vcc, s33, v1
     v_lshlrev_b32 v2, 2, v2
-    s_lshl_b32 s34, s30, 2
-    v_mov_b32 v8, 0
-    s_mov_b32 s35, 4
-.Lq4gm_c:
-    buffer_load_dword v4, v2, s[4:7], 0 offen glc
-    buffer_load_dword v5, v2, s[8:11], 0 offen glc
+    s_lshl_b32 s34, s30, 2                      // stream stride, bytes
+    v_add_u32 v3, vcc, s34, v2
+    v_add_u32 v4, vcc, s34, v3
+    v_add_u32 v5, vcc, s34, v4
+    buffer_load_dword v8, v2, s[4:7], 0 offen glc
+    buffer_load_dword v9, v3, s[4:7], 0 offen glc
+    buffer_load_dword v10, v4, s[4:7], 0 offen glc
+    buffer_load_dword v11, v5, s[4:7], 0 offen glc
+    buffer_load_dword v12, v2, s[8:11], 0 offen glc
+    buffer_load_dword v13, v3, s[8:11], 0 offen glc
+    buffer_load_dword v14, v4, s[8:11], 0 offen glc
+    buffer_load_dword v15, v5, s[8:11], 0 offen glc
     s_waitcnt vmcnt(0)
-    SIGMOID v5
-    v_mac_f32 v8, v4, v5
-    v_add_u32 v2, vcc, s34, v2
-    s_sub_u32 s35, s35, 1
-    s_cmp_lg_u32 s35, 0
-    s_cbranch_scc1 .Lq4gm_c
+    SIGMOID v12
+    SIGMOID v13
+    SIGMOID v14
+    SIGMOID v15
+    v_mul_f32 v8, v8, v12
+    v_mac_f32 v8, v9, v13
+    v_mac_f32 v8, v10, v14
+    v_mac_f32 v8, v11, v15
     v_mul_f32 v8, 0.25, v8
     v_add_u32 v2, vcc, s32, v1
     v_lshlrev_b32 v2, 2, v2
@@ -24095,16 +24261,20 @@ k_hc_gate_mean:
 // k_hc_write: R[b, c, d] += bo[b, d] * 2 * sigmoid(inj[b, c] * 0.25)
 // grid = ((dim + 255) / 256, batch, 1), block = 256
 // +0 R, +8 bo, +0x10 inj ([batch, 4]), +0x18 u32 dim
-// @k k_hc_write vgpr=12 sgpr=40 lds=0 block=256
+// @k k_hc_write vgpr=16 sgpr=48 lds=0 block=256
 .p2align 8
 k_hc_write:
     s_load_dwordx8 s[24:31], s[0:1], 0x0
     s_waitcnt lgkmcnt(0)
+    s_lshl_b32 s35, s3, 4                       // inj + b*16
+    s_add_u32 s28, s28, s35
+    s_addc_u32 s29, s29, 0
+    s_load_dwordx4 s[36:39], s[28:29], 0x0 glc
     BUF s4, s5, s6, s7, s24, s25
     BUF s8, s9, s10, s11, s26, s27
-    BUF s12, s13, s14, s15, s28, s29
     s_lshl_b32 s32, s2, 8
     v_add_u32 v1, vcc, s32, v0
+    s_waitcnt lgkmcnt(0)
     v_cmp_gt_u32 vcc, s30, v1
     s_and_b64 exec, exec, vcc
     s_cbranch_execz .Lq4hw_end
@@ -24115,24 +24285,39 @@ k_hc_write:
     s_lshl_b32 s33, s32, 2
     v_add_u32 v2, vcc, s33, v1
     v_lshlrev_b32 v2, 2, v2                     // R[b, 0, d]
-    s_lshl_b32 s34, s30, 2
-    s_lshl_b32 s35, s3, 4                       // inj + b*16
-    s_mov_b32 s36, 0
-.Lq4hw_c:
-    v_mov_b32 v3, s35
-    buffer_load_dword v5, v3, s[12:15], 0 offen glc
-    buffer_load_dword v4, v2, s[4:7], 0 offen glc
+    s_lshl_b32 s34, s30, 2                      // stream stride, bytes
+    v_add_u32 v3, vcc, s34, v2
+    v_add_u32 v4, vcc, s34, v3
+    v_add_u32 v5, vcc, s34, v4
+    buffer_load_dword v8, v2, s[4:7], 0 offen glc
+    buffer_load_dword v9, v3, s[4:7], 0 offen glc
+    buffer_load_dword v10, v4, s[4:7], 0 offen glc
+    buffer_load_dword v11, v5, s[4:7], 0 offen glc
+    v_mov_b32 v12, s36
+    v_mov_b32 v13, s37
+    v_mov_b32 v14, s38
+    v_mov_b32 v15, s39
+    v_mul_f32 v12, 0.25, v12
+    v_mul_f32 v13, 0.25, v13
+    v_mul_f32 v14, 0.25, v14
+    v_mul_f32 v15, 0.25, v15
+    SIGMOID v12
+    SIGMOID v13
+    SIGMOID v14
+    SIGMOID v15
+    v_add_f32 v12, v12, v12
+    v_add_f32 v13, v13, v13
+    v_add_f32 v14, v14, v14
+    v_add_f32 v15, v15, v15
     s_waitcnt vmcnt(0)
-    v_mul_f32 v5, 0.25, v5
-    SIGMOID v5
-    v_add_f32 v5, v5, v5
-    v_mac_f32 v4, v6, v5
-    buffer_store_dword v4, v2, s[4:7], 0 offen
-    v_add_u32 v2, vcc, s34, v2
-    s_add_u32 s35, s35, 4
-    s_add_u32 s36, s36, 1
-    s_cmp_lt_u32 s36, 4
-    s_cbranch_scc1 .Lq4hw_c
+    v_mac_f32 v8, v6, v12
+    v_mac_f32 v9, v6, v13
+    v_mac_f32 v10, v6, v14
+    v_mac_f32 v11, v6, v15
+    buffer_store_dword v8, v2, s[4:7], 0 offen
+    buffer_store_dword v9, v3, s[4:7], 0 offen
+    buffer_store_dword v10, v4, s[4:7], 0 offen
+    buffer_store_dword v11, v5, s[4:7], 0 offen
 .Lq4hw_end:
     s_waitcnt vmcnt(0)
     s_endpgm

@@ -785,6 +785,31 @@ def t_hc(p):
            [dict(init=pf(R), expect=pf(out), arg=0x0), dict(init=pf(bo), arg=0x8), dict(init=pf(inj), arg=0x10)])
 
 
+def t_hc2048(p):
+    """The dim-2048 paths: k_hc_norm4's register path and k_hc_write_norm4."""
+    d4, nb, eps = 2048, 2, 1e-6
+
+    def norm(xs, w):
+        out = []
+        for b in range(nb):
+            for c in range(4):
+                seg = xs[(b * 4 + c) * d4:(b * 4 + c + 1) * d4]
+                r = 1.0 / math.sqrt(sum(v * v for v in seg) / d4 + eps)
+                out += [seg[i] * r * w[c * d4 + i] for i in range(d4)]
+        return out
+    x, w = p.u(nb * 4 * d4, -2, 2), p.u(4 * d4, 0.5, 1.5)
+    p.case("k_hc_norm4 d=2048", "k_hc_norm4", (4, nb), [(0x18, "I", d4), (0x1c, "f", eps), (0x20, "f", 1.0 / d4)],
+           [dict(init=pf(x), arg=0x0), dict(init=pf(w), arg=0x8), dict(expect=pf(norm(x, w)), arg=0x10)])
+    R, bo, inj = p.u(nb * 4 * d4, -2, 2), p.u(nb * d4, -2, 2), p.u(nb * 4, -4, 4)
+    w = p.u(4 * d4, 0.5, 1.5)
+    R2 = [R[(b * 4 + c) * d4 + d] + bo[b * d4 + d] * 2 * sigmoid(inj[b * 4 + c] * 0.25)
+          for b in range(nb) for c in range(4) for d in range(d4)]
+    p.case("k_hc_write_norm4", "k_hc_write_norm4", (4, nb),
+           [(0x28, "I", d4), (0x2c, "f", eps), (0x30, "f", 1.0 / d4)],
+           [dict(init=pf(R), expect=pf(R2), arg=0x0), dict(init=pf(bo), arg=0x8), dict(init=pf(inj), arg=0x10),
+            dict(init=pf(w), arg=0x18), dict(expect=pf(norm(R2, w)), arg=0x20)])
+
+
 def t_ple(p):
     dim, nb = 520, 2
     key, qry, val = p.u(nb * 4 * dim, -1, 1), p.u(nb * 4 * dim, -1, 1), p.u(nb * dim, -2, 2)
@@ -941,6 +966,8 @@ def main():
         t_expert_down(p, "iq4xs", 512, 8)
         for kind in ("iq2s", "iq3s", "iq4xs"):
             t_expert_gemv(p, kind, 2048)
+    if "k_hc_write_norm4" in p.k:               # last: the data of the others stays as before
+        t_hc2048(p)
     size = p.write(sys.argv[2])
     print(f"{sys.argv[2]}: {size} bytes, {len(p.cases)} cases")
 

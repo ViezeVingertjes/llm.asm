@@ -4818,8 +4818,12 @@ emit_one_layer:
     je .ffn
     mov rdi,[sR]
     mov rsi,[sx]
+%ifdef GPU_GFX803
+    call emit_hc_write_fusable      ; folded into the FFN read's norm
+%else
     mov rdx,[s_hc_inj]
     call emit_hc_write
+%endif
     jmp .ffn
 
 .attention:
@@ -5247,8 +5251,12 @@ emit_one_layer:
     je .ffn
     mov rdi,[sR]
     mov rsi,[sx]
+%ifdef GPU_GFX803
+    call emit_hc_write_fusable      ; folded into the FFN read's norm
+%else
     mov rdx,[s_hc_inj]
     call emit_hc_write
+%endif
 
 .ffn:
     cmp byte [is_qwen4],0

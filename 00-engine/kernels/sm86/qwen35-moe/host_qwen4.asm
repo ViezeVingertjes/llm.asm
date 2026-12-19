@@ -131,7 +131,9 @@ ple_vocab:      resq 16
 ple_prev:       resd 2              ; [oldest (t-2), newest (t-1)], init -1
 q4_inv_sqrt_dim: resd 1
 alignb 8
-; GPU buffers for Qwen4 (allocated in qwen4_alloc)
+hc_fuse_bo:     resq 1              ; gfx803: block output whose HC write the next read fuses, or 0
+; GPU buffers for Qwen4 (allocated in qwen4_alloc). sR .. s_ple_hist is one
+; block of pointers that gfx803 keeps per card (G8_NQ4, host_multi_gfx803.asm).
 sR:             resq 1              ; [CHUNK, 4*dim] f32
 sR_norm:        resq 1              ; [CHUNK, 4*dim] f32
 s_hc_lo:        resq 1              ; [CHUNK, hc_lr] f32
@@ -903,8 +905,19 @@ emit_hc_read:
     mov r15,r9                      ; mixed_out_va
 
     ; 1. sR_norm = hc_norm4(R_va, norm_t)
+%ifdef GPU_GFX803
+    mov rax,[hc_fuse_bo]
+    test rax,rax
+    jz .plain_norm
+    mov qword [hc_fuse_bo],0
+    mov rdx,rax
+    call emit_hc_write_norm4        ; the pending HC write, then the norm
+    jmp .normed
+.plain_norm:
+%endif
     mov rdx,[sR_norm]
     call emit_hc_norm4
+.normed:
 
     ; 2. s_hc_lo = sR_norm @ down_t.T  ([batch, 8192] -> [batch, 256])
     mov qword [imma_input],0
@@ -975,6 +988,43 @@ emit_hc_read:
     pop r12
     pop rbx
     ret
+
+%ifdef GPU_GFX803
+; Emit k_hc_write_norm4 (dim 2048): R += bo * 2*sigmoid(s_hc_inj/4), then
+; sR_norm = hc_norm4(R, norm_t). RDI = R_va, RSI = norm_t*, RDX = bo_va
+emit_hc_write_norm4:
+    mov [args+0x00],rdi
+    mov [args+0x08],rdx
+    ARG64_AT 0x10,[s_hc_inj]
+    mov rax,[rsi+tensor.offset]
+    add rax,[weights]
+    mov [args+0x18],rax
+    ARG64_AT 0x20,[sR_norm]
+    mov eax,[dim]
+    mov [args+0x28],eax
+    mov eax,[epsilon]
+    mov [args+0x2c],eax
+    movss xmm0,[one]
+    cvtsi2ss xmm1,qword [dim]
+    divss xmm0,xmm1
+    movss [args+0x30],xmm0
+    mov eax,[batch]
+    mov [grid_y],eax
+    mov dword [grid_z],1
+    OP_EX k_hc_write_norm4,4,256,48,1024
+    ret
+
+; The block-output HC write before an HC read: fused into that read's norm
+; on gfx803 when dim is 2048, else emitted now. RDI = R_va, RSI = bo_va
+emit_hc_write_fusable:
+    cmp qword [dim],2048
+    jne .now
+    mov [hc_fuse_bo],rsi
+    ret
+.now:
+    mov rdx,[s_hc_inj]
+    jmp emit_hc_write
+%endif
 
 ; Emit Hyper-Connection residual write: sR += blk_out * 2*sigmoid(s_hc_inj/4)
 ; RDI = R_va, RSI = blk_out_va, RDX = inj_va
