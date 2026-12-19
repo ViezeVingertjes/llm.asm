@@ -4992,6 +4992,10 @@ emit_one_layer:
 %ifdef GPU_GFX803
     cmp byte [g8_no_stripes],0      ; /stripes: vector attention at any length
     jne .fa_vector
+    ; The gfx803 stripe and merge kernels index by head only (T = 1): a 2-4
+    ; token prefill tail past STRIPE_POSITION takes the vector path.
+    cmp qword [batch],1
+    ja .fa_vector
 %endif
     cmp qword [batch],4
     ja .fa_vector

@@ -140,6 +140,8 @@ device_init:
     mov rsi,[stage]
     mov rdx,r15
     call gpu_dma_copy
+    test eax,eax                    ; SDMA timed out: the chunk never landed
+    jz fail_gpu
     add r12,r15
     add r13,r15
     sub r14,r15
