@@ -75,9 +75,11 @@ g8_max_batch: dd CHUNK                  ; prefill tokens per batched graph (/pfo
 %define G8_Q4_BATCH 32
 %endif
 g8_q4_batch: dd G8_Q4_BATCH             ; the same for Qwen4
+g8_indep: db 0                         ; next GEMV independent of the previous (launch_ex)
 g8_prof_dyn: db 0                       ; flush_graph times op by op (/profb)
 g8_no_stripes: db 0                     ; /stripes: 1 = vector attention past 1024
 section .bss
+g8_prev_kid: resd 1                    ; launch_ex: kernel of the previous op
 g8_lds_ovr: resd 1                     ; launch_ex: LDS bytes for the next dispatch (0: the table's)
 ctrl: resq 1
 qmd_pool: resq 1
@@ -659,6 +661,37 @@ launch_ex:
     sub rax,g803_ktab
     shr eax,4
     mov [g8_op_kidx+rbx*4],eax
+    ; decode: a GEMV flagged independent of the previous GEMV (no y of one
+    ; is the x or y of the other, checked on the pointers) drops the barrier
+    ; between the two: the previous op's barrier becomes a NOP, and the
+    ; barrier after this op still waits for both (CS_PARTIAL_FLUSH)
+    cmp byte [g8_indep],0
+    je .dep
+    mov byte [g8_indep],0
+    cmp qword [batch],1
+    jne .dep
+    test ebx,ebx
+    jz .dep
+    mov eax,edi
+    call g8_is_gemv
+    jne .dep
+    mov eax,[g8_prev_kid]
+    call g8_is_gemv
+    jne .dep
+    lea ecx,[rbx-1]
+    shl ecx,8
+    mov rax,[g8_karg_host+rcx+0x10]  ; previous y
+    cmp rax,[args+0x08]
+    je .dep
+    cmp rax,[args+0x10]
+    je .dep
+    mov rax,[g8_karg_host+rcx+0x08]  ; previous x
+    cmp rax,[args+0x10]
+    je .dep
+    imul ecx,ebx,G8_OP_DW*4
+    mov dword [g8_ib_host+rcx-G8_OP_DW*4+39*4],0xC0071000 ; PACKET3(NOP, 7)
+.dep:
+    mov [g8_prev_kid],edi
     ; kernarg slot
     mov r14d,ebx
     shl r14,8
@@ -763,6 +796,28 @@ g8_gemm:
     shr esi,6
     mov edi,k_gemm_q8_g8
     jmp launch_ex
+
+; ZF = 1 if kernel EAX may run beside a neighbouring GEMV (launch_ex)
+g8_is_gemv:
+    cmp eax,k_gemv_q8_1w
+    je .y
+    cmp eax,k_gemv_q8_sk
+    je .y
+    cmp eax,k_gemv_q4k_1w
+    je .y
+    cmp eax,k_gemv_q5k_1w
+    je .y
+    cmp eax,k_gemv_q6k_1w
+    je .y
+    cmp eax,k_gemv_f32_4w
+    je .y
+    cmp eax,k_gemv_q8_swiglu_1w
+    je .y
+    cmp eax,k_moe_expert_down_accum_iq2s
+    je .y
+    cmp eax,k_moe_expert_down_accum_iq4xs
+.y:
+    ret
 
 gpu_fill_launch:
     mov rax,[bm_env_ptr]

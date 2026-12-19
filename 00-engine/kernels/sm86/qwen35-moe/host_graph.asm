@@ -4334,6 +4334,9 @@ emit_one_layer:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,[r13+Z]
     mov rsi,[sx_norm]
     mov rdx,[sz]
@@ -4368,6 +4371,9 @@ emit_one_layer:
     test eax,eax
     jnz .dn_conv
 %endif
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,[r13+ALPHA]
     mov rsi,[sx_norm]
     mov rdx,[sa]
@@ -4375,6 +4381,9 @@ emit_one_layer:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,[r13+BETA]
     mov rsi,[sx_norm]
     mov rdx,[sb]
@@ -4938,6 +4947,9 @@ emit_one_layer:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,[r13+WK]
     mov rsi,[sx_norm]
     mov rdx,[sk]
@@ -4945,6 +4957,9 @@ emit_one_layer:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,[r13+WV]
     mov rsi,[sx_norm]
     mov rdx,[sv]
@@ -6556,6 +6571,9 @@ emit_one_layer:
     OP_EX k_gemv_q8_swiglu_4w,[sharedwidth],128,64,1024
     jmp .sh_down
 .sh_gu_1w:
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rsi,[sharedwidth]
     add rsi,3
     shr rsi,2

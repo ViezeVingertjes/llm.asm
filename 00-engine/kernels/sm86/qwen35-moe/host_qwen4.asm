@@ -933,6 +933,9 @@ emit_hc_read:
     ; 3. Optional s_hc_inj = sR_norm @ inj_t.T  ([batch, 8192] -> [batch, 4])
     test r14,r14
     jz .no_inj
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,r14
     mov rsi,[sR_norm]
     mov rdx,[s_hc_inj]
