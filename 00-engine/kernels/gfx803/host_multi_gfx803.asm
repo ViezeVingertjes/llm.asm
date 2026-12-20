@@ -92,6 +92,9 @@ g8_hd_pre: resd 1                       ; ops of the last segment before the hea
 g8_hd_end: resd 1                       ; .. through the head GEMV and its argmax p1
 g8_hd_cnt: resd 1                       ; ops in card 0's head pool
 g8_hd_pool: resq 1                      ; card 0's head pool
+g8_pf_fence: resq G8_MAXDEV             ; prefill pipeline: the card's unwaited submit (0: none)
+g8_pf_more: resb 1                      ; forward: more prompt chunks follow (async last flush)
+g8_pf_par: resb 1                       ; the chunk's copy of state_va / token ids / RoPE
 
 section .text
 
@@ -170,9 +173,101 @@ g8_dev_switch:
     mov rax,[dec_pool]
     mov [target_pool],rax
 .p3:
+    ; a prefill chunk still running on this card (g8_flush_async) ends first
+    mov eax,r12d
+    mov rdi,[g8_pf_fence+rax*8]
+    test rdi,rdi
+    jz .p4
+    mov qword [g8_pf_fence+rax*8],0
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_WAIT_FENCE]
+    test eax,eax
+    jz fail_gpu
+.p4:
     pop r12
     pop rbx
 .same:
+    ret
+
+; ----------------------------------------------------------------------------
+; Prefill over several cards, pipelined: a prompt chunk's last card is
+; submitted without waiting (g8_flush_async), so card 0 runs the next chunk
+; while the last card finishes this one. g8_dev_switch waits for a card's
+; outstanding chunk before anything else goes to it (the next chunk's hop).
+; Consecutive chunks use two copies of what the host writes per chunk and
+; every card reads (state_va, the token ids, the RoPE angles): g8_pf_parity.
+; ----------------------------------------------------------------------------
+%define G8_PF_STATE2    0x13000         ; ctrl: the second state_va (+0x100: ids)
+%define G8_PF_ROPE2     0x40000         ; rope_va: the second copy's offset
+
+; g8_pf_ok -> ZF clear when the pipeline is on: several cards, async submit
+g8_pf_ok:
+    cmp dword [g8_ndev],2
+    jb .no
+    mov rax,[bm_env_ptr]
+    cmp qword [rax+ENV_GPU_SUBMIT_ASYNC],0
+    je .no
+    cmp byte [g8_prof_dyn],0
+    jne .no
+    or eax,1                            ; ZF = 0
+    ret
+.no:
+    xor eax,eax                         ; ZF = 1
+    ret
+
+; g8_pf_parity(edi = 0 / 1): the host's per-chunk inputs move to that copy
+g8_pf_parity:
+    movzx eax,byte [g8_pf_par]
+    cmp eax,edi
+    je .out
+    mov [g8_pf_par],dil
+    mov rax,[ctrl]
+    add rax,0x3000
+    mov rdx,-G8_PF_ROPE2
+    test edi,edi
+    jz .st
+    add rax,G8_PF_STATE2-0x3000
+    neg rdx
+.st:
+    mov [state_va],rax
+    add rax,0x100
+    mov [token_ids_va],rax
+    add [rope_va],rdx
+    mov ecx,[g8_ndev]
+.d:
+    dec ecx
+    js .out
+    cmp ecx,[g8_cur_dev]
+    je .d
+    imul eax,ecx,G8_CTX_N*8
+    add [g8_ctx+rax+G8_CTX_ROPE*8],rdx
+    jmp .d
+.out:
+    ret
+
+; g8_flush_async: flush_graph without the wait; the fence goes to
+; g8_pf_fence of this card
+g8_flush_async:
+    mov rax,[pending]
+    test rax,rax
+    jz .done
+    mov rdi,[qmd_pool]
+    call g8_upload
+    mov esi,[pending]
+    mov [g8_run_ops],esi
+    mov qword [pending],0
+    mov rdi,[qmd_pool]
+    mov [g8_run_pool],rdi
+    add rdi,G8_IB_OFF
+    imul esi,esi,G8_OP_DW
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT_ASYNC]
+    test rax,rax
+    jz fail_gpu
+    mov ecx,[g8_cur_dev]
+    mov [g8_pf_fence+rcx*8],rax
+    inc qword [sequence]
+.done:
     ret
 
 ; g8_hop(edi = device): move [batch] rows of the hidden state from this

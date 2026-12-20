@@ -7072,9 +7072,30 @@ forward:
     cmovb edx,r12d
     sub r12d,edx
     lea rbx,[rbx+rdx*4]
+%ifndef G8_NO_PFPIPE
+    ; several cards: this chunk's last card runs on while card 0 takes the
+    ; next one (host_multi_gfx803.asm); chunks alternate their host inputs
+    push rsi
+    push rdx
+    call g8_pf_ok
+    jz .g8_pp_off
+    test r12d,r12d
+    setnz byte [g8_pf_more]
+    movzx edi,byte [g8_pf_par]
+    xor edi,1
+    call g8_pf_parity
+.g8_pp_off:
+    pop rdx
+    pop rsi
+%endif
     call forward
     test r12d,r12d
     jnz .gfx803_chunk
+%ifndef G8_NO_PFPIPE
+    mov byte [g8_pf_more],0         ; the last chunk was waited on
+    xor edi,edi
+    call g8_pf_parity
+%endif
     pop r13
     pop r12
     pop rbx
@@ -7161,7 +7182,15 @@ forward:
     add rax,[sx]
 .fwdb_hi:
     mov [head_in],rax
+%ifdef GPU_GFX803
+    cmp byte [g8_pf_more],0
+    je .fwdb_sync
+    call g8_flush_async             ; more chunks follow: no wait here
+    jmp .fwdb_flushed
+.fwdb_sync:
+%endif
     call flush_graph
+.fwdb_flushed:
     cmp byte [mtp_ready],0
     je .fwdb_ret
     jmp mtp_after_forward
