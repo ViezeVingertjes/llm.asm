@@ -7081,6 +7081,11 @@ forward:
     jz .g8_pp_off
     test r12d,r12d
     setnz byte [g8_pf_more]
+    mov [g8_pf_nids],rbx            ; the next chunk, for its PLE rows
+    mov eax,r13d
+    cmp r12d,eax
+    cmovb eax,r12d
+    mov [g8_pf_nn],eax
     movzx edi,byte [g8_pf_par]
     xor edi,1
     call g8_pf_parity
@@ -7093,6 +7098,7 @@ forward:
     jnz .gfx803_chunk
 %ifndef G8_NO_PFPIPE
     mov byte [g8_pf_more],0         ; the last chunk was waited on
+    mov dword [g8_pf_nn],0
     xor edi,edi
     call g8_pf_parity
 %endif
@@ -7104,6 +7110,13 @@ forward:
 %endif
     cmp byte [is_qwen4],0
     je .fwd_no_ple
+%ifdef GPU_GFX803
+    cmp byte [g8_pf_ple_done],0     ; read during the previous chunk
+    je .fwd_ple
+    mov byte [g8_pf_ple_done],0
+    jmp .fwd_no_ple
+.fwd_ple:
+%endif
     push rsi
     push rdx
     call qwen4_ple_stage

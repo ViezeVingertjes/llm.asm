@@ -18,7 +18,11 @@ default rel
 ; sized). The SM86 prefill kernels give run-to-run different (wrong) results when
 ; one forward call holds more than 128 rows, which corrupted the KV cache for
 ; long inputs such as the ~1K-token system prompt after /clear.
+%ifdef GPU_GFX803
+%define BM_PREFILL_STEP CHUNK   ; gfx803: forward splits it (G8_Q4_BATCH), pipelined
+%else
 %define BM_PREFILL_STEP 128
+%endif
 %define BAREMETAL_BRIDGE 1
 %include "p20_flags.inc"
 %include "nvrm_consts.inc"

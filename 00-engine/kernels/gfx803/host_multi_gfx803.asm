@@ -94,7 +94,11 @@ g8_hd_cnt: resd 1                       ; ops in card 0's head pool
 g8_hd_pool: resq 1                      ; card 0's head pool
 g8_pf_fence: resq G8_MAXDEV             ; prefill pipeline: the card's unwaited submit (0: none)
 g8_pf_more: resb 1                      ; forward: more prompt chunks follow (async last flush)
-g8_pf_par: resb 1                       ; the chunk's copy of state_va / token ids / RoPE
+g8_pf_par: resb 1                       ; the chunk's copy of state_va / token ids / RoPE / PLE
+g8_pf_ple_done: resb 1                  ; the chunk's PLE rows are in already (g8_pf_ple_next)
+alignb 8
+g8_pf_nids: resq 1                      ; the next chunk's token ids
+g8_pf_nn: resd 1                        ; and their count (0: last chunk)
 
 section .text
 
@@ -195,8 +199,12 @@ g8_dev_switch:
 ; while the last card finishes this one. g8_dev_switch waits for a card's
 ; outstanding chunk before anything else goes to it (the next chunk's hop).
 ; Consecutive chunks use two copies of what the host writes per chunk and
-; every card reads (state_va, the token ids, the RoPE angles): g8_pf_parity.
+; every card reads (state_va, the token ids, the RoPE angles, Qwen4's PLE
+; rows): g8_pf_parity. Card 0's part is submitted without waiting too, and
+; the host reads the next chunk's PLE rows from the disk meanwhile
+; (g8_boundary, g8_pf_ple_next).
 ; ----------------------------------------------------------------------------
+%define G8_CTX_PLE      (G8_CTX_Q + G8_NACT + 5)    ; s_ple_emb in a card's context
 %define G8_PF_STATE2    0x13000         ; ctrl: the second state_va (+0x100: ids)
 %define G8_PF_ROPE2     0x40000         ; rope_va: the second copy's offset
 
@@ -236,12 +244,57 @@ g8_pf_parity:
     mov ecx,[g8_ndev]
 .d:
     dec ecx
-    js .out
+    js .ple
     cmp ecx,[g8_cur_dev]
     je .d
     imul eax,ecx,G8_CTX_N*8
     add [g8_ctx+rax+G8_CTX_ROPE*8],rdx
     jmp .d
+.ple:
+    ; Qwen4: s_ple_emb [CHUNK, dim] of the PLE card, its second half
+    cmp byte [is_qwen4],0
+    je .out
+    call g8_pf_ple_half
+    test edi,edi
+    jnz .ple_up
+    neg rax
+.ple_up:
+    movzx ecx,byte [g8_layer_dev+1]
+    cmp ecx,[g8_cur_dev]
+    jne .ple_ctx
+    add [s_ple_emb],rax
+    ret
+.ple_ctx:
+    imul ecx,ecx,G8_CTX_N*8
+    add [g8_ctx+rcx+G8_CTX_PLE*8],rax
+.out:
+    ret
+
+; -> rax: the offset of s_ple_emb's second copy (half of its CHUNK rows)
+g8_pf_ple_half:
+    mov rax,[dim]
+    imul rax,rax,CHUNK*2
+    ret
+
+; g8_pf_ple_next: at the PLE card's boundary, while that card runs this
+; chunk: the next chunk's PLE rows into the other copy of s_ple_emb
+g8_pf_ple_next:
+    mov edx,[g8_pf_nn]
+    test edx,edx
+    jz .out
+    mov dword [g8_pf_nn],0
+    call g8_pf_ple_half
+    cmp byte [g8_pf_par],0
+    je .up
+    neg rax
+.up:
+    push rax
+    add [s_ple_emb],rax
+    mov rsi,[g8_pf_nids]
+    call qwen4_ple_stage
+    pop rax
+    sub [s_ple_emb],rax
+    mov byte [g8_pf_ple_done],1
 .out:
     ret
 
@@ -520,7 +573,32 @@ g8_boundary:
     mov rax,[target_pool]
     cmp rax,[dec_pool]
     je .bake
+%ifndef G8_NO_PFPIPE
+    ; a prompt chunk with more to come, leaving the PLE card: submit, read
+    ; the next chunk's PLE rows meanwhile, then wait
+    cmp dword [g8_pf_nn],0
+    je .sync
+    cmp byte [is_qwen4],0
+    je .sync
+    movzx eax,byte [g8_layer_dev+1]
+    cmp eax,[g8_cur_dev]
+    jne .sync
+    call g8_flush_async
+    call g8_pf_ple_next
+    mov eax,[g8_cur_dev]
+    mov rdi,[g8_pf_fence+rax*8]
+    mov qword [g8_pf_fence+rax*8],0
+    test rdi,rdi
+    jz .hop
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_WAIT_FENCE]
+    test eax,eax
+    jz fail_gpu
+    jmp .hop
+.sync:
+%endif
     call flush_graph
+.hop:
     mov edi,r12d
     call g8_hop
     pop r12
