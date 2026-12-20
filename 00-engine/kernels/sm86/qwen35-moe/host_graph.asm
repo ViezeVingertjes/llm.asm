@@ -6698,13 +6698,30 @@ emit_project_head:
     mov ecx,1
     call emit_rmsnorm
 .ph_lm:
+%ifdef G8_LMSPLIT
+    mov rax,[pending]
+    mov [g8_hd_pre],eax
+%endif
     mov rdi,[lm_head]
     mov rsi,[snorm]
     mov rdx,[logits]
     xor ecx,ecx
     xor r8d,r8d
     xor r9d,r9d
+%ifdef G8_LMSPLIT
+    ; [lm_head] has the head's card's rows only: a dynamic graph gets the
+    ; rest from card 0 here (host_multi_gfx803.asm)
+    call emit_fast_gemv
+    cmp dword [g8_lm_mh],0
+    je .ph_ret
+    mov rax,[target_pool]
+    cmp rax,[qmd_pool]
+    je g8_head_dyn
+.ph_ret:
+    ret
+%else
     jmp emit_fast_gemv
+%endif
 
 %ifdef SASS_SM120
 ; Greedy head: final norm + LM head + argmax (RDI = head input, as emit_project_head).
@@ -6802,6 +6819,66 @@ emit_argmax_from:
     OP_EX k_argmax_fast_p2,1,128,32,1024
     ret
 
+%ifdef G8_LMSPLIT
+; Decode graph with the LM head split over two cards (run_decode_pool,
+; g8_head_split): the head's card's rows (emit_project_head) get a
+; k_argmax_fast_p1 into ctrl + G8_LMS_WIN, no p2: the host picks the winner.
+g8_emit_split:
+    mov rsi,[logits]
+    mov rdi,[ctrl]
+    add rdi,G8_LMS_WIN
+    mov edx,[g8_lm_mh]
+    call g8_emit_p1
+    mov eax,[pending]
+    mov [g8_hd_end],eax
+    ret
+
+; after bake_decode_pool: card 0's head pool gets rows g8_lm_mh.. and
+; their p1
+g8_bake_split:
+    cmp dword [g8_hd_end],0
+    je .out
+    push r12
+    mov r12d,[g8_cur_dev]
+    xor edi,edi
+    call g8_dev_switch
+    mov rax,[g8_hd_pool]
+    mov [target_pool],rax
+    mov qword [pending],0
+    lea rdi,[g8_lm_half]
+    mov rsi,[snorm]
+    mov rdx,[logits]
+    xor ecx,ecx
+    xor r8d,r8d
+    xor r9d,r9d
+    call emit_fast_gemv
+    mov rsi,[logits]
+    mov rdi,[ctrl]
+    add rdi,G8_LMS_WIN+128*8
+    mov edx,[g8_lm_half+tensor.n]
+    call g8_emit_p1
+    mov rdi,[g8_hd_pool]
+    call g8_upload
+    mov eax,[pending]
+    mov [g8_hd_cnt],eax
+    mov qword [pending],0
+    mov edi,r12d
+    call g8_dev_switch
+    pop r12
+.out:
+    ret
+
+; k_argmax_fast_p1 over RSI (EDX floats) -> 128 winners at RDI
+g8_emit_p1:
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov [args+0x00],rsi
+    mov [args+0x08],rdi
+    mov [args+0x10],edx
+    OP_EX k_argmax_fast_p1,128,256,32,1024
+    ret
+%endif
+
 ; Build a reusable single-submit graph for the current attention geometry.
 build_decode_graph:
 %ifdef GPU_GFX803
@@ -6826,9 +6903,23 @@ build_decode_graph:
     call emit_head_argmax
 %else
     call emit_project_head
+%ifdef G8_LMSPLIT
+    mov dword [g8_hd_end],0
+    cmp dword [g8_lm_mh],0
+    je .bdg_whole
+    call g8_emit_split              ; the argmax: winners of both cards
+    jmp .bdg_bake
+.bdg_whole:
+%endif
     call emit_argmax
+%ifdef G8_LMSPLIT
+.bdg_bake:
+%endif
 %endif
     call bake_decode_pool
+%ifdef G8_LMSPLIT
+    call g8_bake_split
+%endif
     cmp byte [mtp_ready],0
     je .bdg_done
     call build_mtp_graphs

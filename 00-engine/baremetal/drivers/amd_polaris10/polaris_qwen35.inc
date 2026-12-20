@@ -220,6 +220,17 @@ pol_q35_wait:
     mov eax,1                           ; submits are synchronous
     ret
 
+; pol_q35_submit_async(rdi = IB VA, esi = dwords) -> rax = fence value of the
+; selected card, 0 error (ENV_GPU_SUBMIT_ASYNC); pol_q35_wait_fence(rdi =
+; fence) -> eax 1 reached / 0 timeout, on the selected card (ENV_GPU_WAIT_FENCE)
+pol_q35_submit_async:
+    jmp pol_hal_submit
+pol_q35_wait_fence:
+    mov rsi,rdi
+    mov rdi,[pol_work_cpu]
+    add rdi,POL_W_HAL_FENCE
+    jmp pol_hal_wait_u64
+
 ; pol_q35_select(edi = engine device 0..ndev-1): later alloc, DMA and submit
 ; calls go to that card
 pol_q35_select:
@@ -426,6 +437,10 @@ pol_run_qwen35:
     mov [rbx+264],rcx                   ; ENV_DISK_BUF
     lea rax,[pol_q35_free]
     mov [rbx+272],rax                   ; ENV_VRAM_FREE_DEV
+    lea rax,[pol_q35_submit_async]
+    mov [rbx+296],rax                   ; ENV_GPU_SUBMIT_ASYNC
+    lea rax,[pol_q35_wait_fence]
+    mov [rbx+304],rax                   ; ENV_GPU_WAIT_FENCE
     lea rdi,[k_pol_q35_go]
     call puts
     call nl

@@ -36,6 +36,9 @@
 %define ENV_VRAM_FREE_DEV 272     ; free VRAM per engine device (qwords), 0: ENV_VRAM_FREE
 %define ENV_PLE_READ_MULTI 288   ; 16 PLE rows at once (NCQ), 0: one at a time
 %define ENV_PLE_READ      280     ; PLE row reader (rdi buf, rsi file offset, rdx bytes), 0: in RAM
+%define ENV_GPU_SUBMIT_ASYNC 296  ; (rdi IB VA, esi dwords) -> rax fence on the selected card, 0: none
+%define ENV_GPU_WAIT_FENCE 304    ; (rdi fence) -> eax 1 / 0 timeout, selected card
+%define G8_LMS_WIN       0x80000   ; ctrl: the head halves' 128 argmax winners each
 G8_TL_MAX equ 64*40 + 16
 %define G8_L_QKV 16                ; host_graph.asm FIELD QKV (checked there)
 G8_CTX_RESERVE equ (260+350)<<20   ; per card past its weights: activations, DeltaNet state, slack
@@ -64,6 +67,8 @@ align 8, db 0
 g8_alloc_req: dq 0,0                ; last alloc_checked request (diagnostics)
 g8_lm_rec: times tensor_size db 0    ; lm_head when tied: the last card's copy of the embedding
 g8_cur_dev: dd 0
+g8_lm_half: times tensor_size db 0   ; G8_LMSPLIT: lm_head rows g8_lm_mh.. on card 0
+g8_lm_lo: times tensor_size db 0     ; and rows 0 .. g8_lm_mh - 1 on the head's card ([lm_head])
 
 section .bss
 g8_layer_dev: resb 64
@@ -82,6 +87,11 @@ g8_seg_cnt: resd G8_MAXDEV
 g8_last_dev: resd 1                     ; card of the last segment (+ head)
 g8_run_ops: resd 1
 g8_run_pool: resq 1
+g8_lm_mh: resd 1                        ; G8_LMSPLIT: rows of the head's card (0: no split)
+g8_hd_pre: resd 1                       ; ops of the last segment before the head GEMV
+g8_hd_end: resd 1                       ; .. through the head GEMV and its argmax p1
+g8_hd_cnt: resd 1                       ; ops in card 0's head pool
+g8_hd_pool: resq 1                      ; card 0's head pool
 
 section .text
 
@@ -197,6 +207,200 @@ g8_hop:
     pop r13
     pop r12
     ret
+
+%ifdef G8_LMSPLIT
+; ----------------------------------------------------------------------------
+; The LM head over two cards (G8_LMSPLIT): the last card holds rows
+; 0 .. g8_lm_mh - 1 ([lm_head] = g8_lm_lo), card 0 the rest (g8_lm_half).
+; ----------------------------------------------------------------------------
+
+; g8_lms_setup (g8_plan, several cards, before the layers are placed): split
+; the head when the driver can submit without waiting -> rax = bytes card 0
+; holds besides its layers (embedding + its head rows), rdx = the last
+; card's head rows; 0, 0 without the split
+g8_lms_setup:
+    xor eax,eax
+    xor edx,edx
+    cmp dword [g8_ndev],2
+    jb .out
+    mov rcx,[bm_env_ptr]
+    cmp qword [rcx+ENV_GPU_SUBMIT_ASYNC],0
+    je .out
+    mov rsi,[lm_head]
+    mov ecx,[rsi+tensor.n]
+    cmp ecx,65536
+    jb .out
+    shr ecx,1
+    and ecx,-4
+    mov [g8_lm_mh],ecx
+    push rsi
+    lea rdi,[g8_lm_half]
+    mov ecx,tensor_size
+    rep movsb
+    pop rsi
+    lea rdi,[g8_lm_lo]
+    mov ecx,tensor_size
+    rep movsb
+    mov ecx,[g8_lm_mh]
+    mov [g8_lm_lo+tensor.n],ecx
+    mov rax,[g8_lm_lo+tensor.row]
+    imul rax,rcx
+    mov [g8_lm_lo+tensor.bytes],rax
+    sub [g8_lm_half+tensor.n],ecx
+    add [g8_lm_half+tensor.offset],rax
+    mov eax,[g8_lm_half+tensor.n]
+    imul rax,[g8_lm_half+tensor.row]
+    mov [g8_lm_half+tensor.bytes],rax
+    lea rcx,[g8_lm_lo]
+    mov [lm_head],rcx
+    mov rdx,[g8_lm_lo+tensor.bytes]
+    mov rcx,[embed]
+    add rax,[rcx+tensor.bytes]
+.out:
+    ret
+
+; snorm (the head input) of the head's card -> card 0's, and switch to
+; card 0; r12d = the head's card on return
+g8_lms_to0:
+    mov r12d,[g8_cur_dev]
+    mov rdi,[g8_bounce]
+    mov rsi,[snorm]
+    mov rdx,[dim]
+    shl rdx,2
+    call g8_dma
+    xor edi,edi
+    call g8_dev_switch
+    mov rdi,[snorm]
+    mov rsi,[g8_bounce]
+    mov rdx,[dim]
+    shl rdx,2
+    jmp g8_dma
+
+; card 0's logits (rows g8_lm_mh..) -> the head's card's logits from row
+; g8_lm_mh, from card 0; ends on card r12d
+g8_lms_from0:
+    mov rdi,[g8_bounce]
+    mov rsi,[logits]
+    mov edx,[g8_lm_half+tensor.n]
+    shl rdx,2
+    call g8_dma
+    mov edi,r12d
+    call g8_dev_switch
+    mov eax,[g8_lm_mh]
+    mov rdi,[logits]
+    lea rdi,[rdi+rax*4]
+    mov rsi,[g8_bounce]
+    mov edx,[g8_lm_half+tensor.n]
+    shl rdx,2
+    jmp g8_dma
+
+; g8_head_dyn (emit_project_head on a dynamic graph): the norm and rows
+; 0 .. g8_lm_mh - 1 are emitted on the head's card; run them, run card 0's
+; rows, and bring those logits back: [logits] then holds the whole vocabulary
+g8_head_dyn:
+    push r12
+    call flush_graph
+    call g8_lms_to0
+    lea rdi,[g8_lm_half]
+    mov rsi,[snorm]
+    mov rdx,[logits]
+    xor ecx,ecx
+    xor r8d,r8d
+    xor r9d,r9d
+    call emit_fast_gemv
+    call flush_graph
+    call g8_lms_from0
+    pop r12
+    ret
+
+; g8_head_split (run_decode_pool, decode graph with the head): the head's
+; card has run its ops before the head GEMV. snorm goes to card 0, both
+; cards run their rows of the head and a k_argmax_fast_p1 into ctrl +
+; G8_LMS_WIN (128 winners each, card 0's ids from g8_lm_mh), submitted
+; together and waited on together; the best winner (highest value, lowest
+; id) becomes the token at [state_va + 12], as k_argmax_fast_p2 stores it.
+; Sampling (temperature > 0) also gets card 0's logits back.
+g8_head_split:
+    push rbx
+    push r12
+    push r13
+    call g8_lms_to0
+    mov rdi,[g8_hd_pool]
+    add rdi,G8_IB_OFF
+    mov esi,[g8_hd_cnt]
+    imul esi,esi,G8_OP_DW
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT_ASYNC]
+    test rax,rax
+    jz fail_gpu
+    mov r13,rax
+    mov edi,r12d
+    call g8_dev_switch
+    mov eax,[g8_hd_pre]
+    imul eax,eax,G8_OP_DW*4
+    mov rdi,[dec_pool]
+    add rdi,G8_IB_OFF
+    add rdi,rax
+    mov esi,[g8_hd_end]
+    sub esi,[g8_hd_pre]
+    imul esi,esi,G8_OP_DW
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT_ASYNC]
+    test rax,rax
+    jz fail_gpu
+    mov rdi,rax
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_WAIT_FENCE]
+    test eax,eax
+    jz fail_gpu
+    xor edi,edi
+    call g8_dev_switch
+    mov rdi,r13
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_WAIT_FENCE]
+    test eax,eax
+    jz fail_gpu
+    test dword [temperature],0x7fffffff
+    jz .greedy
+    call g8_lms_from0
+    jmp .pick
+.greedy:
+    mov edi,r12d
+    call g8_dev_switch
+.pick:
+    mov rsi,[ctrl]
+    add rsi,G8_LMS_WIN
+    mov r8d,-1                          ; best id
+    mov eax,0xff800000
+    movd xmm0,eax                       ; best value: -inf
+    xor ecx,ecx
+.w:
+    movss xmm1,[rsi+rcx*8]
+    mov edx,[rsi+rcx*8+4]
+    cmp ecx,128
+    jb .w_id
+    add edx,[g8_lm_mh]
+.w_id:
+    ucomiss xmm1,xmm0
+    jp .w_next                          ; NaN
+    ja .w_take
+    jne .w_next
+    cmp edx,r8d
+    jae .w_next
+.w_take:
+    movaps xmm0,xmm1
+    mov r8d,edx
+.w_next:
+    inc ecx
+    cmp ecx,256
+    jb .w
+    mov rax,[state_va]
+    mov [rax+12],r8d
+    pop r13
+    pop r12
+    pop rbx
+    ret
+%endif
 
 ; gpu_dma_copy, fatal if it fails
 g8_dma:
@@ -427,6 +631,14 @@ g8_plan:
     inc r12
 .assign:
     xor r13d,r13d
+%ifdef G8_LMSPLIT
+    ; with the head split, balance whole cards: card 0's embedding and head
+    ; rows count before layer 0, the last card's head rows after the last
+    call g8_lms_setup
+    add r12,rax
+    add r12,rdx
+    mov r13,rax
+%endif
     xor ebx,ebx
 .as:
     cmp rbx,[nlayer]
@@ -485,6 +697,14 @@ g8_plan:
     dec edi
     mov rsi,[lm_head]
     call g8_tl_add
+%ifdef G8_LMSPLIT
+    cmp dword [g8_lm_mh],0
+    je .lms_done
+    xor edi,edi                         ; rows g8_lm_mh.. of the head on card 0
+    lea rsi,[g8_lm_half]
+    call g8_tl_add
+.lms_done:
+%endif
     cmp byte [is_qwen4],0
     je .q4_done
     ; Qwen4 globals: the output Hyper-Connection on the head's card, the

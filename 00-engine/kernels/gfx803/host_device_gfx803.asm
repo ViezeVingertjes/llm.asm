@@ -23,6 +23,11 @@ extern k_gemv_q8_1w_bt,k_gemv_q8_swiglu_1w_bt,k_gemm_q8_g8
 %define G8_POOL_BYTES   (G8_IB_OFF + G8_MAXOPS * G8_OP_DW * 4)
 %define G8_LAUNCH_THREADS_X 27          ; polaris_hal.inc POL_LAUNCH_*
 %define G8_LAUNCH_GRID_X    35
+; With two or more cards the LM head is split between the last card and card 0
+; (host_multi_gfx803.asm); -DG8_NO_LMSPLIT keeps it whole on the last card
+%ifndef G8_NO_LMSPLIT
+%define G8_LMSPLIT
+%endif
 
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
@@ -151,6 +156,17 @@ device_init:
     mov esi,2|8|16
     call alloc_checked
     mov [dec_pool],rax
+%ifdef G8_LMSPLIT
+    test ebx,ebx
+    jnz .no_hd
+    cmp dword [g8_lm_mh],0
+    je .no_hd
+    mov edi,G8_POOL_BYTES
+    mov esi,2|8|16
+    call alloc_checked
+    mov [g8_hd_pool],rax                ; card 0's half of the LM head
+.no_hd:
+%endif
     mov edi,sass_end
     sub edi,sass_begin
     add edi,4096
@@ -1015,6 +1031,21 @@ run_decode_pool:
 .last:
     mov edi,[g8_last_dev]
     call .enter
+%ifdef G8_LMSPLIT
+    ; the LM head on both cards (host_multi_gfx803.asm)
+    test r12d,r12d
+    jz .whole
+    cmp dword [g8_hd_end],0
+    je .whole
+    mov rdi,[dec_pool]
+    mov esi,[g8_hd_pre]
+    call g8_run
+    call g8_head_split
+    pop rbx
+    pop r12
+    ret
+.whole:
+%endif
     mov esi,[dec_fwd_cnt]
     test r12d,r12d
     jz .go
