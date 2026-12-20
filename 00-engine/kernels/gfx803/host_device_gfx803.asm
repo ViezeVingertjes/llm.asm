@@ -594,6 +594,27 @@ launch_ex:
     pop rdi
 .shp_done:
 %endif
+%ifndef G8_NO_K4S
+    ; Q4_K / Q5_K GEMVs with K % 512 == 0: k_gemv_q4k_s / k_gemv_q5k_s
+    ; (tools/gen_kqs.py: one row per half-wave, x straight from memory,
+    ; 4 rows per group): the decode Q4_K GEMVs ~10% faster than 1w
+    mov eax,k_gemv_q4k_s
+    cmp edi,k_gemv_q4k_1w
+    je .k4s
+    mov eax,k_gemv_q5k_s
+    cmp edi,k_gemv_q5k_1w
+    jne .k4s_done
+.k4s:
+    test dword [args+0x1c],511
+    jnz .k4s_done
+    mov edi,eax
+    mov eax,[args+0x18]
+    add eax,3
+    shr eax,2
+    mov r12d,eax
+    jmp .kq_done
+.k4s_done:
+%endif
     ; the K-quant 1w GEMVs (tools/gen_k45w.py)
     cmp edi,k_gemv_q4k_1w
     je .kq16
@@ -843,6 +864,10 @@ g8_is_gemv:
     cmp eax,k_gemv_q8_r2k8
     je .y
     cmp eax,k_gemv_q4k_1w
+    je .y
+    cmp eax,k_gemv_q4k_s
+    je .y
+    cmp eax,k_gemv_q5k_s
     je .y
     cmp eax,k_gemv_q5k_1w
     je .y

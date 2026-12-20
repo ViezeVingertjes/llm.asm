@@ -199,6 +199,22 @@ def t_q8_r2k8(p, m, k):
             dict(expect=pf(gemv_ref(w, x)), arg=0x10)], tol=2e-4)
 
 
+def t_kq_s(p, kind, m, k, nb, flags):
+    """k_gemv_<kind>_s: grid y = tokens"""
+    raw, w = kq_rows(p, kind, m, k)
+    x, y0, sc = p.u(nb * k), p.u(nb * m), p.u(nb, -3, 3)
+    exp = []
+    for b in range(nb):
+        dots = gemv_ref(w, x[b * k:(b + 1) * k])
+        exp += [dots[r] * (sigmoid(sc[b]) if flags & 2 else 1.0) +
+                (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
+    name = f"k_gemv_{kind}_s"
+    p.case(f"{name} M={m} K={k} T={nb} f={flags}", name, ((m + 3) // 4, nb),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(init=pf(y0), expect=pf(exp), arg=0x10), dict(init=pf(sc), arg=0x30)], tol=2e-4)
+
+
 def t_gemv_multi(p):
     k = 1024
     ms = [25, 16, 6, 7]                 # bounds 25, 41, 47 split rows of one wave
@@ -977,6 +993,11 @@ def main():
             t_expert_gemv(p, kind, 2048)
     if "k_hc_write_norm4" in p.k:               # last: the data of the others stays as before
         t_hc2048(p)
+    if "k_gemv_q4k_s" in p.k:
+        t_kq_s(p, "q4k", 37, 1024, 2, 3)
+        t_kq_s(p, "q4k", 70, 2048, 1, 0)
+        t_kq_s(p, "q5k", 9, 4096, 1, 1)
+        t_kq_s(p, "q5k", 38, 512, 2, 3)
     if "k_gemv_q8_r2k8" in p.k:
         t_q8_r2k8(p, 98, 8192)
         t_q8_r2k8(p, 66, 4096)
