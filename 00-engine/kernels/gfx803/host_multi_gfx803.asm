@@ -204,7 +204,8 @@ g8_dev_switch:
 ; the host reads the next chunk's PLE rows from the disk meanwhile
 ; (g8_boundary, g8_pf_ple_next).
 ; Off unless -DG8_PFPIPE: with both cards busy at their top clocks long
-; prompts hang a card or give NaN logits (PORTING_POLARIS.md).
+; prompts hang a card or give NaN logits; clean at 1257 MHz
+; (-DPOL_M4_SCLK_CAP=6, PORTING_POLARIS.md).
 ; ----------------------------------------------------------------------------
 %define G8_CTX_PLE      (G8_CTX_Q + G8_NACT + 5)    ; s_ple_emb in a card's context
 %define G8_PF_STATE2    0x13000         ; ctrl: the second state_va (+0x100: ids)
