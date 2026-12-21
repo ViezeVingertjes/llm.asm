@@ -6,7 +6,7 @@ On GA10x the loader discovers PCI BARs, boots signed R610 GSP-RM through FWSEC a
 
 ## HTTP boundary
 
-The polled TCP stack allocates 24 KiB of receive storage per connection. The HTTP handler validates the Host against the current IPv4 address and port, bounds the decimal body length by the remaining bytes in that slot, and checks bearer credentials before dispatching inference. `/health` exposes a liveness bit. The boot token comes from two successful 64-bit RDRAND samples and is printed on the local console. A failed entropy check leaves the protected routes closed.
+The polled TCP stack allocates 96 KiB of receive storage per connection. The HTTP handler validates the Host against the current IPv4 address and port, bounds the decimal body length by the remaining bytes in that slot, and checks bearer credentials before dispatching inference. `/health` exposes a liveness bit. The boot token comes from two successful 64-bit RDRAND samples and is printed on the local console. A failed entropy check leaves the protected routes closed.
 
 Authenticated HTTP turns use tools only after the operator enables `/httptools on` locally, with local tools enabled and no caller-supplied system message. Remote permission clears on reset. The built-in credential-entry page is immutable. Writable RAM-FS pages and the editable UI preview receive a restrictive sandbox CSP. [Route and console policy](../../SECURITY.md)
 

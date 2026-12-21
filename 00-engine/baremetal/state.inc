@@ -472,7 +472,7 @@ app_code_pool:      resb 16 * 32768
 reserve_align 4096
 app_data_pool:      resb 16 * 32768
 reserve_align 4096
-agent_tok_ids:      resd 16384
+agent_tok_ids:      resd 65536          ; AGENT_TOK_CAP
 reserve_align 4096
 agent_tc_buf:       resb 32768
 reserve_align 4096

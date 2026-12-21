@@ -5,8 +5,8 @@
  * guard page: any read past the received bytes faults hard (the only reliable oracle for
  * NASM, which ASan cannot instrument). */
 #include "fuzz_guard.h"
-#define RX_CAP        24576      /* TCP_RX_BUF_CAP, a whole number of pages */
-#define MSG_TEXT_CAP  16384      /* HTTP_MSG_TEXT_CAP */
+#define RX_CAP        98304      /* TCP_RX_BUF_CAP, a whole number of pages */
+#define MSG_TEXT_CAP  65536      /* HTTP_MSG_TEXT_CAP */
 #define MAX_MSGS      64         /* HTTP_MAX_MSGS   */
 
 extern void http_fuzz_init(void);

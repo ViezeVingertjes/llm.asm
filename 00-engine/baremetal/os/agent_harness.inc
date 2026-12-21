@@ -9,7 +9,7 @@
 ; ============================================================================
 
 %define AGENT_MAX_TOOL_STEPS    10
-%define AGENT_TOK_CAP           16384   ; 16384 * 4 = 64 KiB token buffer
+%define AGENT_TOK_CAP           65536   ; 65536 * 4 = 256 KiB token buffer (a 64 KiB prompt)
 %define AGENT_TC_BUF_CAP        32768   ; 32 KiB raw <tool_call> payload
 %define AGENT_RESP_CAP          16384   ; 16 KiB tool JSON response
 %define AGENT_CODE_CAP          16384   ; 16 KiB decoded code/html argument

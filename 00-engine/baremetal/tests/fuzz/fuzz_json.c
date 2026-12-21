@@ -4,8 +4,8 @@
  * faults. Over-writes into the parse buffers are caught by the parser's documented output
  * invariants (msg_count, max_tokens, msg_text cursor). */
 #include "fuzz_guard.h"
-#define RX_CAP        24576
-#define MSG_TEXT_CAP  16384
+#define RX_CAP        98304
+#define MSG_TEXT_CAP  65536
 #define MAX_MSGS      64
 #define TOKEN "0123456789abcdef0123456789abcdef"
 

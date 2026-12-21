@@ -1,7 +1,7 @@
 ; ============================================================================
 ; net/tcp.inc - Pure x86-64 NASM Bare-Metal TCPv4 Server (Port 8080)
 ;
-; 8 concurrent connection slots, 24 KiB per-slot RX reassembly buffer,
+; 8 concurrent connection slots, 96 KiB per-slot RX reassembly buffer,
 ; 16 KiB per-slot sliding-window TX retransmit buffer (no Delayed-ACK stalls!),
 ; MSS 1460 option on SYN-ACK, reliable retransmit on timeout, 30s idle eviction,
 ; clean FIN/ACK half-close & RST handling.
@@ -150,6 +150,10 @@ tcp_tcb_wnd:
     jns .ok
     xor eax,eax
 .ok:
+    cmp eax,0xffff                      ; the header's 16 bits (no window scaling)
+    jbe .fits
+    mov eax,0xffff
+.fits:
     ret
 
 ; ----------------------------------------------------------------------------

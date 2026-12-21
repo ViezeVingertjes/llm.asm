@@ -491,8 +491,8 @@ build/fuzz_dhcp: $(FUZZ_DIR)/fuzz_dhcp.c build/dhcp_shim.o $(FUZZ_DIR)/fuzz_guar
 # Fuzz into a scratch copy so the committed corpus stays pristine.
 fuzz: build/fuzz_http build/fuzz_json build/fuzz_dhcp build/fuzz_http_get
 	rm -rf build/corpus && cp -r $(FUZZ_DIR)/corpus build/corpus
-	./build/fuzz_http -max_total_time=$(FUZZ_SECONDS) -max_len=24576 -dict=$(FUZZ_DIR)/http.dict build/corpus/http
-	./build/fuzz_json -max_total_time=$(FUZZ_SECONDS) -max_len=24576 -dict=$(FUZZ_DIR)/json.dict build/corpus/json
+	./build/fuzz_http -max_total_time=$(FUZZ_SECONDS) -max_len=98304 -dict=$(FUZZ_DIR)/http.dict build/corpus/http
+	./build/fuzz_json -max_total_time=$(FUZZ_SECONDS) -max_len=98304 -dict=$(FUZZ_DIR)/json.dict build/corpus/json
 	./build/fuzz_dhcp -max_total_time=$(FUZZ_SECONDS) -max_len=1200  -dict=$(FUZZ_DIR)/dhcp.dict build/corpus/dhcp
 	./build/fuzz_http_get -max_total_time=$(FUZZ_SECONDS) -max_len=8192 -dict=$(FUZZ_DIR)/http.dict build/corpus/http_get
 

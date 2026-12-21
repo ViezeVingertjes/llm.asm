@@ -13,7 +13,7 @@
 
 %define HTTP_MAX_MSGS       64
 %define HTTP_MSG_ENTRY_SZ   24          ; { dq role; dq text_ptr; dq text_len; }
-%define HTTP_MSG_TEXT_CAP   16384
+%define HTTP_MSG_TEXT_CAP   65536
 %define HTTP_GEN_BUF_CAP    32768
 %define HTTP_RESP_BUF_CAP   65536
 %define HTTP_SSE_BUF_CAP    2048
