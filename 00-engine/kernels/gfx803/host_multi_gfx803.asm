@@ -194,7 +194,7 @@ g8_dev_switch:
     ret
 
 ; ----------------------------------------------------------------------------
-; Prefill over several cards, pipelined: a prompt chunk's last card is
+; Prefill over several cards, pipelined (-DG8_PFPIPE): a prompt chunk's last card is
 ; submitted without waiting (g8_flush_async), so card 0 runs the next chunk
 ; while the last card finishes this one. g8_dev_switch waits for a card's
 ; outstanding chunk before anything else goes to it (the next chunk's hop).
@@ -203,6 +203,8 @@ g8_dev_switch:
 ; rows): g8_pf_parity. Card 0's part is submitted without waiting too, and
 ; the host reads the next chunk's PLE rows from the disk meanwhile
 ; (g8_boundary, g8_pf_ple_next).
+; Off unless -DG8_PFPIPE: with both cards busy at their top clocks long
+; prompts hang a card or give NaN logits (PORTING_POLARIS.md).
 ; ----------------------------------------------------------------------------
 %define G8_CTX_PLE      (G8_CTX_Q + G8_NACT + 5)    ; s_ple_emb in a card's context
 %define G8_PF_STATE2    0x13000         ; ctrl: the second state_va (+0x100: ids)
@@ -573,7 +575,7 @@ g8_boundary:
     mov rax,[target_pool]
     cmp rax,[dec_pool]
     je .bake
-%ifndef G8_NO_PFPIPE
+%ifdef G8_PFPIPE
     ; a prompt chunk with more to come, leaving the PLE card: submit, read
     ; the next chunk's PLE rows meanwhile, then wait
     cmp dword [g8_pf_nn],0

@@ -187,23 +187,60 @@ pol_q35_submit:
     add rdi,POL_W_HAL_FENCE
     call pol_hal_wait_u64
     test eax,eax
-    jz .hung
+    jz pol_q35_hung
     ret
-.hung:
-    ; timed out: where the compute queue stopped (IB read pointer = the
-    ; dispatch it is on) and what the CP / shader arrays are doing
+.bad:
+    xor eax,eax
+    ret
+
+; pol_q35_hung(rdi = fence address, rsi = value waited for) -> eax 0: which
+; card timed out, where its compute queue stopped (IB read pointer = the
+; dispatch it is on), what the CP / shader arrays are doing, and whether the
+; fence still arrives within 2 s more (slow) or not (hung)
+pol_q35_hung:
     push r15
+    push r12
+    push r13
+    mov r12,rdi
+    mov r13,rsi
+    lea rdi,[k_pol_card]
+    mov esi,[pol_dev_cur]
+    call pol_field
+    lea rdi,[k_pol_fwant]
+    mov rsi,r13
+    call pol_field
+    lea rdi,[k_pol_fhave]
+    mov rsi,[r12]
+    call pol_field
+    call nl
     mov r15,[pol_mmio]
     call pol_cp_dump
+    PWR mmSRBM_GFX_CNTL,SRBM_SEL(1,0,0,0)   ; the queue's own CP_HQD registers
     PSHOW k_pol_ibbase,mmCP_HQD_IB_BASE_ADDR
     PSHOW k_pol_ibbasehi,mmCP_HQD_IB_BASE_ADDR_HI
     PSHOW k_pol_ibrptr,mmCP_HQD_IB_RPTR
+    lea rdi,[k_pol_ibsize]              ; dwords of this card's last submit
+    mov esi,[pol_hal_pkt+40]
+    and esi,0xfffff
+    call pol_field
     PSHOW k_pol_pqrptr,mmCP_HQD_PQ_RPTR
     PSHOW k_pol_pqwptr,mmCP_HQD_PQ_WPTR
+    PWR mmSRBM_GFX_CNTL,0
     PSHOW k_pol_wfact,mmSPI_CSQ_WF_ACTIVE_STATUS
     call nl
+    mov rdi,r12
+    mov rsi,r13
+    call pol_hal_wait_u64
+    lea rdi,[k_pol_flate]
+    mov esi,eax
+    call pol_field
+    lea rdi,[k_pol_fhave]
+    mov rsi,[r12]
+    call pol_field
+    call nl
+    pop r13
+    pop r12
     pop r15
-.bad:
     xor eax,eax
     ret
 
@@ -224,12 +261,24 @@ pol_q35_wait:
 ; selected card, 0 error (ENV_GPU_SUBMIT_ASYNC); pol_q35_wait_fence(rdi =
 ; fence) -> eax 1 reached / 0 timeout, on the selected card (ENV_GPU_WAIT_FENCE)
 pol_q35_submit_async:
-    jmp pol_hal_submit
+    call pol_hal_submit
+    test rax,rax
+    jnz .ok
+    ; the ring did not drain: the card is still on an earlier submit
+    mov rdi,[pol_work_cpu]
+    add rdi,POL_W_HAL_FENCE
+    mov rsi,[pol_hal_seq]
+    call pol_q35_hung
+.ok:
+    ret
 pol_q35_wait_fence:
     mov rsi,rdi
     mov rdi,[pol_work_cpu]
     add rdi,POL_W_HAL_FENCE
-    jmp pol_hal_wait_u64
+    call pol_hal_wait_u64
+    test eax,eax
+    jz pol_q35_hung
+    ret
 
 ; pol_q35_select(edi = engine device 0..ndev-1): later alloc, DMA and submit
 ; calls go to that card
@@ -448,6 +497,7 @@ pol_run_qwen35:
     mov eax,0x400000
     call rax
     mov qword [http_gen_fn],0
+    mov byte [net_in_infer],0           ; a fatal error inside a request: keep serving /log
     mov byte [tui_active],0
     mov byte [font_scale],1
     mov dword [scroll_top],0

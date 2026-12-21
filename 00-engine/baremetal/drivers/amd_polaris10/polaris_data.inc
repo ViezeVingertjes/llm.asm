@@ -331,8 +331,12 @@ k_pol_o0:      db ` out[0]=`,0
 k_pol_err:     db `POLARIS M2 ERR step=`,0
 k_pol_card:    db `GPU `,0
 k_pol_q35_at:  db ` from MC `,0
+k_pol_fwant:   db ` GPU timeout, fence wanted `,0
+k_pol_fhave:   db ` fence is `,0
+k_pol_flate:   db `  after 2 s more: arrived=`,0
 k_pol_ibbase:  db `HUNG IB_BASE=`,0
 k_pol_ibbasehi: db ` HI=`,0
+k_pol_ibsize:  db ` IB_SIZE=`,0
 k_pol_ibrptr:  db ` IB_RPTR=`,0
 k_pol_pqrptr:  db ` PQ_RPTR=`,0
 k_pol_pqwptr:  db ` PQ_WPTR=`,0

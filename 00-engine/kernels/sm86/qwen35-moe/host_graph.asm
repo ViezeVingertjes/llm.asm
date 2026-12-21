@@ -7072,7 +7072,7 @@ forward:
     cmovb edx,r12d
     sub r12d,edx
     lea rbx,[rbx+rdx*4]
-%ifndef G8_NO_PFPIPE
+%ifdef G8_PFPIPE
     ; several cards: this chunk's last card runs on while card 0 takes the
     ; next one (host_multi_gfx803.asm); chunks alternate their host inputs
     push rsi
@@ -7096,7 +7096,7 @@ forward:
     call forward
     test r12d,r12d
     jnz .gfx803_chunk
-%ifndef G8_NO_PFPIPE
+%ifdef G8_PFPIPE
     mov byte [g8_pf_more],0         ; the last chunk was waited on
     mov dword [g8_pf_nn],0
     xor edi,edi
