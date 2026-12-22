@@ -65,9 +65,13 @@ endstruc
 
 section .rodata
 %ifdef Q4_HTTP
+%define Q4_MAX_SLOTS 16
+opt_q4_slots: db '--q4-slots',0
+q4_slots_opt: db '--slots',0
+q4_stream_opt: db '--slot-stream',0
 q4_option: db '--slot-http',0
 q4_no_think: db '--no-think',0
-usage: db 'Usage: q4-server --engine PATH --model ID [--engine-arg ARG]... [--port 0..65535]',10
+usage: db 'Usage: q4-server --engine PATH --model ID [--q4-slots 2|4|8|16] [--engine-arg ARG]... [--port 0..65535]',10
 %else
 usage: db 'Usage: asm-llm-server (--mock | --engine PATH) [--model ID] [--template chatml|llama3|qwen3] [--host IPv4] [--port 0..65535]',10
 %endif
@@ -159,6 +163,9 @@ _start:
 %endmacro
     option opt_engine,.engine
     option opt_engine_arg,.engine_arg
+%ifdef Q4_HTTP
+    option opt_q4_slots,.q4_slots
+%endif
     option opt_model,.model
     option opt_template,.template
     option opt_host,.host
@@ -173,7 +180,36 @@ _start:
 .engine:
     mov [engine_path], rbp
     jmp .pair
+%ifdef Q4_HTTP
+.q4_slots:
+    cmp qword [q4_count_arg], 0
+    jne bad_cli
+    mov rdi, rbp
+    call strlen
+    mov rsi, rax
+    call unsigned
+    cmp rax, 2
+    jb bad_cli
+    cmp rax, Q4_MAX_SLOTS
+    ja bad_cli
+    lea ecx, [rax-1]
+    test eax, ecx
+    jnz bad_cli
+    mov [q4_slot_count], rax
+    mov [q4_count_arg], rbp
+    jmp .pair
+%endif
 .engine_arg:
+%ifdef Q4_HTTP
+    mov rdi, rbp
+    mov esi, q4_slots_opt
+    call streq
+    je bad_cli
+    mov rdi, rbp
+    mov esi, q4_stream_opt
+    call streq
+    je bad_cli
+%endif
     mov rax, [engine_extra_count]
     cmp rax, 16
     jae bad_cli

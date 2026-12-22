@@ -125,6 +125,17 @@ build_turn:
     mov [text_ids],eax
     ret
 forward:
+%ifdef TRACE_CHUNKS
+    push rsi
+    push rdx
+    mov eax,1
+    mov edi,2
+    mov rsi,rsp
+    mov edx,4
+    syscall
+    pop rdx
+    pop rsi
+%endif
     cmp qword [position],0
     jne .advance
     mov eax,[rsi]

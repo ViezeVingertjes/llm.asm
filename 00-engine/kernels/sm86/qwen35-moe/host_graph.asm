@@ -6431,6 +6431,49 @@ emit_one_layer:
     cmp byte [is_qwen4],0
     je .moe_down_res_ok
     mov dword [args+0x38],0         ; Qwen4: write routed output cleanly to sx
+%ifdef Q4_DOWN_WINDOWS
+    ; At B13 the second window has only one token on its second pass.
+    mov rax,[batch]
+    sub rax,9
+    cmp rax,6
+    ja .down_no_window
+    cmp eax,13-9
+    je .down_no_window
+    cmp qword [dim],2048
+    jne .down_no_window
+    cmp qword [ffwidth],512
+    jne .down_no_window
+    cmp qword [experts],256
+    jne .down_no_window
+    cmp qword [topk],8
+    jne .down_no_window
+    mov rcx,[r13+ED]
+    cmp dword [rcx+tensor.type],12
+    jne .down_no_window
+    cmp dword [rcx+tensor.k],512
+    jne .down_no_window
+    cmp dword [rcx+tensor.n],2048
+    jne .down_no_window
+    cmp dword [rcx+tensor.experts],256
+    jne .down_no_window
+    cmp qword [rcx+tensor.row],288
+    jne .down_no_window
+    test byte [args],15
+    jnz .down_no_window
+    test byte [args+8],15
+    jnz .down_no_window
+    test byte [args+16],7
+    jnz .down_no_window
+    extern k_q4_down_window
+    ARG32_AT 0x3c,[batch]
+    mov dword [grid_y],2
+    mov dword [grid_z],1
+    OP_EX k_q4_down_window,512,256,64,1024
+    mov eax,[batch]
+    mov [grid_y],eax
+    jmp .moe_shared
+.down_no_window:
+%endif
 .moe_down_res_ok:
 %ifdef SASS_SM120
 %ifndef NO_D2_MOE_DOWN_SH

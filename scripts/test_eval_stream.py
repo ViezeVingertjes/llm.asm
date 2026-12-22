@@ -13,6 +13,23 @@ import eval_quant as eq
 
 
 class StreamTests(unittest.TestCase):
+    def test_rejects_wrong_dump_sizes_before_loading_and_removes_file(self):
+        for size in (0, 20, 25, 32):
+            with self.subTest(size=size):
+                dumps = []
+
+                def engine(command, **kwargs):
+                    path = Path(command[command.index("--dump-all-logits") + 1])
+                    dumps.append(path)
+                    path.write_bytes(bytes(size))
+
+                with patch.object(eq.subprocess, "run", side_effect=engine), \
+                        patch.object(eq.np, "fromfile", wraps=np.fromfile) as read:
+                    with self.assertRaisesRegex(ValueError, f"bad.asmbin.*{size} bytes.*expected 24"):
+                        eq.asm_logits("engine", "bad.asmbin", [0, 1], None, 3)
+                    read.assert_not_called()
+                self.assertFalse(dumps[0].exists())
+
     def test_log_softmax_limits_exponential_workspace(self):
         logits = np.random.default_rng(37).normal(size=(35, 513)).astype(np.float32)
         shifted = logits.astype(np.float64) - logits.max(axis=1, keepdims=True)

@@ -158,6 +158,18 @@ def bytes_to_unicode():
     return dict(zip(bs, [chr(c) for c in cs]))
 
 
+def checkpoint_object(path):
+    """Keep ambiguous tensor locations from silently resolving to the last JSON value."""
+    def unique_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ExportError(f"{path}: duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+    return unique_keys
+
+
 class Checkpoint:
     """Tensors of a Hugging Face checkpoint: one model.safetensors, or shards
     (model-0000N-of-0000M.safetensors, listed by model.safetensors.index.json
@@ -173,7 +185,7 @@ class Checkpoint:
         elif os.path.isfile(index):
             try:
                 with open(index, "r") as f:
-                    weight_map = json.load(f)["weight_map"]
+                    weight_map = json.load(f, object_pairs_hook=checkpoint_object(index))["weight_map"]
             except (ValueError, KeyError, TypeError):
                 raise ExportError(f"{index}: not a JSON object with a weight_map")
             if not isinstance(weight_map, dict):
@@ -200,7 +212,7 @@ class Checkpoint:
                 if hdr_len > size - 8:
                     raise ExportError(f"{path}: safetensors header runs past the end of the file")
                 try:
-                    hdr = json.loads(f.read(hdr_len))
+                    hdr = json.loads(f.read(hdr_len), object_pairs_hook=checkpoint_object(path))
                 except ValueError:
                     hdr = None
             if not isinstance(hdr, dict):

@@ -12,6 +12,9 @@ section .bss
 slots_on: resb 1
 slot_trace: resb 1
 alignb 8
+%ifdef Q4_BUDGET
+slot_owed: resd 1                 ; deferred slot + 1, zero if none
+%endif
 slot_count: resd 1
 slot_current: resd 1
 slot_live: resd 1
@@ -358,6 +361,44 @@ slot_step:
     call sb_plan
     cmp rax,SLOT_MAX
     ja usage_error
+%ifdef Q4_BUDGET
+    ; Zero budget lets all decodes run and parks the cursor on the
+    ; first prefill. That slot gets the full budget on the next STEP.
+    cmp dword [slot_owed],0
+    mov dword [slot_owed],0
+    jne .normal
+    cmp eax,2
+    jb .normal
+    mov ecx,eax
+    mov esi,slot_rows
+    xor edi,edi
+    xor edx,edx
+.scan:
+    cmp dword [rsi+work.kind],SB_DECODE
+    je .decoder
+    test edi,edi
+    cmovz edi,esi
+    jmp .next_row
+.decoder:
+    mov edx,1
+.next_row:
+    add esi,work_size
+    dec ecx
+    jnz .scan
+    test edx,edx
+    jz .normal
+    test edi,edi
+    jz .normal
+    mov edx,[rdi+work.slot]
+    mov ecx,[rdi+work.pos]
+    add ecx,[rdi+work.count]
+    cmp ecx,[slot_prompt+rdx*4]
+    jae .normal
+    inc edx
+    mov [slot_owed],edx
+    mov dword [slot_budget],0
+.normal:
+%endif
     imul rax,work_size
     add rax,slot_rows
     mov [slot_end],rax
@@ -494,6 +535,13 @@ slot_emit:
     ret
 .retire:
 slot_release:
+%ifdef Q4_BUDGET
+    lea eax,[rdi+1]
+    cmp [slot_owed],eax
+    jne .release
+    mov dword [slot_owed],0
+.release:
+%endif
     btr [slot_live],edi
     mov esi,edi
     mov rdi,[slot_arena]

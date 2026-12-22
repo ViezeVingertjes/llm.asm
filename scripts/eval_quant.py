@@ -221,7 +221,13 @@ def asm_logits(binp, model, tokens, threads, vocab):
         subprocess.run([binp, "-m", model, "--raw", "--tokens", ",".join(map(str, tokens)), "-n", "1",
                         *thread_args, "-c", str(max(256, len(tokens) + 8)), "--dump-all-logits", path],
                        capture_output=True, check=True)
-        a = np.fromfile(path, dtype=np.float32)
+        count = len(tokens) * vocab
+        expected = count * np.dtype(np.float32).itemsize
+        size = os.path.getsize(path)
+        if size != expected:
+            raise ValueError(f"{model}: logits dump has {size} bytes, expected {expected} bytes "
+                             f"({len(tokens)} tokens x {vocab} float32 logits)")
+        a = np.fromfile(path, dtype=np.float32, count=count)
     finally:
         os.unlink(path)
     return a.reshape(len(tokens), vocab)

@@ -7,6 +7,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import merge_safetensors
 
 
 SCRIPT = Path(__file__).with_name("merge_safetensors.py")
@@ -189,6 +193,49 @@ class MergeSafetensorsTests(unittest.TestCase):
             self.assertEqual(header["x"]["data_offsets"], [0, 3])
             self.assertEqual(header["y"]["data_offsets"], [3, 5])
             self.assertEqual(merged[8 + length:], b"abcde")
+
+    def test_replaced_shard_cannot_supply_bytes_for_the_previous_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shard, new, output = (Path(tmp) / name for name in ("shard", "new", "out"))
+            make_shard(shard, "x", b"abc")
+            make_shard(new, "y", b"def")
+            output.write_bytes(b"previous")
+            reads = 0
+
+            def open_file(path, mode):
+                nonlocal reads
+                if Path(path) == shard and mode == "rb":
+                    reads += 1
+                    if reads == 2:
+                        new.replace(shard)
+                return open(path, mode)
+
+            with patch.object(merge_safetensors, "open", open_file, create=True), \
+                    patch.object(sys, "argv", [str(SCRIPT), str(output), str(shard)]):
+                self.assertEqual(merge_safetensors.main(), 2)
+            self.assertEqual(output.read_bytes(), b"previous")
+            self.assertEqual(set(Path(tmp).iterdir()), {shard, output})
+
+    def test_change_during_copy_leaves_output_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shard, output = Path(tmp) / "shard", Path(tmp) / "out"
+            make_shard(shard, "x", b"abc")
+            output.write_bytes(b"previous")
+            version = merge_safetensors.shard_version
+            checks = 0
+
+            def change_after_read(f):
+                nonlocal checks
+                checks += 1
+                if checks == 3:
+                    with shard.open("ab") as changed:
+                        changed.write(b"d")
+                return version(f)
+
+            with patch.object(merge_safetensors, "shard_version", change_after_read), \
+                    patch.object(sys, "argv", [str(SCRIPT), str(output), str(shard)]):
+                self.assertEqual(merge_safetensors.main(), 2)
+            self.assertEqual(output.read_bytes(), b"previous")
 
     def test_truncated_shard_leaves_output_unchanged(self):
         for previous in (None, b"previous output"):

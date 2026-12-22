@@ -1579,6 +1579,13 @@ KERNEL k_moe_down_q5k_accum
     S_FFMA_NEGA_R       %5, R27, R34, %5, CTRL_ALU(4)
 %endmacro
 
+%ifdef Q4_DOWN_WINDOWS
+%ifdef SASS_SM120
+    %error "Q4_DOWN_WINDOWS requires SM86"
+%endif
+%include "down_window.inc"
+%endif
+
 KERNEL k_moe_down_q4k_accum
 %include "q4_down_setup.inc"
     ; Fast 2-stage pipelined path for K == 512 (Qwen3.6-35B-A3B: 2 superblocks/expert)!

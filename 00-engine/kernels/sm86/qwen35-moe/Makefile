@@ -26,7 +26,7 @@ $(BUILD)/swiglu_q8.inc: $(BASE)/kernels_prefill_sm86.asm Makefile | $(BUILD)
 # The dense pack's K-quant IMMA prefill GEMM core and its GGUF-block loaders.
 $(BUILD)/kq_imma.inc: $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc Makefile | $(BUILD)
 	cat $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc | awk '{ if ($$0 == "align 256") print "KERNEL_ALIGN"; else print; if ($$0 ~ /^k_[a-z0-9_]*:$$/) print "    L2_ENTRY" }' > $@
-$(BUILD)/kernels.o: kernels.asm stream_sum.inc ple_sigmoid.inc ple_rows.inc resident_top2.inc $(BUILD)/sass.flags $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm q4_down_setup.inc q4_down_pair.inc kernels_mtp_pair.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_delta_wy.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels.o: kernels.asm stream_sum.inc ple_sigmoid.inc ple_rows.inc resident_top2.inc $(BUILD)/sass.flags $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm q4_down_setup.inc q4_down_pair.inc down_window.inc kernels_mtp_pair.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_delta_wy.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/nvrm.o: $(BASE)/nvrm.asm $(BUILD)/sass.flags $(BASE)/nvrm_consts.inc $(BASE)/qmd_v5_table.inc | $(BUILD)
 	$(ASM) -o $@ $<
@@ -90,6 +90,9 @@ test-slots: $(BUILD)/syscalls.o | $(BUILD)
 	python3 -B tests/test_slot_stream.py $(BUILD)/slot-fixture
 	python3 -B tests/test_slot_errors.py $(BUILD)/slot-fixture
 	python3 -B tests/test_multi_slots.py $(BUILD)/slot-fixture
+	nasm -Werror -f elf64 -DQ4_BUDGET -DTRACE_CHUNKS -I../../../runtime/http-server/ -o $(BUILD)/slot-budget.o tests/slot_http.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-budget $(BUILD)/slot-budget.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_budget.py $(BUILD)/slot-budget
 ifneq (,$(wildcard kv_cover.inc))
 	nasm -Werror -f elf64 -I../../../runtime/http-server/ -o $(BUILD)/slot-kv.o tests/test_slot_kv.asm
 	ld -static -nostdlib -z noexecstack -e check_slot_kv -o $(BUILD)/slot-kv $(BUILD)/slot-kv.o $(SLOT_OBJS)
@@ -121,9 +124,8 @@ ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
 	$(MAKE) $(BUILD)/kernels.o
 	python3 -B tests/test_stream_k_tail.py $(BUILD)/kernels.o
 	python3 -B tests/check_warp_router.py $(BUILD)/kernels.o
-	$(MAKE) test-ple-rows
-	$(MAKE) test-batch-head
-	$(MAKE) test-q4-down-pair
+	# Each check builds its own variant in a separate directory.
+	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) test-ple-rows test-batch-head test-q4-down-pair test-down-windows
 endif
 
 $(BUILD)/kernels.o: iq4_walk.inc
@@ -135,6 +137,18 @@ test-iq4-walk: test_dir = $(BUILD)/iq4-walk
 test-iq4-walk:
 	$(MAKE) BUILD=$(test_dir) SASS_DEFINES="-DQ4_MOE_WALK" $(test_dir)/qwen35
 	python3 -B tests/test_iq4_walk.py $(test_dir)/kernels.o
+
+.PHONY: test-down-windows test-window-only test-window-pair
+test-window-only: test_dir = $(BUILD)/down-windows
+test-window-pair: joint_dir = $(BUILD)/down-windows-pair
+test-down-windows: test-window-only test-window-pair
+test-window-only:
+	$(MAKE) BUILD=$(test_dir) SASS_DEFINES="-DQ4_DOWN_WINDOWS" $(test_dir)/qwen35
+	python3 -B tests/test_down_windows.py $(test_dir)/kernels.o
+test-window-pair:
+	$(MAKE) BUILD=$(joint_dir) SASS_DEFINES="-DQ4_DOWN_WINDOWS -DQ4_DOWN_PAIR" all
+	python3 -B tests/test_down_windows.py $(joint_dir)/kernels.o
+	python3 -B tests/test_q4_down_pair.py $(joint_dir)
 
 .PHONY: test-gguf-ple
 test-gguf-ple: tests/test_gguf_ple.asm gguf_qwen35.asm | $(BUILD)

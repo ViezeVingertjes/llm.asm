@@ -8,6 +8,9 @@ from_engine: resd 2
 child_pid: resq 1
 parent_pid: resq 1
 child_argv: resq 20
+%ifdef Q4_HTTP
+    resq 2                             ; optional --slots N
+%endif
 engine_extra_args: resq 16
 engine_extra_count: resq 1
 child_env: resq 1
@@ -143,6 +146,15 @@ engine_child:
     inc rcx
     jmp .extra_lp
 .extra_done:
+%ifdef Q4_HTTP
+    mov rax, [q4_count_arg]
+    test rax, rax
+    jz .terminate
+    mov qword [child_argv+24+rcx*8], q4_slots_opt
+    mov [child_argv+32+rcx*8], rax
+    add ecx, 2
+.terminate:
+%endif
     mov qword [child_argv+24+rcx*8], 0
     mov esi, child_argv
     mov rdx, [child_env]
