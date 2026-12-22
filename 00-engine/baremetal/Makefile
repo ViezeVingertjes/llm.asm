@@ -60,7 +60,7 @@ QWEN35_DEPS := $(wildcard ../kernels/gfx803/host_*.asm ../kernels/sm86/qwen35-mo
 SIM_GGUF := build/synth-qwen35-dense.gguf
 SIM_BLOBS := $(TARGET_BLOBS)
 
-# BOOTX64.EFI: the bring-up image (test pack) without the engine
+# BOOTX64.EFI: the bring-up image (POST, DPM, test pack) without the engine
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(TARGET_BLOBS) build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(filter-out -DQWEN35_ENGINE,$(BAREMETAL_DEFINES)) $(NASMFLAGS) -f bin $< -o $@
 

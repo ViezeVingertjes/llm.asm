@@ -215,6 +215,79 @@ k_pol_q35_missing: db 'No \EFI\llmasm\QWEN35.GGUF on the boot volume: the qwen35
 k_pol_q35_overlap: db 'GGUF or sysmem pool overlaps the engine arena VA 0x400000-0x2400000: engine skipped',13,10,0
 k_pol_q35_vram: db `M3c engine VRAM past the BAR window: bytes=`,0
 k_pol_q35_go:  db `M3c starting the qwen35 engine (gfx803 kernels) at 0x400000`,0
+k_pol_m4_start: db `M4 SMC DPM  boot: `,0
+k_pol_m4_after: db `M4 forced top levels: `,0
+k_pol_m4_sclk: db `sclk(MHz)=`,0
+k_pol_m4_mclk: db ` mclk(MHz)=`,0
+k_pol_m4_temp: db ` temp(C)=`,0
+k_pol_m4_pwr: db ` pkg(W)=`,0
+k_pol_m4_avs: db ` avfs=`,0
+; polaris_post.inc
+align 8
+pol_pciio_guid: dd 0x4cf5b200
+                dw 0x68b8, 0x4ca5
+                db 0x9e, 0xec, 0xb2, 0x3e, 0x3f, 0x50, 0x02, 0x9a
+pol_h_count:    dq 0
+pol_h_buf:      dq 0
+pol_pciio:      dq 0
+pol_post_loc:   dq 0, 0, 0, 0
+pol_post_tmp:   dd 0
+pol_rom_n:      dd 0
+pol_rom_ids:    times POL_MAX_DEV+1 dq 0  ; bus << 8 | devfn, VBIOS FNV-1a (0 ends)
+k_pol_post_bus:    db `POST RX 580 bus=`,0
+k_pol_post_rom: db ` vbios=`,0
+k_pol_post_before: db ` memsize=`,0
+k_pol_post_dry:    db ` | atom dry=`,0
+k_pol_post_real:   db ` | atom real=`,0
+k_pol_post_ops:    db ` ops=`,0
+k_pol_post_rd:     db ` rd=`,0
+k_pol_post_wr:     db ` wr=`,0
+k_pol_post_far:    db ` far=`,0
+k_pol_post_calls:  db ` calls=`,0
+k_pol_post_hash:   db ` hash=`,0
+k_pol_post_after:  db ` | memsize after=`,0
+k_pol_post_norom:  db ` no ATOM ROM`,0
+k_pol_post_dryfail: db ` | dry run failed: not POSTed`,0
+; device/vendor dwords POST accepts (the SKUs of pci_ids.inc), 0 ends
+pol_post_ids:      dd 0x67df1002, 0x6fdf1002, 0x67c41002, 0x67c71002, 0
+pol_post_dry_res:  dd 0
+align 8
+pol_trace_guid: dd 0x6c6c6d61
+                dw 0x736d, 0x4f53
+                db 0x80, 0x00, 0x70, 0x6f, 0x73, 0x74, 0x00, 0x01
+k_pol_trace_name: dw __utf16__('LlmPost'), 0
+pol_trace_n:   dd 0
+align 8
+pol_trace_buf: times 30 dq 0
+%include "drivers/amd_polaris10/polaris_atom_data.inc"
+k_pol_m4_cg:   db `M4 clock gating:`,0
+k_pol_cg_mgcg: db ` MGCG_OVERRIDE=`,0
+k_pol_cg_cgcg: db ` CGCG_CGLS=`,0
+k_pol_cg_3d:   db ` CGCG_CGLS_3D=`,0
+k_pol_cg_cp:   db ` CP_MEM_SLP=`,0
+k_pol_cg_rlc:  db ` RLC_MEM_SLP=`,0
+k_pol_cg_hdp:  db ` HDP_MEM_LS=`,0
+; EnableClockGatingFeature masks (smu74.h), 0-ended: MC MGCG/LS, SDMA
+; MGCG/LS, HDP MGCG/LS, BIF LS/MGCG, DRM LS, ROM; then GFX CGCG, CGLS,
+; 3D CG, 3D LS, MGCG (CPF | RLC | others), RLC LS, CP LS
+k_pol_cg_masks:
+    dd 0x4, 0x8, 0x10, 0x20, 0x80, 0x100, 0x1, 0x400, 0x200, 0x2
+    dd 0x00010000, 0x00020000, 0x00200000, 0x00400000, 0x001c0000
+    dd 0x00800000, 0x01000000
+    dd 0
+; GCCACConfig_Polaris10 (smu7_powertune.c): GC_CAC_CNTL command writes, 0-ended
+k_pol_gc_cac:
+    dd 0x00060013, 0x00860013, 0x01060013, 0x01860013, 0x02060013
+    dd 0x02860013, 0x03060013, 0x03860013, 0x04060013
+    dd 0x000E0013, 0x008E0013, 0x010E0013, 0x018E0013, 0x020E0013
+    dd 0x00100013, 0x00900013, 0x01100013, 0x01900013, 0x02100013, 0x02900013
+    dd 0
+k_pol_m4_steps: db `M4 steps 1-3 regs a-n tables A-F: `,0
+k_pol_m4_ramp: db `M4 sclk level:MHz/plane1 mV/plane2 mV`,0
+k_pol_m4_mramp: db `M4 mclk level:MHz`,0
+k_pol_m4_msgs: db `M4 SMC msgs (id:resp)`,0
+k_pol_m4_partial: db `M4 FAILED part-way: clock / voltage state unknown, this card is left out (no workload)`,0
+k_pol_m4_mismatch: db `M4 no local DPM capture matches this card (polaris_dpm_board.inc): boot clocks`,0
 k_pol_m3_oom:  db `M3 out of HAL memory`,0
 k_pol_m3_pass: db `*** M3a PASS: 5 gfx803 decode kernels match the CPU reference on Polaris ***`,0
 k_pol_wbr:     db `rptr_report=`,0
@@ -222,9 +295,23 @@ k_pol_fence:   db ` fence(BAR)=`,0
 k_pol_fmm:     db ` fence(MM_DATA)=`,0
 k_pol_o0:      db ` out[0]=`,0
 k_pol_err:     db `POLARIS M2 ERR step=`,0
+k_pol_card:    db `GPU `,0
+k_pol_bus:     db ` bus=`,0
 
 ; --- Driver state (lives in the writable data image) --------------------------
+; Shared by every card: the coherent sysmem pool (each card's AGP aperture
+; maps the same pages) and the HAL vtable.
 align 8, db 0
+pol_sys_pa:       dq 0                  ; coherent sysmem pool (loader, PA == GPU VA)
+pol_sys_cur:      dq 0                  ; HAL sysmem bump allocator (0: not set up)
+pol_sys_end:      dq 0
+pol_gpu_ops:      times 8 dq 0          ; hal/gpu_ops.inc vtable (pol_hal_publish)
+pol_dev_cur:      dd 0                  ; card whose state is in the block below
+pol_dev_count:    dd 0                  ; cards found by gpu_probe
+pol_dev_ok:       times POL_MAX_DEV db 0 ; card passed M2..M3b
+; Per card: pol_dev_select swaps this block with the card's slot.
+align 16, db 0
+pol_dev_begin:
 pol_mmio:         dq 0
 pol_mmio_len:     dq 0
 pol_vram_bar:     dq 0
@@ -249,17 +336,15 @@ align 8, db 0
 pol_fw_cur:       dq 0
 pol_toc_ptr:      dq 0
 pol_mec_mc:       dq 0
-pol_sys_pa:       dq 0                  ; coherent sysmem pool (loader, PA == GPU VA)
+pol_pci_rec:      dq 0                  ; this card's pci_list record (+0 devfn, +1 bus, +4 id)
+pol_ecam:         dq 0                  ; and its config space (ECAM)
 pol_sdma_wptr:    dd 0
 pol_sdma_seq:     dd 0
 pol_sdma_db:      db 0
 pol_m2b_ok:       db 0
 pol_hal_ready:    db 0
 align 8, db 0
-pol_sys_cur:      dq 0                  ; HAL sysmem bump allocator
-pol_sys_end:      dq 0
 pol_hal_seq:      dq 0                  ; last submit fence value
-pol_gpu_ops:      times 8 dq 0          ; hal/gpu_ops.inc vtable (pol_hal_publish)
 pol_m3_code:      dq 0                  ; gfx803 blob in VRAM
 pol_m3_karg:      dq 0
 pol_m3_ib:        dq 0
@@ -272,6 +357,11 @@ align 8, db 0
 pol_m3b_va:       times 16 dq 0         ; GPU VA of each buffer of a test case
 pol_m3b_cpu:      times 16 dq 0         ; and its CPU address
 pol_m3b_ok:       dd 0
+pol_m4_bad:       dd 0
+pol_smc_dpm:      db 0
+pol_m4_opt:       db 0                  ; pol_m4_msg_opt in flight
+align 8, db 0
+pol_dpm_brd:      dq 0                  ; this card's DPM capture (M4)
 pol_q35_vram_cur: dq 0                  ; engine VRAM past the BAR (pol_q35_alloc)
 pol_q35_vram_end: dq 0
 pol_m3b_badbuf:   dd 0
@@ -281,3 +371,10 @@ align 16, db 0
 pol_sdma_pkt:     times 512 dd 0
 align 16, db 0
 pol_pm4:          times 128 dd 0
+align 16, db 0
+pol_dev_end:
+POL_DEV_BYTES equ pol_dev_end - pol_dev_begin
+pol_dev_slots:    times POL_MAX_DEV * POL_DEV_BYTES db 0
+
+align 4, db 0
+%include "drivers/amd_polaris10/polaris_dpm_board.inc"

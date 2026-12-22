@@ -249,6 +249,18 @@ M2 RELEASE_MEM fence signaled rptr=...
 - **M3d**: the HUD and banners name the RX 580. The `/prof` chat command runs the baked decode graph one dispatch per submit and prints the time per kernel.
   - First profile, one 0.8B token: the whole graph takes 29.2 ms. Of that, `k_gemv_q8_1w` takes 20.0 ms and `k_gemv_q8_swiglu_1w` takes 6.4 ms. The barrier between dispatches costs ~24 µs per submit and is not the bottleneck.
   - The GEMVs read ~30 GB/s because the card runs at its VBIOS boot clocks: **sclk 300 MHz, mclk 300 MHz** (~38 GB/s peak). Linux scales to 1411 and 2000 MHz.
+- **M4**: SMU DPM, so the card runs at its rated clocks. Building the DPM tables needs the VBIOS powerplay table and AtomBIOS command tables, so this uses state captured from Linux instead.
+  - `tools/polaris_dpm_capture.py` runs on Linux with amdgpu loaded. It reads the SMC SRAM tables the driver uploaded (VFT, MC arb timings, DPM table from `SystemFlags`, fan table, driver soft registers, PM fuses) and the power registers, and writes one board descriptor.
+  - The tables hold per-chip fused voltages and clock limits: valid only on the machine and card they came from (the two RX 580s in the test box, same model and VBIOS, already differ). So captures are local and opt-in:
+    - none ship with the repo; they go to `drivers/amd_polaris10/boards/` (git-ignored), listed in `boards/local.inc`, and are built in only with `-DPOL_DPM_LOCAL`;
+    - M4 uses a capture only if the card's PCI address, PCI subsystem ids, VBIOS part number hash (the identity strings `atom_get_vbios_pn` reads; the boot card's legacy POST patches other bytes of its image), SMC image digest and SMC table addresses all match. Otherwise, or in the default build, the card stays at its boot clocks (Qwen3.5-0.8B: 35 tok/s instead of 204).
+    - The descriptor also holds the SCLK DPM levels M4 may use on that board (third argument of the capture tool; default all).
+  - Steps: on the machine, under Linux, for every card `sudo python3 tools/polaris_dpm_capture.py 0000:01:00.0 baremetal/drivers/amd_polaris10/boards/b0100.inc`; list them in `boards/local.inc` (see `polaris_dpm_board.inc`); build the EFI with `-DPOL_DPM_LOCAL`.
+  - `pol_run_m4` reports one of three results. *Skipped*: no capture matches, nothing was written, the card stays at its boot clocks. *Applied*. *Partial*: an SMC message or a DPM step failed after the SMC was touched, so the clock / voltage state is unknown; `pol_card_init` then fails the card, which stays out of the engine (no workload runs on it). A message the SMC image does not know (`DisableEDCController`, answer 0xFE on Polaris10) is not a failure.
+  - `polaris_dpm.inc` (`pol_run_m4`, between M2c and M3) replays `smu7_enable_dpm_tasks` without ULV, deep sleep, DIDT, CAC and power containment. Then it raises SCLK **one level at a time**. Jumping straight from the boot clock to the top level hung the card; stepping lets VDDC follow.
+  - Result with SCLK only: 1409 MHz, VDDC 1150 mV, 42 °C. M3a/M3b pass at that clock. The small kernels got 2-4x faster; the GEMVs did not, since the memory is still at its boot clock. Total: 37.5 tok/s.
+  - With MCLK (`POL_M4_MCLK=1`, the default): arb F0 -> F1, `MCLKDPM_Enable`, then MCLK raised one level at a time (300 -> 1000 -> 2000 MHz). The GOP scanout survives the switches.
+  - Result: **sclk 1411 MHz, mclk 2000 MHz**, 49 °C. M3a/M3b pass. Qwen3.5-0.8B decodes at **204 tok/s** (peak 210), up from 35. One token takes 4.6 ms. The Q8 GEMVs read at ~190-200 GB/s, ~75-80% of the 256 GB/s peak.
 - **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs up to 512 tokens (`CHUNK`) in one batched graph: on gfx803 `host_graph.asm` sets `PF_BATCH_MIN` out of reach, so the graph never takes the NVIDIA prefill branches (HMMA/IMMA GEMMs, chunked DeltaNet, flash attention) and keeps the batched GEMVs, per-token DeltaNet and vector attention, which take any batch. From 64 tokens the Q8 GEMVs become the `k_gemm_q8_g8` GEMM (below).
   - The 128 threads of a workgroup load the x tile of the token group (8 tokens × 256 floats) in the same batch as the weights and share it through LDS, so each 256-column step waits on memory once.
   - A 23-token prompt prefills in 15 ms (~1500 tok/s), and a 15-token chunk's kernels take 11.7 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
@@ -277,6 +289,9 @@ M2 RELEASE_MEM fence signaled rptr=...
 
     The 377-token prompt took 0.308 s in chunks of 15 before; it now runs at ~2400 tok/s with the same output. At 64 tokens the two paths tie, hence the threshold. The GEMM reaches about half of the FP32 peak; the per-token DeltaNet recurrence (13 ms per 256 tokens) is now the next largest op.
   - `/profb` profiles one batched chunk op by op.
+- **M4 pacing**:
+  - The bring-up pauses (5 s at start, 300 ms before each SMC message, 800 ms per clock level) now sit behind `-DPOL_M4_DEBUG`.
+  - By default, levels still go up one at a time, with 20 ms each to settle. M4 waits ~0.3 s in all, instead of ~18 s, and reaches the same 1411/2000 MHz (204 tok/s).
 - **Long-context attention**:
   - The vector kernel (`k_attn_gate_256_half`) is correct at any length, but it runs one workgroup per head, so its cost grows with the context. At 1134 tokens it takes 1.39 ms of a 5.9 ms token.
   - From position 1024, decode now uses `k_attn_gate_256_stripes` and `k_attn_merge_stripes`, as on NVIDIA:
@@ -285,3 +300,60 @@ M2 RELEASE_MEM fence signaled rptr=...
   - At ~1100 tokens: 227.5 tok/s with stripes, 184.1 tok/s with the vector kernel. Both answers are correct.
   - M3b has cases for both kernels and now takes `grid_z` (packed as `grid_y | grid_z << 16`).
   - Test commands: `/fill` adds ~1035 filler tokens to the context; `/stripes` switches between the striped and vector paths.
+- **PowerTune, clock gating and AVFS (all enabled)**:
+  - On Linux this board caps package power at 175 W (`power1_cap`). With AVFS it runs level 7 (1411 MHz) at 1193 mV VDDGFX. Bare metal uses the DPM table's base voltage, 1150 mV.
+  - PowerTune is on by default (`-DPOL_M4_NO_POWERTUNE` turns it off). After DPM starts, M4 follows Linux's `smu7_enable_didt_config`, `smu7_enable_smc_cac`, `smu7_enable_power_containment` and `smu7_power_control_set_level`:
+    1. `GCCACConfig_Polaris10`: 20 command writes to `GC_CAC_CNTL` (`GC_CAC_IND_INDEX` 0x129a / `DATA` 0x129b, index 0) in each of the 4 shader engines, selected with `GRBM_GFX_INDEX`;
+    2. the DIDT registers of SQ, DB, TD and TCP (`DIDT_IND_INDEX` 0x3280 / `DATA` 0x3281: control, OCP, stall, tuning, weights), as Linux left them, each block's `CTRL0` last;
+    3. `Didt_Block_Function` 0x301 with 0x01050303 (SQ, TCP, TD and DB on);
+    4. `EnableCac` 0x53, `TDCLimitEnable` 0x169, `PkgPwrLimitEnable` 0x185, `PkgPwrSetLimit` 0x187 at 175 W, and `OverDriveSetTargetTdp` 0x188 at the VBIOS PowerTune table's `usTDP` (145 W), all in 8.8.
+  - `tools/polaris_dpm_capture.py` reads the 36 DIDT registers from `amdgpu_regs_didt` and the TDP from the VBIOS PowerPlay table.
+  - `pol_read_pkg_w` asks the SMC for its package power estimate (`GetCurrPkgPwr`). `/health` showed it until upstream's HTTP hardening (#157) cut `/health` down to `{"status":"ok"}`; nothing reads it now.
+  - The estimate is calibrated. Measured with a wall meter, GPU idle at the forced top clocks (1411/2000 MHz on Linux), one CPU core busy on Linux to match bare metal's spinning core:
+
+    | | Wall | SMC estimate |
+    |---|---|---|
+    | Linux, GPU idle at auto clocks | 77.5 W | 33 W |
+    | Linux, forced top clocks | 121 W | 56 W |
+    | Bare metal, forced top clocks, no clock gating | 160 W | 96 W |
+    | Bare metal, forced top clocks, clock gating | 109.6 W | 55 W |
+
+    Without clock gating, bare metal read 40 W more than Linux in the estimate and 39 W more at the wall, so the estimate is calibrated and the difference was real. Clock gating removed it: the estimate now matches Linux (55 against 56 W). At the wall bare metal is 11 W below Linux; the CPU side differs (Linux's other cores and its own load), so only the GPU estimate compares directly.
+  - Clock gating is on by default (`-DPOL_M4_NO_CG` turns it off). On Polaris the SMC runs it (`smu7_update_clock_gatings`). After the fan table, M4 sends one `EnableClockGatingFeature` 0x260 per feature in Linux's Polaris10 `cg_flags`, in Linux's order (17 messages, `smu74.h` masks):
+    1. `vi_common_set_clockgating_state_by_smu`: MC MGCG/LS, SDMA MGCG/LS, HDP MGCG/LS, BIF LS/MGCG, DRM LS, ROM;
+    2. `gfx_v8_0_polaris_update_gfx_clock_gating`: CGCG, CGLS, 3D CG, 3D LS, MGCG (CPF, RLC and others), RLC LS, CP LS.
+
+    M4 prints the resulting registers. All six match Linux: `RLC_CGTT_MGCG_OVERRIDE` ffffffe0, `RLC_CGCG_CGLS_CTRL` and `_3D` 0001003f, `CP_MEM_SLP_CNTL` and `RLC_MEM_SLP_CNTL` 00020201, `HDP_MEM_POWER_LS` 00000903. M2/M3a/M3b pass, decode stays at 203.7 tok/s and prefill at 22 ms: the RLC wakes the GFX clocks for each dispatch without changes to the launch path.
+  - With PowerTune, M3a/M3b pass, decode stays at 203.8 tok/s and prefill at 22 ms for 23 tokens; this model never reaches the limit.
+  - `API_GetSclkFrequency` returns an average. With the 20 ms settle of M4c it reads below each level (~1280 MHz at the top), with or without PowerTune. Decode confirms the clock is at full speed.
+  - M4 now prints the SMC's package power estimate (`pkg(W)`).
+  - AVFS is on by default (`-DPOL_M4_NO_AVFS` turns it off). It follows `polaris10_thermal_avfs_enable`, between the thermal alert and the fan table:
+    1. `SetGBDroopSettings` 0x305 with the VBIOS `ASIC_ProfilingInfo` v3.6 enables (0x5 here);
+    2. `EnableAvfs` 0x26A;
+    3. `ApplyAvfsCksOffVoltage` 0x415, which Linux always sends on P20/P21 parts (this card is 67DF rev E7).
+  - Its tables come with the capture. BTCGB/AVFSGB and `MaxVoltage` are inside the DPM table, already captured. `AvfsMeanNSigma` and `AvfsSclkOffsetTable` (header fields 26 and 27) are now their own regions. `tools/polaris_dpm_capture.py` also emits the droop argument and the CKS-off flag.
+  - No `PerformBtc`: Linux leaves `avfs_btc_param` at 0 on Polaris, so it never sends it.
+  - Result: M4 reads `FEATURE_STATUS.AVS_ON` = 1 (printed as `avfs=`). Levels 3–6 run 100–175 mV lower (level 4: 1006 against 1181 mV), and level 7 runs at 1162 mV (1150 without; Linux 1193). M3a/M3b pass, decode stays at 203.8 tok/s, and `/prof` is unchanged (4.6 ms per token).
+  - AVFS's power saving is not measured yet (`pkg_w` with and without it, under load).
+- **Several RX 580s** (first step towards models larger than one card):
+  - The board firmware runs the AMD GOP on the boot VGA card only. On the second card the GOP's `DriverBinding.Supported` succeeds but `Start` returns `EFI_UNSUPPORTED`, with or without a monitor, so its memory stays untrained (`CONFIG_MEMSIZE` = 0; Linux logs "GPU posting now...").
+  - `polaris_post.inc` runs before `ExitBootServices`. For every card of a supported SKU (1002:67DF, 6FDF, 67C4, 67C7, as in `pci_ids.inc`) with `CONFIG_MEMSIZE` = 0, it runs the card's own VBIOS `ASIC_Init` table through an AtomBIOS interpreter, as amdgpu does. It reads the ROM from `PciIo.RomImage`. Only 67DF has been POSTed on hardware.
+  - The real run only follows a dry run that ended cleanly (no abort, unknown opcode or missing table); otherwise the card is left cold and logged (`dry run failed: not POSTed`).
+  - The interpreter (`polaris_atom.inc`, ~1200 lines) is a port of Linux's `atom.c`, kept line for line with its Python twin `tools/atombios.py`.
+    - Dry mode fakes the register reads and hashes every write. A Linux harness that includes the `.inc` as is gives the same op, read and write counts and hash as the Python port on `ASIC_Init` and on all 81 command tables of the ROM. The bare-metal dry run prints that hash too.
+    - On the card: 52674 ops, 1499 register writes, 182 table calls. `CONFIG_MEMSIZE` goes 0 -> 8192 MiB.
+    - Each step also goes to the non-volatile variable `LlmPost`, readable from Linux after a hang.
+  - Driver state per card: the block from `pol_dev_begin` to `pol_dev_end` (MMIO and BARs, CP/SDMA rings, SMU, VRAM allocator, PM4 buffers) is swapped with the card's slot by `pol_dev_select` (`POL_MAX_DEV` = 4). The code that uses it is unchanged.
+    - The sysmem pool (every card's AGP aperture maps the same pages) and the HAL vtable are shared.
+    - The SMC image choice and the DPM check use the card's own PCI record and config space.
+  - `gpu_probe` runs M2, M2b, M2c, M4, M3a and M3b on every card, then starts the engine on card 0.
+  - DPM captures are one local descriptor per card (see M4 above). M4 picks the one that matches the card it brings up.
+  - Result, two RX 580s:
+
+    | | Card 1 (bus 1) | Card 2 (bus 2) |
+    |---|---|---|
+    | POSTed by | firmware GOP | AtomBIOS interpreter |
+    | M2, M2b, M2c, M3a, M3b | PASS | PASS |
+    | DPM levels 0-7 (MHz) | 195 ... 900 | 356 ... 946 |
+    | Forced top clocks | 1288 / 2000 MHz | 1411 / 2000 MHz |
+    | SMC power at top | 75 W | 91 W |

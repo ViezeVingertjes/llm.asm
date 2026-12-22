@@ -33,6 +33,7 @@ POL_EOP_SIZE    equ 8               ; order_base_2(2048/4) - 1
 POL_FENCE_SEQ   equ 0xc0ffee01
 POL_M2_BASE     equ 0x1000
 POL_NOP         equ PACKET3(PACKET3_NOP, 0x3fff)
+POL_MAX_DEV     equ 4               ; RX 580s driven at once (pol_dev_select)
 
 
 %macro PRD 1
@@ -101,6 +102,8 @@ pol_vram_peek:
 %include "drivers/amd_polaris10/polaris_sdma.inc"
 %include "drivers/amd_polaris10/polaris_hal.inc"
 %include "drivers/amd_polaris10/polaris_m3.inc"
+%include "drivers/amd_polaris10/polaris_dpm.inc"
+%include "drivers/amd_polaris10/polaris_post.inc"
 
 ; ----------------------------------------------------------------------------
 ; pol_fixup_bar_lengths - runs before build_tables. Some board firmware only
@@ -154,7 +157,10 @@ pol_fixup_bar_lengths:
     ret
 
 ; ----------------------------------------------------------------------------
-; gpu_probe - shell `gpu` command and boot-time entry for the Polaris target
+; gpu_probe - shell `gpu` command and boot-time entry for the Polaris target:
+; bring up every RX 580 (up to POL_MAX_DEV), each with its own
+; driver state (pol_dev_select), then start the engine on card 0. Cards past
+; the boot VGA one were POSTed by polaris_post.inc before ExitBootServices.
 ; ----------------------------------------------------------------------------
 gpu_probe:
     cmp byte [pol_engines_up],0
@@ -174,21 +180,103 @@ gpu_probe:
     lea r12,[pci_list]
     mov r13d,[pci_count]
     xor ebx,ebx
+    mov dword [pol_dev_count],0
 .find:
     cmp ebx,r13d
-    jae .none
+    jae .all
     mov eax,[r12+4]
     call gpu_match_pci_id
     test rax,rax
-    jnz .found
+    jz .skip
+    cmp dword [pol_dev_count],POL_MAX_DEV
+    jae .all
+    mov ecx,[pol_dev_count]
+    call pol_dev_select
+    call pol_card_init
+    test eax,eax
+    setnz al
+    mov ecx,[pol_dev_count]
+    lea rdx,[pol_dev_ok]
+    mov [rdx+rcx],al
+    inc dword [pol_dev_count]
+.skip:
     add r12,64
     inc ebx
     jmp .find
-.none:
+.all:
+    cmp dword [pol_dev_count],0
+    jne .some
     lea rdi,[k_pol_none]
     call puts
     jmp .done
-.found:
+.some:
+    xor ecx,ecx
+    call pol_dev_select
+%ifdef QWEN35_ENGINE
+    cmp byte [pol_dev_ok],0
+    je .done
+    call pol_run_qwen35
+%endif
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; pol_dev_select(ecx = card): park the current card's state in its slot,
+; load card ecx's. Leaves r15 = its MMIO. Keeps every register but rax.
+pol_dev_select:
+    cmp ecx,[pol_dev_cur]
+    je .r15
+    push rcx
+    push rsi
+    push rdi
+    mov eax,[pol_dev_cur]
+    imul eax,eax,POL_DEV_BYTES
+    lea rdi,[pol_dev_slots]
+    add rdi,rax
+    lea rsi,[pol_dev_begin]
+    mov ecx,POL_DEV_BYTES/8
+    rep movsq
+    mov ecx,[rsp+16]
+    mov [pol_dev_cur],ecx
+    mov eax,ecx
+    imul eax,eax,POL_DEV_BYTES
+    lea rsi,[pol_dev_slots]
+    add rsi,rax
+    lea rdi,[pol_dev_begin]
+    mov ecx,POL_DEV_BYTES/8
+    rep movsq
+    pop rdi
+    pop rsi
+    pop rcx
+.r15:
+    mov r15,[pol_mmio]
+    ret
+
+; ----------------------------------------------------------------------------
+; pol_card_init(r12 = pci_list record, ebx = its index, rax = PCI ID entry)
+;   -> eax = 1 when M2..M3b passed. Runs in the selected card's state.
+; ----------------------------------------------------------------------------
+pol_card_init:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    lea rdi,[k_pol_card]
+    mov esi,[pol_dev_cur]
+    call pol_field
+    mov [pol_pci_rec],r12
+    lea rdi,[k_pol_bus]
+    movzx esi,byte [r12+1]
+    call pol_field
+    cmp dword [pol_dev_cur],0
+    jne .named                          ; HUD identity: card 0
     mov ecx,[r12+4]
     mov [gpu_pci_id],ecx
     lea rsi,[gpu_pci_id_table]
@@ -203,31 +291,51 @@ gpu_probe:
     mov [gpu_tdp_ptr],rdx
     mov rdi,[gpu_name_ptr]
     call puts
+.named:
     call nl
 
     ; Polaris BARs: 0/1 = 64-bit VRAM, 2/3 = 64-bit doorbells, 4 = IO, 5 = MMIO
     mov rax,[r12+8]
     mov [pol_vram_bar],rax
-    mov [gpu_bar1],rax
     mov rax,[r12+24]
     mov [pol_db_bar],rax
-    mov [gpu_bar3],rax
     mov rax,[r12+48]
     mov [pol_mmio],rax
+    cmp dword [pol_dev_cur],0
+    jne .bar_len
+    mov rax,[pol_vram_bar]
+    mov [gpu_bar1],rax
+    mov rax,[pol_db_bar]
+    mov [gpu_bar3],rax
+    mov rax,[pol_mmio]
     mov [gpu_bar0],rax
+.bar_len:
     mov eax,ebx
     shl rax,6
     lea rdx,[bar_lengths]
     add rdx,rax
     mov rax,[rdx+8]
+    ; With a resizable BAR this can be all VRAM. The engine puts its weights
+    ; past the window, so use no more of it than a card without one has.
+    mov ecx,0x10000000
+    cmp rax,rcx
+    cmova rax,rcx
     mov [pol_vram_bar_len],rax
     mov rax,[rdx+48]
     mov [pol_mmio_len],rax
 
-    ; PCI COMMAND: Memory Space + Bus Master
-    mov rbp,[gpu_ecam]
+    ; PCI COMMAND: Memory Space + Bus Master (ECAM: base + bus << 20 + devfn << 12)
+    mov rbp,[mcfg]
     test rbp,rbp
     jz .bars
+    mov rbp,[rbp+44]
+    movzx eax,byte [r12+1]
+    shl eax,20
+    add rbp,rax
+    movzx eax,byte [r12]
+    shl eax,12
+    add rbp,rax
+    mov [pol_ecam],rbp
     mov ax,[rbp+4]
     or ax,0x0006
     mov [rbp+4],ax
@@ -254,6 +362,7 @@ gpu_probe:
     call nl
 
     ; BAR5 must be an assigned, firmware-described (hence identity-mapped UC) window.
+    xor eax,eax
     mov r15,[pol_mmio]
     test r15,r15
     jz .no_mmio
@@ -282,27 +391,32 @@ gpu_probe:
 
     call pol_run_m2
     test eax,eax
-    jz .done
+    jz .out
     call pol_run_m2b
     test eax,eax
-    jz .done
+    jz .out
     call pol_run_m2c
     test eax,eax
-    jz .done
+    jz .out
+    call pol_run_m4                     ; rated clocks (no capture: boot clocks)
+    cmp eax,POL_M4_PARTIAL
+    jne .m4_done
+    lea rdi,[k_pol_m4_partial]
+    call puts
+    call nl
+    xor eax,eax                         ; the card stays out of the engine
+    jmp .out
+.m4_done:
     call pol_run_m3
     test eax,eax
-    jz .done
+    jz .out
     call pol_run_m3b
-%ifdef QWEN35_ENGINE
-    test eax,eax
-    jz .done
-    call pol_run_qwen35
-%endif
-    jmp .done
+    jmp .out
 .no_mmio:
     lea rdi,[k_pol_nommio]
     call puts
-.done:
+    xor eax,eax
+.out:
     pop r15
     pop r14
     pop r13
@@ -331,6 +445,25 @@ pol_query_telemetry:
     PRD mmGRBM_STATUS
     shr eax,31                      ; GUI_ACTIVE
     mov [hud_pstate_num],eax
+.out:
+    pop r15
+    ret
+
+; pol_read_pkg_w - SMC package power estimate (PPSMC_MSG_GetCurrPkgPwr, W)
+; -> [hud_pkg_w], once M4 has the SMC running DPM (0 without EnableCac)
+pol_read_pkg_w:
+    push r15
+    mov r15,[pol_mmio]
+    test r15,r15
+    jz .out
+    cmp byte [pol_smc_dpm],0
+    je .out
+    mov edi,PPSMC_MSG_GetCurrPkgPwr
+    xor esi,esi
+    call pol_smc_msg
+    PRD mmSMC_MSG_ARG_0
+    shr eax,8                       ; 8.8 W
+    mov [hud_pkg_w],eax
 .out:
     pop r15
     ret

@@ -1,9 +1,10 @@
 # Target profile: AMD Polaris 10/20/30 (Ellesmere, GCN4, gfx803)
 # Target SKUs: RX 470/480/570/580/590 (67DF), RX 580 2048SP (6FDF), Pro WX 7100 (67C4), WX 5100 (67C7)
-# Status: BARE-METAL (UEFI), the Qwen3.5 engine on a gfx803 kernel pack, one card at its boot
-#   clocks. No Linux-static userland.
-#   make TARGET=amd-polaris10                          -> bin/BOOTX64.EFI (bring-up: test pack)
+# Status: BARE-METAL (UEFI), the Qwen3.5 engine on a gfx803 kernel pack; every card posted, DPM
+#   from local board captures. No Linux-static userland.
+#   make TARGET=amd-polaris10                          -> bin/BOOTX64.EFI (bring-up: POST, test pack)
 #   make -C baremetal TARGET=amd-polaris10 qwen35-efi  -> build/BOOTX64_QWEN35.EFI (engine)
+#   Board DPM captures stay local and opt-in: NASMFLAGS=-DPOL_DPM_LOCAL (see PORTING_POLARIS.md, M4).
 # Notes:
 #   - The UEFI GOP option ROM posts the ASIC; the driver direct-loads RLC + MEC microcode,
 #     programs one MEC HQD (no KIQ/HWS, VMID 0) and runs a hand-encoded gfx803 smoke kernel.
