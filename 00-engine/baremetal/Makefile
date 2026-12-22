@@ -232,7 +232,7 @@ $(BMNET)/nasm.flags: $(BMNET)/nasm.flags.force
 	@printf '%s\n' '$(BMNET_DEFS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
-$(BMNET)/BOOTX64.EFI: bmnet.asm efi_header.inc hal/net_ops.inc $(wildcard drivers/net_snp/*.inc net/*.inc) $(BMNET)/nasm.flags
+$(BMNET)/BOOTX64.EFI: bmnet.asm $(wildcard efi_*.inc) hal/net_ops.inc $(wildcard drivers/net_snp/*.inc net/*.inc) $(BMNET)/nasm.flags
 	mkdir -p $(@D)
 	nasm -Werror $(BMNET_DEFS) -f bin $< -o $@
 
@@ -272,7 +272,7 @@ $(BMLOAD)/nasm.flags: $(BMLOAD)/nasm.flags.force
 $(BMLOAD)/manifest.inc: $(BMLOAD)/manifest.key $(BMLOAD_FILES) tests/bmload_manifest.py
 	python3 tests/bmload_manifest.py $@ $(BMLOAD_SERVER) $(BMLOAD_FILES)
 
-$(BMLOAD)/BOOTX64.EFI: bmload.asm efi_header.inc hal/net_ops.inc $(wildcard drivers/net_snp/*.inc net/*.inc load/*.inc) $(GEN)/q35_text.inc $(GEN)/dense_text.inc $(BMLOAD)/manifest.inc $(BMLOAD)/nasm.flags
+$(BMLOAD)/BOOTX64.EFI: bmload.asm $(wildcard efi_*.inc) hal/net_ops.inc $(wildcard drivers/net_snp/*.inc net/*.inc load/*.inc) $(GEN)/q35_text.inc $(GEN)/dense_text.inc $(BMLOAD)/manifest.inc $(BMLOAD)/nasm.flags
 	nasm -Werror -I$(BMLOAD)/ -I$(GEN)/ -I../kernels/sm86/dense/ -I../../shared/ $(BMLOAD_DEFS) -f bin $< -o $@
 
 build/libbmload_test.so: tests/native_bmload_test.asm load/sha256.inc load/sha256_data.inc load/http_get.inc load/gguf_check.inc load/load_bss.inc load/bm_model.inc $(GEN)/q35_text.inc $(GEN)/dense_text.inc | build
