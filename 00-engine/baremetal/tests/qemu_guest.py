@@ -70,12 +70,17 @@ class Guest:
         assert reply.status == 200, f"{method} {path}: {reply.status}"
         return reply
 
+    def monitor(self, line):
+        """Give QEMU a command; the connection to close once it is done."""
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(os.path.join(self.work, "monitor"))
+        s.sendall(f"{line}\n".encode())
+        return s
+
     def screen(self):
         """The pixels on the display right now."""
         path = os.path.join(self.work, "screen.ppm")
-        with socket.socket(socket.AF_UNIX) as s:
-            s.connect(os.path.join(self.work, "monitor"))
-            s.sendall(f"screendump {path}\n".encode())
+        with self.monitor(f"screendump {path}"):
             end = time.monotonic() + 5
             size = -1
             while time.monotonic() < end:       # complete once it stops growing

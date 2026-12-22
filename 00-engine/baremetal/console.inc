@@ -926,6 +926,19 @@ read_key_dual:
     ; Poll bare-metal NIC in guest RAM (0 VMEXITs!) for ~4 ms before touching
     ; COM1/PS2 I/O ports so QEMU's main I/O thread (tap/e1000) never starves!
     call net_idle_4ms
+    cmp byte [net_news],0
+    je .no_news
+    ; The network came up. The panels show the address; COM1 gets the full text.
+    mov byte [net_news],0
+    push rax
+    mov al,[draw_enabled]
+    mov byte [draw_enabled],0
+    push rax
+    call net_print_status
+    pop rax
+    mov [draw_enabled],al
+    pop rax
+.no_news:
 %ifdef QWEN35_ENGINE
     call tui_hud_idle_tick
 %endif
@@ -1283,6 +1296,16 @@ shell:
     jnz .ready
     call mouse_tick                     ; cursor only: the shell has no use for clicks
     call net_idle_4ms
+    cmp byte [net_news],0
+    je .read
+    ; The network came up: say so, then show the line typed so far again
+    mov byte [net_news],0
+    lea rdi,[cmdline]
+    mov byte [rdi+rbx],0
+    call nl
+    call net_print_status
+    say prompt
+    say cmdline
     jmp .read
 .ready:
     cmp al,13

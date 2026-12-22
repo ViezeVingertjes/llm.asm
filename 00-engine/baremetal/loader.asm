@@ -369,7 +369,7 @@ entry:
     say xhci_ready_msg
 .xhci_done:
 %ifndef QWEN35_ENGINE
-    call net_stack_init
+    call net_stack_start
 %endif
 %ifdef GPU_SIM
     call sim_probe
@@ -378,7 +378,7 @@ entry:
 %endif
     cmp byte [net_up],0
     jne .enter_shell
-    call net_stack_init
+    call net_stack_start
 .enter_shell:
     jmp shell
 fail:

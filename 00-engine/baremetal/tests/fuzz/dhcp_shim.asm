@@ -31,6 +31,8 @@ dhcp_offered_ip:   resd 1
 dhcp_server_ip:    resd 1
 dhcp_offered_mask: resd 1
 dhcp_offered_gw:   resd 1
+dhcp_t_start:      resq 1
+dhcp_t_sent:       resq 1
 alignb 64
 net_tx_max:        resq 1
 net_tx_count:      resq 1
@@ -60,7 +62,6 @@ net_pseudo_cksum:
 net_now_ms:
     xor eax,eax
     ret
-net_poll_rx_only:
 net_arp_announce:
     ret
 

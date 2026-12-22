@@ -355,14 +355,9 @@ net_dhcp_rx:
     ret
 
 ; ----------------------------------------------------------------------------
-; net_dhcp_acquire() -> eax = 1 if DHCP bound, 0 if static fallback bound
-; Runs ~3.5 second DISCOVER->OFFER->REQUEST->ACK loop using ACPI PM timer.
+; net_dhcp_start() - send the first DISCOVER; net_dhcp_tick does the rest
 ; ----------------------------------------------------------------------------
-net_dhcp_acquire:
-    push rbx
-    push r12
-    push r13
-
+net_dhcp_start:
     ; Generate unique transaction ID from MAC + TSC
     rdtsc
     xor eax,[net_mac+2]
@@ -374,75 +369,48 @@ net_dhcp_acquire:
     mov dword [dhcp_offered_gw],0
     mov byte [dhcp_state],DHCP_STATE_DISCOVER
     mov byte [dhcp_bcast],0             ; start with standard unicast (0x0000), toggle on retry
-    mov byte [net_dhcp_ok],0
-    mov dword [net_ip],0
-
-    ; Send initial DISCOVER
-    mov edi,1
-    call net_dhcp_send_msg
-
     call net_now_ms
-    mov r12,rax                         ; t_start
-    mov r13,rax                         ; t_last_tx
+    mov [dhcp_t_start],rax
+    mov [dhcp_t_sent],rax
+    mov edi,1
+    jmp net_dhcp_send_msg
 
-.loop:
-    call net_poll_rx_only
+; ----------------------------------------------------------------------------
+; net_dhcp_tick() -> eax = 1 once there is an address: from DHCP, or the static
+; one after 9 s (allows dnsmasq 1-3s ping-check!)
+; ----------------------------------------------------------------------------
+net_dhcp_tick:
     cmp byte [dhcp_state],DHCP_STATE_BOUND
-    je .bound
-
+    je .done
     call net_now_ms
-    mov rbx,rax
-    sub rbx,r12
-    cmp rbx,9000                        ; 9.0s total timeout (allows dnsmasq 1-3s ping-check!)
+    mov rcx,rax
+    sub rcx,[dhcp_t_start]
+    cmp rcx,9000
     jae .timeout
-
-    mov rbx,rax
-    sub rbx,r13
+    mov rcx,rax
+    sub rcx,[dhcp_t_sent]
+    mov edi,1                           ; retry DISCOVER every 1.8 s
+    mov edx,1800
     cmp byte [dhcp_state],DHCP_STATE_REQUEST
-    je .chk_req_retry
-    cmp rbx,1800                        ; retry DISCOVER every 1.8s (alternating unicast/bcast)
-    jb .spin
-    mov r13,rax
-    xor byte [dhcp_bcast],1
-    mov edi,1
+    jne .due
+    mov edi,3                           ; and REQUEST every 0.9 s
+    mov edx,900
+.due:
+    cmp rcx,rdx
+    jb .wait
+    mov [dhcp_t_sent],rax
+    xor byte [dhcp_bcast],1             ; alternate unicast/broadcast
     call net_dhcp_send_msg
-    jmp .spin
-
-.chk_req_retry:
-    cmp rbx,900                         ; retry REQUEST every 0.9s
-    jb .spin
-    mov r13,rax
-    xor byte [dhcp_bcast],1
-    mov edi,3
-    call net_dhcp_send_msg
-
-.spin:
-    mov ecx,500
-.sp_p:
-    pause
-    dec ecx
-    jnz .sp_p
-    jmp .loop
-
-.bound:
-    ; Announce new DHCP IP via Gratuitous ARP!
-    call net_arp_announce
-    mov eax,1
-    pop r13
-    pop r12
-    pop rbx
+.wait:
+    xor eax,eax
     ret
-
 .timeout:
     ; Clean static fallback: 192.168.1.250/24, gateway 192.168.1.1
     mov byte [dhcp_state],DHCP_STATE_IDLE
     mov dword [net_ip],NET_STATIC_IP
     mov dword [net_mask],NET_STATIC_MASK
     mov dword [net_gw],NET_STATIC_GW
-    mov byte [net_dhcp_ok],0
+.done:
     call net_arp_announce
-    xor eax,eax
-    pop r13
-    pop r12
-    pop rbx
+    mov eax,1
     ret

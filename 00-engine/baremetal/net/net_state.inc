@@ -16,6 +16,8 @@ net_dhcp_ok:        resb 1
 net_in_infer:       resb 1              ; an engine call is running beside the network
 dhcp_state:         resb 1
 dhcp_bcast:         resb 1
+net_boot:           resb 1              ; NET_BOOT_*: how far net_boot_tick is
+net_news:           resb 1              ; the address is set, but not printed yet
 reserve_align 8
 net_mac:            resb 8
 net_ip:             resd 1
@@ -28,6 +30,9 @@ dhcp_offered_ip:    resd 1
 dhcp_server_ip:     resd 1
 dhcp_offered_mask:  resd 1
 dhcp_offered_gw:    resd 1
+net_link_until:     resq 1              ; stop waiting for the link at this time (ms)
+dhcp_t_start:       resq 1
+dhcp_t_sent:        resq 1
 net_pm_ticks:       resq 1
 net_tsc_base:       resq 1
 net_tsc_per_ms:     resq 1

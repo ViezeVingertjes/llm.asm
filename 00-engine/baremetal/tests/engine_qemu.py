@@ -195,6 +195,7 @@ def run(name, disk, work):
     try:
         guest.wait_for(b"Online", 60)
         reply_done(guest, guest.log.index(b"Online"))
+        guest.wait_for(b" http_reqs=", 15)      # the last line about the network
         check(guest)
         guest.type("/shutdown\r")
         assert guest.proc.wait(timeout=10) == 0

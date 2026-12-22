@@ -9,8 +9,9 @@ Scenarios (default: all that this host can run):
           the rest must carry on (needs --fault-efi)
   fault2  the same with -DCPU_FAULT_TEST=2: instead of the overrun, a CPU crashes
           with the scheduler's lock while the boot CPU runs a thread
-  net     one CPU, e1000: HTTP must still answer while the prompt sleeps
-  lan     as net, on a segment with 100 broadcast frames per second
+  net     one CPU, e1000: the cable is plugged in after the prompt appears, and
+          HTTP must still answer while the prompt sleeps
+  lan     as net, on a segment with 100 broadcast frames per second and no DHCP
   x2apic  four CPUs, firmware hands over in x2APIC mode (KVM only)
   c1e     AMD family 10h, where HLT can stop the timer: must poll, not sleep
 
@@ -94,7 +95,21 @@ def run(scenario):
             options["cpu"] = "phenom,vendor=AuthenticAMD"
         guest = boot(scenario, dict(zip(FAULTS, a.fault_efi))[scenario] if fault else a.efi, work, kvm, **options)
         try:
+            if scenario == "net":
+                guest.monitor("set_link n0 off").close()
             guest.wait_for(PROMPT, 60)
+            if scenario in ("net", "lan"):
+                # The prompt does not wait for the address, which appears later
+                assert b"http://" not in guest.log, "the prompt waited for the network"
+                guest.type("hel")               # must survive the message
+                if scenario == "net":
+                    time.sleep(2)
+                    assert b"http://" not in guest.log, "an address without a link"
+                    guest.monitor("set_link n0 on").close()
+                address = b"(DHCP)" if scenario == "net" else b"(STATIC)"
+                guest.wait_for(address, 15)
+                guest.wait_for(PROMPT + b"hel", 5, guest.log.index(address))
+                assert "help" in command(guest, "p")[0]
             stop = threading.Event()
             if scenario == "lan":
                 threading.Thread(target=lan.chatter, args=(stop,), daemon=True).start()

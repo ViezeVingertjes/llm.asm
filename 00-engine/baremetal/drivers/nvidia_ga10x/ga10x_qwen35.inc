@@ -827,7 +827,7 @@ ga102_run_qwen35:
     mov [rbx+184],rax                   ; ENV_NET_POLL_RX
     lea rax,[net_arp_announce]
     mov [rbx+192],rax                   ; ENV_NET_ANNOUNCE
-    lea rax,[net_stack_init]
+    lea rax,[net_stack_start]
     mov [rbx+200],rax                   ; ENV_NET_INIT
     lea rax,[llm_ops_table]
     mov [rbx+208],rax                   ; ENV_LLM_OPS
