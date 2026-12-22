@@ -336,6 +336,7 @@ entry:
     call install_descriptors
     call setup_cpu
     call build_tables
+    call threads_init
     call install_pat
     say survived
     field k_retry,[retry_seen]
@@ -605,6 +606,7 @@ check_model:
 %include "runtime.inc"
 %include "idle.inc"
 %include "smp.inc"
+%include "threads.inc"
 %include "console.inc"
 %include "mouse.inc"
 %include "drivers/usb_xhci/xhci_kbd.inc"

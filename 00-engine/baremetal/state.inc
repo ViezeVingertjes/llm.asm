@@ -43,7 +43,24 @@ madt: resq 1
 ap_boot_page: resq 1
 cpu_areas: resq 1
 boot_cpu_id: resd 1
-resd 1
+threads_cpu: resd 1                     ; APIC ID of the CPU that runs threads, or -1
+threads_rsp: resq 1                     ; its stack outside of them
+threads_ready: resq 2
+thread_cur: resq 1
+sleep_sem: resb 24
+threads_busy: resd 1
+threads_live: resd 1
+threads_asleep: resd 1
+threads_dead: resd 1
+sched_lock: resd 1
+test_asks: resd 1                       ; threads_test has cleared the below
+test_state:
+test_mutex: resb 24
+test_done: resb 24
+test_sem: resb 24
+test_sum: resd 1
+test_passed: resd 1
+test_state_end:
 %ifdef QWEN35_ENGINE
 engine_area: resq 1                     ; CPU_AREA of the engine's CPU, or 0
 engine_fn: resq 1
@@ -94,6 +111,9 @@ exception_top:
 resb 65536
 stack_top:
 reserve_align 4096
+THREAD_MAX      equ 16
+THREAD_AREA     equ 0x8000              ; see threads.inc
+threads_area: resb THREAD_MAX*THREAD_AREA
 guest_workspace: resb 32*4096
 fw_tables: resb 43*4096
 fw_frames: resq 20563

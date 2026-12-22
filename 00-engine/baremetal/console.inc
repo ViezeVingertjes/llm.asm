@@ -1279,6 +1279,7 @@ shell:
     command c_net,net_print_status
     command c_idle,idle_status
     command c_cpus,smp_status
+    command c_threads,threads_status
     command c_shutdown,poweroff
     command c_reboot,reboot
     say unknown

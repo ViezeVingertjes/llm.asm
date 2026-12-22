@@ -1,11 +1,12 @@
-"""Boot the loader in QEMU/OVMF without a GPU: CPU start-up, idle sleep, input, HTTP.
+"""Boot the loader in QEMU/OVMF without a GPU: CPU start-up, threads, idle sleep, input, HTTP.
 
 usage: loader_qemu.py EFI LOG [--scenario NAME] [--max-idle PERCENT] [--fault-efi EFI] [--tcg]
 
 Scenarios (default: all that this host can run):
   plain   four CPUs: each must run a job, then sleep; no NIC
   fault   as plain with EFI built with -DCPU_FAULT_TEST: the job crashes on one
-          CPU, and the others must carry on (needs --fault-efi)
+          CPU, a thread overruns its stack on another, and the rest must carry
+          on (needs --fault-efi)
   net     one CPU, e1000: HTTP must still answer while the prompt sleeps
   lan     as net, on a segment with 100 broadcast frames per second
   x2apic  four CPUs, firmware hands over in x2APIC mode (KVM only)
@@ -68,6 +69,10 @@ def command(guest, line, timeout=10):
     return guest.log[start:].decode(errors="replace"), time.monotonic() - t0
 
 
+def fields(text):
+    return [int(v, 16) for v in re.findall(r"=([0-9A-F]{16})", text)]
+
+
 def run(scenario):
     with tempfile.TemporaryDirectory(prefix="loader-qemu-", dir=os.environ.get("TMPDIR")) as work:
         options = {"cpus": 4 if scenario in ("plain", "fault", "x2apic") else 1, "devices": ["-net", "none"]}
@@ -102,9 +107,18 @@ def run(scenario):
             assert values["ticks"] >= values["sleeps"] and values["stray"] == 0, status
             assert values["x2apic"] == (scenario == "x2apic"), status
             cpus, _ = command(guest, "cpus")
-            found = [int(v, 16) for v in re.findall(r"=([0-9A-F]{16})", cpus)]
+            found = fields(cpus)
             good = guest.cpus - (scenario == "fault")
             assert found[-3:] == [guest.cpus, good, good], f"want {guest.cpus} CPUs found, {good} good: {cpus}"
+            threads, _ = command(guest, "threads")
+            if scenario == "fault":
+                # The thread on the other CPU overran its stack: a page fault, and no more threads
+                assert "vector=000000000000000E" in threads and fields(threads)[-1] == 0, threads
+                threads, _ = command(guest, "threads")
+                assert fields(threads) == [0, 0], f"threads ran after the crash: {threads}"
+            else:
+                want = [15, 15 if guest.cpus > 1 else 0]
+                assert fields(threads) == want, f"want all four parts (F) passed: {threads}"
             before = guest.screen()
             command(guest, "help")
             assert guest.screen() != before, "the display no longer shows shell output"

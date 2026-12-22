@@ -28,7 +28,8 @@ MSR_X2APIC_ICR  equ 0x830
 CPU_AREA        equ 0x10000
 CPU_IST_TOP     equ 0x2000
 CPU_MAX         equ 255
-CPU_GDT         equ 0                   ; private: LTR marks the TSS busy
+CPU_GDT         equ 0                   ; private: LTR marks the TSS busy, and
+                                        ; cpu_offset finds the area by it
 CPU_TSS         equ 64
 CPU_ID          equ 192                 ; dd APIC ID
 CPU_STATE       equ 196                 ; dd CPU_*
@@ -74,23 +75,36 @@ CPU_DEAD        equ 4                   ; did not start in time, or crashed
 on_started_cpu:
     push rax
     push rcx
-    mov rax,rsp                         ; its stacks are in its CPU_AREA
+    call cpu_offset
+    pop rcx
+    pop rax
+    ret
+
+; -> rax = this CPU's CPU_AREA as an offset into cpu_areas and CF = 1, or CF = 0
+; on the boot CPU. Works on any stack: each area holds its CPU's GDT. Clobbers rcx.
+cpu_offset:
+    sub rsp,16
+    sgdt [rsp+6]
+    mov rax,[rsp+8]                     ; its base
+    add rsp,16
     sub rax,[cpu_areas]
     imul ecx,[cpu_count],CPU_AREA
     cmp rax,rcx
-    pop rcx
-    pop rax
     ret
 
 ; Mark this CPU dead if it is a started one, so nobody waits for it. Called on
 ; the way to a final halt: clobbers registers.
 cpu_dead:
-    call on_started_cpu
+    call cpu_offset
     jnc .ret
-    mov rax,rsp
-    sub rax,[cpu_areas]
-    and rax,-CPU_AREA
     add rax,[cpu_areas]
+    cmp dword [threads_busy],0
+    je .mark
+    mov ecx,[rax+CPU_ID]
+    cmp ecx,[threads_cpu]
+    jne .mark
+    mov dword [threads_dead],1
+.mark:
     mov dword [rax+CPU_STATE],CPU_DEAD
 .ret:
     ret
@@ -351,6 +365,22 @@ cpus_ready:
 .ret:
     ret
 
+; -> rax = area of the first CPU that waits for a job, or 0
+first_ready_cpu:
+    mov rax,[cpu_areas]
+    mov ecx,[cpu_count]
+.next:
+    sub ecx,1
+    jb .none
+    cmp dword [rax+CPU_STATE],CPU_READY
+    je .ret
+    add rax,CPU_AREA
+    jmp .next
+.none:
+    xor eax,eax
+.ret:
+    ret
+
 ; rdi = area of a ready CPU, rsi = function, rdx = its argument (in rdi there)
 cpu_run:
     mov [rdi+CPU_JOB],rsi
@@ -463,9 +493,7 @@ ap_start:
 .idle:
     cmp dword [r12+CPU_STATE],CPU_BUSY
     je .job
-    sti                                 ; an IPI sent since the check is held until
-    hlt                                 ; HLT has started, so none is missed
-    cli
+    call cpu_halt
     jmp .idle
 .job:
     mov rdi,[r12+CPU_ARG]

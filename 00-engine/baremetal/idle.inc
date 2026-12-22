@@ -2,8 +2,9 @@
 ; idle.inc - Local APIC timer and CPU sleep for the polled prompt loops
 ;
 ; The runtime stays polled: interrupts are masked everywhere except across the
-; one HLT in cpu_idle, so the engine and drivers never see an interrupt. The
-; only source is a one-shot local APIC timer that ends that HLT after 1 ms.
+; one HLT in cpu_halt, so the engine and drivers never see an interrupt. The
+; sources are a one-shot local APIC timer that ends the HLT in cpu_idle after
+; 1 ms, and other CPUs (VEC_WAKE).
 ; Firmware may leave other sources armed (I/O APIC lines, HPET, MSIs), so the
 ; timer has the top priority class and the TPR holds back every class below it.
 ; When the timer is missing, does not fire or may stop in HLT, cpu_idle spins.
@@ -240,11 +241,17 @@ cpu_idle:
     push rcx
     lapic_set LAPIC_TMR_INIT,[lapic_ticks_ms]
     inc qword [idle_sleeps]
-    sti                                 ; takes effect after HLT has started,
-    hlt                                 ; so an early tick still ends it
-    cli
+    call cpu_halt
     pop rcx
     pop rax
+    ret
+
+; Sleep until an interrupt. One that arrived since interrupts were masked counts:
+; STI takes effect after HLT has started, so none is missed.
+cpu_halt:
+    sti
+    hlt
+    cli
     ret
 
 cpu_spin:
