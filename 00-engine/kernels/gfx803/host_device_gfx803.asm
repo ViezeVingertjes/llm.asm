@@ -595,6 +595,35 @@ launch_ex:
     pop rdi
 .shp_done:
 %endif
+%ifndef G8_NO_KW
+    ; K-quant GEMVs with K % 4096 == 0 and no flags: k_gemv_<q>_w
+    ; (tools/gen_kw.py: 64 weights per lane, 16 or 8 rows per group)
+    mov eax,k_gemv_q4k_w
+    mov ecx,4                       ; log2 rows
+    cmp edi,k_gemv_q4k_1w
+    je .kw
+    mov eax,k_gemv_q5k_w
+    mov ecx,3
+    cmp edi,k_gemv_q5k_1w
+    je .kw
+    mov eax,k_gemv_q6k_w
+    cmp edi,k_gemv_q6k_1w
+    jne .kw_done
+.kw:
+    test dword [args+0x1c],4095
+    jnz .kw_done
+    cmp dword [args+0x24],0
+    jne .kw_done
+    mov edi,eax
+    mov eax,1
+    shl eax,cl
+    dec eax
+    add eax,[args+0x18]
+    shr eax,cl
+    mov r12d,eax
+    jmp .kq_done
+.kw_done:
+%endif
 %ifndef G8_NO_K4S
     ; Q4_K / Q5_K GEMVs with K % 512 == 0: k_gemv_q4k_s / k_gemv_q5k_s
     ; (tools/gen_kqs.py: one row per half-wave, x straight from memory,
@@ -873,6 +902,12 @@ g8_is_gemv:
     cmp eax,k_gemv_q5k_1w
     je .y
     cmp eax,k_gemv_q6k_1w
+    je .y
+    cmp eax,k_gemv_q4k_w
+    je .y
+    cmp eax,k_gemv_q5k_w
+    je .y
+    cmp eax,k_gemv_q6k_w
     je .y
     cmp eax,k_gemv_f32_4w
     je .y

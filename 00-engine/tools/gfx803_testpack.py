@@ -215,6 +215,19 @@ def t_kq_s(p, kind, m, k, nb, flags):
             dict(init=pf(y0), expect=pf(exp), arg=0x10), dict(init=pf(sc), arg=0x30)], tol=2e-4)
 
 
+def t_kq_w(p, kind, m, k, nb):
+    """k_gemv_<kind>_w: grid y = tokens, no flags"""
+    raw, w = kq_rows(p, kind, m, k)
+    x = p.u(nb * k)
+    exp = [v for b in range(nb) for v in gemv_ref(w, x[b * k:(b + 1) * k])]
+    rows = 16 if kind == "q4k" else 8
+    name = f"k_gemv_{kind}_w"
+    p.case(f"{name} M={m} K={k} T={nb}", name, ((m + rows - 1) // rows, nb),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0])],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(expect=pf(exp), arg=0x10)], tol=2e-4)
+
+
 def t_gemv_multi(p):
     k = 1024
     ms = [25, 16, 6, 7]                 # bounds 25, 41, 47 split rows of one wave
@@ -1006,6 +1019,13 @@ def main():
         t_kq_s(p, "q4k", 70, 2048, 1, 0)
         t_kq_s(p, "q5k", 9, 4096, 1, 1)
         t_kq_s(p, "q5k", 38, 512, 2, 3)
+    if "k_gemv_q4k_w" in p.k:
+        t_kq_w(p, "q4k", 37, 4096, 1)
+        t_kq_w(p, "q4k", 5, 12288, 2)
+        t_kq_w(p, "q5k", 19, 4096, 1)
+        t_kq_w(p, "q5k", 3, 8192, 2)
+        t_kq_w(p, "q6k", 19, 4096, 1)
+        t_kq_w(p, "q6k", 5, 12288, 2)
     if "k_embed_q4k" in p.k:
         t_embed_q4k(p, 4096)
         t_embed_q4k(p, 256)
