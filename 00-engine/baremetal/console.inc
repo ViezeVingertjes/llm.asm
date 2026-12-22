@@ -1296,14 +1296,42 @@ clear_screen:
 show_help:
     say help_msg
     ret
+; The keyboard controller resets most PCs. Without one its port reads 0xff.
+; Then the chipset's reset register, with a power cycle that also resets a hung
+; GPU, and last a triple fault.
 reboot:
     mov dx,0x64
+    mov ecx,100000                      ; about 0.1 s
 .wait:
     in al,dx
     test al,2
+    jz .ready
+    dec ecx
     jnz .wait
+    jmp .chipset
+.ready:
     mov al,0xfe
     out dx,al
+    mov ecx,100000
+.sent:
+    in al,dx
+    dec ecx
+    jnz .sent
+.chipset:
+    mov dx,0xcf9
+    mov al,0x0a
+    out dx,al
+    mov al,0x0e
+    out dx,al
+    mov ecx,1000000
+.cycle:
+    in al,0x80
+    dec ecx
+    jnz .cycle
+    push rcx
+    push rcx
+    lidt [rsp]
+    int3
     jmp halt
 poweroff:
     cmp byte [have_s5],1
