@@ -31,6 +31,11 @@ ELEMENT_BYTES = {
 }
 
 
+def shard_version(f):
+    info = os.fstat(f.fileno())
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print(__doc__, file=sys.stderr)
@@ -63,10 +68,12 @@ def main() -> int:
 
     tensors = []  # (name, meta, shard_path, shard_data_base)
     tensor_sources = {}
+    versions = {}
     layouts = {}  # shard path -> (payload size, tensor ranges)
     for path in shards:
         with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
+            versions[path] = shard_version(f)
+            size = versions[path][2]
             prefix = f.read(8)
             n = int.from_bytes(prefix, "little")
             if len(prefix) != 8 or n > size - 8:
@@ -157,6 +164,9 @@ def main() -> int:
             buf = memoryview(bytearray(min(off, CHUNK)))
             for path, group in groupby(tensors, key=lambda entry: entry[2]):
                 with open(path, "rb") as f:
+                    if shard_version(f) != versions[path]:
+                        print(f"shard changed since header validation: {path}", file=sys.stderr)
+                        return 2
                     for _, meta, _, base in group:
                         start, end = meta["data_offsets"]
                         f.seek(base + start)
@@ -167,6 +177,9 @@ def main() -> int:
                                 raise EOFError(f"truncated shard: {path}")
                             out.write(buf[:count])
                             left -= count
+                    if shard_version(f) != versions[path]:
+                        print(f"shard changed during copy: {path}", file=sys.stderr)
+                        return 2
             if existing is not None:
                 os.chmod(tmp_path, existing.st_mode & 0o777)
             out.flush()

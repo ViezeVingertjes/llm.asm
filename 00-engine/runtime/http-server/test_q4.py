@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPConnection
 import json
+import select
 import socket
 import struct
 import subprocess
@@ -12,8 +13,20 @@ import time
 from q4_smoke import HOST, TEXT, completion, launch, request, smoke, wait_metric
 
 cmd = [sys.argv[1], "--engine", sys.argv[2], "--model", "qwen4", "--port", "0"]
-bad = subprocess.run(cmd + ["--host", "0.0.0.0"], capture_output=True, timeout=3)
-assert bad.returncode == 1 and b"Usage" in bad.stderr
+
+
+def bad_cli(*args):
+    bad = subprocess.run([*cmd, *args], capture_output=True, timeout=3)
+    assert bad.returncode == 1 and b"Usage" in bad.stderr, args
+
+
+bad_cli("--host", "0.0.0.0")
+bad_cli("--q4-slots")
+bad_cli("--q4-slots", "4", "--q4-slots", "8")
+bad_cli("--engine-arg", "--slots")
+bad_cli("--engine-arg", "--slot-stream")
+for value in ("", "0", "1", "-2", "3", "15", "17", "32", "4x", "4294967300"):
+    bad_cli("--q4-slots", value)
 
 with launch(cmd) as port:
     pair = smoke(port)
@@ -53,7 +66,7 @@ with launch(cmd) as port:
 
 
 def submit(stack, port, prompt, limit):
-    client = HTTPConnection(HOST, port, timeout=5)
+    client = HTTPConnection(HOST, port, timeout=30)
     stack.callback(client.close)
     client.request("POST", TEXT, json.dumps(completion(prompt, limit)))
     return client
@@ -70,13 +83,19 @@ def check(client, prompt, limit):
     return result["id"]
 
 
-def queue_deadline():
+def fill(stack, port, count):
+    jobs = [(chr(65 + i) * (i + 1), 256 + i) for i in range(count)]
+    return [(submit(stack, port, *job), *job) for job in jobs]
+
+
+def queue_deadline(command, width):
     timeout_ms = 200
-    with launch(cmd + ["--queue-timeout-ms", str(timeout_ms)]) as port, ExitStack() as stack:
-        jobs = [("A", 256), ("BB", 257)]
-        peers = [submit(stack, port, *job) for job in jobs]
-        before = wait_metric(port, "q4_live_mask", minimum=3)
-        assert before["q4_live_mask"] == 3
+    full = (1 << width) - 1
+    with launch(command + ["--queue-timeout-ms", str(timeout_ms)]) as port, ExitStack() as stack:
+        peers = fill(stack, port, width)
+        before = wait_metric(port, "q4_live_mask", minimum=full)
+        assert before["q4_live_mask"] == full
+        assert before["q4_peak_live"] == width, before
 
         start = time.monotonic()
         queued = submit(stack, port, "queued", 1)
@@ -89,15 +108,97 @@ def queue_deadline():
         assert json.loads(response.read())["error"]["code"] == 503
         after = request(port, "/metrics")
         assert after["queue_timeouts_total"] == before["queue_timeouts_total"] + 1, after
-        assert after["q4_live_mask"] == 3 and after["q4_cancels_total"] == 0, after
+        assert after["q4_live_mask"] == full and after["q4_cancels_total"] == 0, after
+        assert after["q4_paired_steps_total"] > before["q4_paired_steps_total"], after
 
-        ids = {check(client, *job) for client, job in zip(peers, jobs)}
-        assert len(ids) == 2
+        ids = {check(*peer) for peer in peers}
+        assert len(ids) == width
         done = request(port, "/metrics")
         assert done["q4_live_mask"] == 0, done
-        assert done["completion_tokens_total"] == sum(limit for _, limit in jobs), done
+        assert done["q4_peak_live"] == width, done
+        assert done["completion_tokens_total"] == sum(limit for _, _, limit in peers), done
         assert request(port, TEXT, completion("queued", 1))["choices"][0]["text"] == "q"
-        print(f"2 slots: queue deadline {elapsed:.3f}s, 503 + Retry-After, peers and retry passed")
+        print(f"{width} slots: queue deadline {elapsed:.3f}s, 503 + Retry-After, peers and retry passed")
 
 
-queue_deadline()
+def pressure(port, width):
+    def reset(client):
+        client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        client.close()
+
+    with ExitStack() as stack:
+        full = (1 << width) - 1
+        peers = fill(stack, port, width - 1)
+        wait_metric(port, "q4_live_mask", minimum=full >> 1)
+        victim = submit(stack, port, "victim", 2048)
+        stats = wait_metric(port, "q4_live_mask", minimum=full)
+        assert stats["q4_live_mask"] == full
+
+        # Only the highest slot will be free. Queue more failed admissions
+        # than fit in one round, then a long job ahead of a short one.
+        dropped = submit(stack, port, "queued", 2048)
+        rejected = [submit(stack, port, "x" * 4096, 1) for _ in range(width + 1)]
+        head = submit(stack, port, "head", 2048)
+        # Count the queued clients before resetting one and submitting the tail.
+        expected = stats["http_requests_total"] + len(rejected) + 2
+        for probe in range(1, 21):
+            if request(port, "/metrics")["http_requests_total"] - probe == expected:
+                break
+        else:
+            raise AssertionError("backlog did not reach server")
+        tail = submit(stack, port, "tail", 3)
+        tail.sock.shutdown(socket.SHUT_WR)
+        reset(dropped)
+        assert request(port, "/health")["status"] == "ok"
+        assert not select.select([head.sock, tail.sock], [], [], 0)[0]
+        reset(victim)
+        for client in rejected:
+            response = client.getresponse()
+            assert response.status == 400
+            assert "context" in json.loads(response.read())["error"]["message"]
+        wait_metric(port, "q4_cancels_total")
+        stats = wait_metric(port, "q4_live_mask", minimum=full)
+        wait_metric(port, "q4_paired_steps_total", minimum=stats["q4_paired_steps_total"] + 3)
+        assert not select.select([tail.sock], [], [], 0)[0], "skipped the oldest queued request"
+        reset(head)
+        ids = {check(tail, "tail", 3)}
+        assert request(port, "/metrics")["q4_live_mask"] == full >> 1
+        ids.update(check(*peer) for peer in peers)
+        assert len(ids) == width
+        stats = request(port, "/metrics")
+        assert stats["q4_live_mask"] == 0, stats
+        assert stats["client_aborts_total"] == stats["q4_cancels_total"] == 2, stats
+        print(f"{width} slots: FIFO refill, cancellation and isolation passed", flush=True)
+
+
+def refill_during_decode(port, width, vacancies):
+    with ExitStack() as stack:
+        survivors = width - vacancies
+        peers = fill(stack, port, survivors)
+        mask = (1 << survivors) - 1
+        wait_metric(port, "q4_live_mask", minimum=mask)
+        shorts = [submit(stack, port, "short", 64) for _ in range(vacancies)]
+        wait_metric(port, "q4_live_mask", minimum=(1 << width) - 1)
+        # Leave more queued clients than can fit in a single refill group.
+        queued = [(submit(stack, port, name, 1), name, 1)
+                  for name in "abcdef"[:vacancies + 1]]
+        for client in shorts:
+            check(client, "short", 64)
+        for job in queued:
+            check(*job)
+        assert request(port, "/metrics")["q4_live_mask"] == mask
+        for peer in peers:
+            check(*peer)
+        print(f"{width} slots: paced refill while decoders remain live passed")
+
+
+for width, vacancies in ((4, 1), (8, 3)):
+    with launch(cmd + ["--q4-slots", str(width)]) as port:
+        refill_during_decode(port, width, vacancies)
+
+
+for width in (2, 4, 8, 16):
+    command = cmd + ["--q4-slots", str(width)]
+    queue_deadline(command, width)
+    with launch(command) as port:
+        pressure(port, width)

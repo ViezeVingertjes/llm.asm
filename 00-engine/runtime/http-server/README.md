@@ -81,26 +81,43 @@ The suite starts ephemeral loopback servers, checks ELF program headers and unde
 
 On 2026-12-01 the CPU-only rig run passed. The server held seven file descriptors before and after stress. Across five 256-byte mock streams, median time to HTTP headers was 0.267 ms, median time to first content was 0.288 ms, and median delivery rate after first content was 52,277 byte tokens/s. The ELF had an RW GNU stack and no interpreter, dynamic segment or undefined symbols.
 
-## Qwen4 two-slot completions
+## Continuous batching for slot completions
 
 The separate `q4-server` target binds only to 127.0.0.1. One resident
-Qwen4 child shares weights across two independent histories. The HTTP
-loop admits, steps and cancels requests between mixed scheduler rounds.
-Each slot reserves about 56 MiB in `.bss` for raw and JSON-escaped
-output (about 112 MiB total). These are virtual reservations, not a
-measure of resident memory.
-The server requires a slot-capable child (see the pipe format below).
-The stock single-request engine cannot serve this protocol. With the
-companion Qwen4 slot changes applied, from the root on Linux x86-64
-with GPU ordinal `GPU` and
-GGUF paths `MODEL` and `PLE`:
+child shares weights across independent histories. Use `--q4-slots N`
+to select 2, 4, 8 or 16 slots. The engine must support `--slot-http`
+and the selected `--slots N`. Omit `--q4-slots` for the original two-slot
+engine. The server then omits `--slots` from the child command.
+
+The server admits complete requests in FIFO order. Cancellations take
+priority. From idle, the server can fill all N slots immediately. When
+a STEP retires a request, the remaining jobs get four more STEPs before
+the next admission if at least two jobs are still live. Other completions
+during those four STEPs do not extend the wait. A refill admits up to
+one quarter of the configured width (at least one) before another four
+rounds. This lets a single STEP serve several new prompts. With one
+live job, the server can always fill the second slot without this delay.
+
+This spreads new prompt work across rounds. It can increase queue time,
+especially with a slow worker. Queued requests remain subject to
+`--queue-timeout-ms` even when a slot is free. The server still sends
+at most N BEGIN commands between STEPs while jobs are live, including
+rejected prompts. A completed response owns its slot until the last write
+drains or the client disconnects. Each admitted request reserves up to
+`max_tokens * 7 * 4096 + 8192` bytes of virtual memory for raw and
+JSON-escaped output (about 56 MiB at 2048 tokens). A failed reservation
+returns HTTP 503 before the request reaches the engine.
+
+Run this example from the repository root on Linux x86-64 with a
+Qwen4 engine that supports four slots, GPU ordinal `GPU` and GGUF paths
+`MODEL` and `PLE`:
 
 ```sh
 K=00-engine/kernels/sm86/qwen35-moe
 H=00-engine/runtime/http-server
 make -C "$K" SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP" all
 make -C "$H" q4
-"$H/build/q4-server" --model qwen4 --port 8080 --engine "$K/build/qwen35" \
+"$H/build/q4-server" --model qwen4 --port 8080 --q4-slots 4 --engine "$K/build/qwen35" \
   --engine-arg -m --engine-arg "$MODEL" \
   --engine-arg --ple-gguf --engine-arg "$PLE" \
   --engine-arg --gpu --engine-arg "$GPU"
@@ -133,14 +150,22 @@ sends concurrent 16- and 24-token requests, resets a live request and
 checks deterministic reuse. It prints JSON lines with command, replies,
 SHA-256 of text, elapsed times and combined output tokens/s. Add
 `--dry-run` to print only the command. `paired_steps` is the increase in
-`q4_paired_steps_total`: rounds where both slots returned a token before
+`q4_paired_steps_total`: rounds where at least two slots returned a token before
 the same ACK. This measures scheduler overlap, not simultaneous GPU
 kernel execution. Non-streaming responses have no client-visible TTFT.
+
+`make test-q4` exercises all four widths with a CPU peer. It fills the
+slots, resets queued and active clients, checks FIFO refill under repeated
+context errors and verifies each response. To run the same checks against
+the companion engine's NASM scheduler, build its multi-slot CPU fixture
+with `make -C "$K" test-slots` and run
+`python3 -B "$H/test_q4.py" "$H/build/q4-server" "$K/build/slot-fixture"`.
 
 ### Slot pipe format
 
 The server injects `--slot-http --no-think` and forwards `--engine-arg`
-values. The separate `--slot-stream` protocol still returns token IDs.
+values. It rejects `--slots` and `--slot-stream` as forwarded arguments
+to keep the slot count and protocol in sync.
 Slot HTTP uses little-endian (operation, slot, byte count) u32 triples.
 BEGIN (1) adds a u32 generation limit followed by the counted prompt.
 STEP (2) advances all live slots; CANCEL (3) releases one. Both have
@@ -148,4 +173,8 @@ zero byte count. Replies reuse the 16-byte header from engine ABI v1:
 TOKEN has the slot index as ID and one decoded piece as payload.
 An ACK at startup and after each command carries the live bitmask as ID.
 Only BEGIN ACK has a payload: u32 prompt tokens, zero for context overflow.
+Bit i in `q4_live_mask` represents slot i. The `q4_peak_live` metric
+reports the largest number of live slots in any ACK since startup.
 The parent waits for ACK before issuing another command.
+A TCP reset discards late pieces for that client.
+If the slot is still live, the parent waits for its CANCEL ACK before reuse.

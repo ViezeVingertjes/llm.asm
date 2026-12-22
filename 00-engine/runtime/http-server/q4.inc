@@ -3,31 +3,47 @@
 %define Q4_BEGIN 1
 %define Q4_STEP 2
 %define Q4_CANCEL 3
+%define Q4_INITIAL_FILL -1
+%define Q4_REFILL_STEPS 4
 struc Q4Slot
  .client: resq 1
  .limit: resd 1
  .prompt: resd 1
  .count: resq 1
  .length: resq 1
- .raw: resb ABI_MAX_PIECE * MAX_GEN
- .wire: resb ABI_MAX_PIECE * MAX_GEN * 6 + 8192
+ .raw: resq 1
+ .wire: resq 1
+ .capacity: resq 1
 endstruc
+
+section .data
+q4_slot_count: dq 2
 
 section .bss
 alignb 8
-q4_slots: resb 2 * Q4Slot_size
+q4_slots: resb Q4_MAX_SLOTS * Q4Slot_size
+q4_count_arg: resq 1
 q4_live: resq 1
+q4_peak_live: resq 1
 q4_paired: resq 1
 q4_cancels: resq 1
 q4_ready: resq 1
 q4_target: resd 1
 q4_seen: resd 1
+q4_starts: resd 1
+q4_refill_wait: resd 1
 
 section .rodata
 q4_keys: dq k_prompt, k_max, k_model, k_stream, k_temperature
 q4_keys_end:
 
 section .text
+; ecx = checked slot index, rdi = its storage.
+q4_slot:
+    imul edi, ecx, Q4Slot_size
+    add edi, q4_slots
+    ret
+
 ; Count only known scalar fields. Surplus nodes mean a duplicate key,
 ; unsupported parameter or nested value.
 q4_validate:
@@ -75,13 +91,21 @@ q4_validate:
 
 q4_detach:
     mov edi, q4_slots
+    mov ecx, [q4_slot_count]
+.scan:
     cmp [rdi+Q4Slot.client], rbx
     je .clear
     add rdi, Q4Slot_size
-    cmp [rdi+Q4Slot.client], rbx
-    jne .ret
+    loop .scan
+    ret
 .clear:
     mov qword [rdi+Q4Slot.client], 0
+    mov rsi, [rdi+Q4Slot.capacity]
+    mov rdi, [rdi+Q4Slot.raw]
+    mov eax, 11                        ; munmap
+    syscall
+    test eax, eax
+    js fatal
     cmp dword [rbx+Client.state], INFERRING
     jne .ret
     inc qword [aborted]
@@ -91,11 +115,12 @@ q4_detach:
 ; Prioritize cancellation, then admission, then one mixed scheduling round.
 ; CF clear: q4_target can accept the oldest queued request.
 q4_available:
-    mov ecx, 1
+    mov ecx, [q4_slot_count]
+    dec ecx
     mov edx, -1
 .scan:
-    imul eax, ecx, Q4Slot_size
-    cmp qword [q4_slots+rax+Q4Slot.client], 0
+    call q4_slot
+    cmp qword [rdi+Q4Slot.client], 0
     jne .next
     bt [q4_live], ecx
     jc .cancel
@@ -105,6 +130,31 @@ q4_available:
     jns .scan
     test edx, edx
     js .full
+    mov eax, [q4_live]
+    test eax, eax
+    jnz .running
+    mov dword [q4_starts], 0
+    mov dword [q4_refill_wait], Q4_INITIAL_FILL
+    jmp .admit
+.running:
+    lea ecx, [rax-1]
+    test eax, ecx
+    jz .budget
+    cmp dword [q4_refill_wait], 0
+    jle .budget
+    ; After waiting, admit up to one quarter of the configured width
+    ; together, amortizing the round trip without draining the queue.
+    mov eax, [q4_starts]
+    test eax, eax
+    jz .full
+    shl eax, 2
+    cmp eax, [q4_slot_count]
+    jae .full
+.budget:
+    mov eax, [q4_starts]
+    cmp eax, [q4_slot_count]
+    jae .full
+.admit:
     mov [q4_target], edx
     clc
     ret
@@ -121,6 +171,7 @@ q4_available:
 q4_step:
     cmp dword [q4_live], 0
     je .ret
+    mov dword [q4_starts], 0
     mov eax, Q4_STEP
     xor ecx, ecx
     jmp q4_command
@@ -129,14 +180,29 @@ q4_step:
 
 begin_inference:
     mov rcx, [prompt_len]
-    jrcxz .bad
+    test rcx, rcx
+    jz .bad
     mov edi, prompt
     xor eax, eax
     repne scasb
     je .bad
+    ; Reserve one raw byte plus up to six JSON bytes per piece byte.
+    mov eax, 9                         ; mmap
+    xor edi, edi
+    imul esi, [max_tokens], 7 * ABI_MAX_PIECE
+    add esi, 8192
+    mov edx, 3                         ; PROT_READ | PROT_WRITE
+    mov r10d, 0x22                     ; MAP_PRIVATE | MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .busy
     mov ecx, [q4_target]
-    imul edi, ecx, Q4Slot_size
-    add edi, q4_slots
+    call q4_slot
+    mov [rdi+Q4Slot.raw], rax
+    mov [rdi+Q4Slot.capacity], rsi
+    inc dword [q4_starts]              ; rejected BEGINs also cost a turn
     mov [rdi+Q4Slot.client], rbx
     mov eax, [max_tokens]
     mov [rdi+Q4Slot.limit], eax
@@ -144,6 +210,13 @@ begin_inference:
     mov qword [rdi+Q4Slot.length], 0
     mov eax, Q4_BEGIN
     jmp q4_command
+.busy:
+    mov dword [rbx+Client.keep], 0
+    mov esi, busy_response
+    mov edi, busy_response+busy_len
+    mov eax, SEND_FINAL
+    call queue_bytes
+    jmp schedule_request
 .bad:
     call bad_request
     jmp schedule_request
@@ -177,30 +250,32 @@ q4_reply:
     jne fatal
     cmp eax, Q4_STEP
     jne fatal
-    cmp rcx, 1
-    ja fatal
+    cmp rcx, [q4_slot_count]
+    jae fatal
     bt [q4_live], ecx
     jnc fatal
     bts [q4_seen], ecx
     jc fatal
-    imul edi, ecx, Q4Slot_size
-    add edi, q4_slots
+    call q4_slot
     mov eax, [rdi+Q4Slot.count]
     cmp eax, [rdi+Q4Slot.limit]
     jae fatal
     inc qword [rdi+Q4Slot.count]
     inc qword [generated]
+    ; A reset can unmap the output while STEP is in flight.
+    cmp qword [rdi+Q4Slot.client], 0
+    je .ret
     mov rax, [rdi+Q4Slot.length]
     add [rdi+Q4Slot.length], rdx
-    lea rdi, [rdi+Q4Slot.raw+rax]
+    add rax, [rdi+Q4Slot.raw]
+    mov rdi, rax
     mov ecx, edx
     mov esi, ipc_rx+ABI_HEADER
     rep movsb
+.ret:
     ret
 
 q4_ack:
-    cmp rcx, 3
-    ja fatal
     mov dword [outstanding], 0
     mov esi, [q4_live]
     cmp eax, Q4_BEGIN
@@ -213,7 +288,7 @@ q4_ack:
     je .cancel
     cmp eax, Q4_BOOT
     jne fatal
-    test ecx, ecx
+    test rcx, rcx
     jnz fatal
     mov qword [q4_ready], 1
     ret
@@ -232,13 +307,27 @@ q4_ack:
     test edx, edx
     jz .rejected
     bts esi, edi
+    mov edx, esi
+    xor eax, eax
+.count:
+    inc eax
+    lea edi, [rdx-1]
+    and edx, edi
+    jnz .count
+    cmp eax, [q4_peak_live]
+    jbe .refill
+    mov [q4_peak_live], eax
+.refill:
+    cmp dword [q4_refill_wait], 0
+    jl .check
+    mov dword [q4_refill_wait], Q4_REFILL_STEPS
 .check:
-    cmp esi, ecx
+    cmp rsi, rcx
     jne fatal
     mov [q4_live], ecx
     ret
 .rejected:
-    cmp esi, ecx
+    cmp rsi, rcx
     jne fatal
     mov rbx, [q4_slots+rax+Q4Slot.client]
     test rbx, rbx
@@ -248,35 +337,41 @@ q4_ack:
 .gone:
     ret
 .step:
-    mov eax, ecx
-    or eax, esi
-    cmp eax, esi
+    mov rax, rcx
+    or rax, rsi
+    cmp rax, rsi
     jne fatal
+    cmp dword [q4_refill_wait], 0
+    jle .retired
+    dec dword [q4_refill_wait]
+    jmp .commit
+.retired:
+    cmp esi, ecx
+    je .commit
+    mov dword [q4_refill_wait], Q4_REFILL_STEPS
+.commit:
     mov [q4_live], ecx
     xor eax, eax
     xchg eax, [q4_seen]
-    cmp eax, 3
-    jne .clients
+    lea edx, [rax-1]
+    test edx, eax
+    jz .clients
     inc qword [q4_paired]
 .clients:
-    mov r15d, q4_slots
-    test esi, 1
-    jz .second
+    ; Visit the pre-STEP mask, including every slot retired by this ACK.
+    bsf ecx, esi
+    btr esi, ecx
+    call q4_slot
+    mov r15, rdi
     push rsi
-    mov ecx, 0
     call q4_progress
     pop rsi
-.second:
-    test esi, 2
-    jz .ret
-    mov r15d, q4_slots+Q4Slot_size
-    mov ecx, 1
-    jmp q4_progress
-.ret:
+    test esi, esi
+    jnz .clients
     ret
 
 ; r15 owns both the accumulated bytes and the HTTP response until the
-; last socket write drains, including when both slots finish together.
+; last socket write drains, including when several slots finish together.
 q4_progress:
     mov rbx, [r15+Q4Slot.client]
     test rbx, rbx
@@ -300,6 +395,8 @@ q4_progress:
     mov [prompt_tokens], rax
     mov rax, [r15+Q4Slot.length]
     mov [raw_len], rax
+    add rax, [r15+Q4Slot.raw]
+    mov [r15+Q4Slot.wire], rax
     mov eax, 201
     xor edi, edi
     syscall

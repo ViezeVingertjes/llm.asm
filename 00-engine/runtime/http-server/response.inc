@@ -139,6 +139,7 @@ get_response:
     metric 'client_aborts_total',aborted
 %ifdef Q4_HTTP
     metric 'q4_live_mask',q4_live
+    metric 'q4_peak_live',q4_peak_live
     metric 'q4_paired_steps_total',q4_paired
     metric 'q4_cancels_total',q4_cancels
     metric 'q4_ready',q4_ready
@@ -495,7 +496,7 @@ finish_response:
     jne .sse
 %else
 finish_response:
-    lea rdi, [r15+Q4Slot.wire]
+    mov rdi, [r15+Q4Slot.wire]
 %endif
     http_ok 'application/json'
     call envelope
@@ -507,7 +508,7 @@ finish_response:
     put '{"index":0,"logprobs":null,"text":"'
 .body:
 %ifdef Q4_HTTP
-    lea rsi, [r15+Q4Slot.raw]
+    mov rsi, [r15+Q4Slot.raw]
 %else
     mov esi, raw
 %endif
@@ -527,7 +528,7 @@ finish_response:
     put '}'
     call seal_length
 %ifdef Q4_HTTP
-    lea rsi, [r15+Q4Slot.wire]
+    mov rsi, [r15+Q4Slot.wire]
 %else
     jmp .send
 .sse:

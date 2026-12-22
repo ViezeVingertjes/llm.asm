@@ -6,9 +6,12 @@ import tempfile
 
 
 @contextmanager
-def stream(args, limit, stderr=None):
+def stream(args, limit, stderr=None, *, slots=None):
     replies = []
-    with sp.Popen(args + ['--slot-stream', '-n', str(limit)], stdin=sp.PIPE,
+    cmd = args + ['--slot-stream', '-n', str(limit)]
+    if slots is not None:
+        cmd += ['--slots', str(slots)]
+    with sp.Popen(cmd, stdin=sp.PIPE,
                   stdout=sp.PIPE, stderr=stderr) as p:
         def command(op=0, slot=0, prompt=b''):
             if op:
@@ -20,7 +23,7 @@ def stream(args, limit, stderr=None):
                 if s == 0xffffffff:
                     replies.append((tokens, token))
                     return tokens, token
-                assert s in (0, 1) and s not in tokens
+                assert s < (slots or 2) and s not in tokens
                 tokens[s] = token
 
         ready = command()

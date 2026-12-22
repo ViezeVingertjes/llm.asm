@@ -247,6 +247,27 @@ def main():
         refused(f"index names a shard by {label}", d, o, "not a plain file name")
     shutil.rmtree(outside)
 
+    # A normal JSON decoder silently discards the first value of a repeated key.
+    for key, first in ((b'"model.norm.weight"', b'{}'), (b'"dtype"', b'"F32"')):
+        make(d, "--shape", "tiny")
+        path = os.path.join(d, "model.safetensors")
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            header, data = f.read(n), f.read()
+        assert key in header
+        header = header.replace(key, key + b':' + first + b',' + key, 1)
+        with open(path, "wb") as f:
+            f.write(struct.pack("<Q", len(header)) + header + data)
+        refused(f"duplicate header key {key!r}", d, o, "duplicate JSON key")
+
+    make(d, "--shape", "tiny", "--shards", "2")
+    path = os.path.join(d, "model.safetensors.index.json")
+    with open(path, "rb") as f:
+        index = f.read()
+    with open(path, "wb") as f:
+        f.write(index.replace(b'"model.norm.weight"', b'"model.norm.weight":"absent","model.norm.weight"', 1))
+    refused("duplicate weight map entry", d, o, "duplicate JSON key")
+
     # Tensor extents: both ends must lie inside the shard's data section.
     norm = "model.norm.weight"
     for label, fn, expect in (
