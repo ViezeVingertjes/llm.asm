@@ -336,8 +336,20 @@ scan_pci:
     cmp ecx,edx
     jb .bar
 .skip:
-    add rsi,4096
-    inc ebx
+    ; A device without function 0, or whose function 0 is its only one, has no others
+    mov eax,1
+    test bl,7
+    jnz .next
+    cmp word [rsi],-1
+    je .single
+    cmp byte [rsi+14],0
+    jl .next                            ; bit 7: multi-function
+.single:
+    mov eax,8
+.next:
+    add ebx,eax
+    shl eax,12
+    add rsi,rax
     cmp ebx,256
     jb .function
     inc r14d
