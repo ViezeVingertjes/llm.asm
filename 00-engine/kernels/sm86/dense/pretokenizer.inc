@@ -210,9 +210,37 @@ gg_encode_plain:
     jnz .emit
     cmp rdi, rbx
     je .emit
+%ifdef MULTI_ARCH
+    ; MiniCPM splits numbers in an earlier regex pass. Spaces before a
+    ; number therefore end the current span and may merge together.
+    cmp eax,2
+    jne .interior_space
+    cmp dword [gg_arch],1
+    jne .interior_space
+    cmp dword [llama_headers],0
+    je .emit
+.interior_space:
+%endif
     cmp r11, rbp
     cmova r14, r11
 .emit:
+%ifdef MULTI_ARCH
+    cmp dword [gg_arch],1
+    jne .bpe
+    mov rsi,rbp
+    mov rcx,r14
+    sub rcx,rbp
+    call decoded_find
+    test eax,eax
+    js .bpe
+    test r13,r13
+    jz .error
+    mov [r12],eax
+    add r12,4
+    dec r13
+    jmp .advance_piece
+.bpe:
+%endif
     mov rdi, rbp
     mov rsi, r14
     sub rsi, rbp
@@ -227,6 +255,9 @@ gg_encode_plain:
     mov rcx, rax
     rep movsd
     mov r12, rdi
+%ifdef MULTI_ARCH
+.advance_piece:
+%endif
     mov rbp, r14
     jmp .loop
 .done:
