@@ -1587,6 +1587,34 @@ http_fin_str:
 .ret:
     ret
 
+; Read a key and its ':' into buffer %1 of %2 bytes; r12 = its length
+%macro JSON_READ_KEY 2
+    lea rdi,[%1]
+    mov edx,%2
+    call json_parse_string
+    cmp rax,-1
+    je .fail
+    mov r12,rax
+    call json_skip_ws
+    cmp rsi,r15
+    jae .fail
+    cmp byte [rsi],':'
+    jne .fail
+    inc rsi
+    call json_skip_ws
+%endmacro
+
+; ZF = 0 when the key just read (into %2) is %1
+%macro JSON_KEY_IS 1-2 http_json_key
+    push rsi
+    lea rdi,[%2]
+    mov esi,r12d
+    lea rdx,[%1]
+    call http_slice_eq
+    pop rsi
+    test eax,eax
+%endmacro
+
 ; ----------------------------------------------------------------------------
 ; http_parse_chat_json(rdi=body, rsi=body_len) -> eax = 1 ok / 0 bad
 ; Extracts: http_req_stream (0/1), http_req_max_tokens (1..4096),
@@ -1648,28 +1676,10 @@ http_parse_chat_json:
     jmp .top_lp
 
 .top_key:
-    lea rdi,[http_json_key]
-    mov edx,60
-    call json_parse_string
-    cmp rax,-1
-    je .fail
-    mov r12,rax                         ; key_len
-    call json_skip_ws
-    cmp rsi,r15
-    jae .fail
-    cmp byte [rsi],':'
-    jne .fail
-    inc rsi
-    call json_skip_ws
+    JSON_READ_KEY http_json_key, 60
 
     ; Match "stream"
-    push rsi
-    lea rdi,[http_json_key]
-    mov esi,r12d
-    lea rdx,[k_jk_stream]
-    call http_slice_eq
-    pop rsi
-    test eax,eax
+    JSON_KEY_IS k_jk_stream
     jz .chk_maxtok
     ; Parse boolean true/false
     cmp rsi,r15
@@ -1712,15 +1722,6 @@ http_parse_chat_json:
     call json_skip_value                ; skip any fractional suffix if present
     jmp .top_lp
 
-%macro JSON_KEY_IS 1                    ; ZF = 0 when the key just read is %1
-    push rsi
-    lea rdi,[http_json_key]
-    mov esi,r12d
-    lea rdx,[%1]
-    call http_slice_eq
-    pop rsi
-    test eax,eax
-%endmacro
 .chk_temp:
     JSON_KEY_IS k_jk_temperature
     jz .chk_top_p
@@ -1953,28 +1954,10 @@ http_parse_chat_json:
     inc rsi
     jmp .so_lp
 .so_key:
-    lea rdi,[http_json_val]
-    mov edx,30
-    call json_parse_string
-    cmp rax,-1
-    je .fail
-    mov r12,rax
-    call json_skip_ws
+    JSON_READ_KEY http_json_val, 30
     cmp rsi,r15
     jae .fail
-    cmp byte [rsi],':'
-    jne .fail
-    inc rsi
-    call json_skip_ws
-    cmp rsi,r15
-    jae .fail
-    push rsi
-    lea rdi,[http_json_val]
-    mov esi,r12d
-    lea rdx,[k_jk_incl_usage]
-    call http_slice_eq
-    pop rsi
-    test eax,eax
+    JSON_KEY_IS k_jk_incl_usage, http_json_val
     jz .so_val
     cmp byte [rsi],'t'
     sete byte [http_req_usage]
@@ -2013,28 +1996,10 @@ http_parse_chat_json:
 .rf_key:
     cmp byte [rsi],'"'
     jne .fail
-    lea rdi,[http_json_val]
-    mov edx,30
-    call json_parse_string
-    cmp rax,-1
-    je .fail
-    mov r12,rax
-    call json_skip_ws
+    JSON_READ_KEY http_json_val, 30
     cmp rsi,r15
     jae .fail
-    cmp byte [rsi],':'
-    jne .fail
-    inc rsi
-    call json_skip_ws
-    cmp rsi,r15
-    jae .fail
-    push rsi
-    lea rdi,[http_json_val]
-    mov esi,r12d
-    lea rdx,[k_jk_type]
-    call http_slice_eq
-    pop rsi
-    test eax,eax
+    JSON_KEY_IS k_jk_type, http_json_val
     jz .rf_skip
     cmp byte [rsi],'"'
     jne .bad_param
@@ -2132,13 +2097,7 @@ http_parse_chat_json:
     jmp .fail
 
 .chk_msgs:
-    push rsi
-    lea rdi,[http_json_key]
-    mov esi,r12d
-    lea rdx,[k_jk_messages]
-    call http_slice_eq
-    pop rsi
-    test eax,eax
+    JSON_KEY_IS k_jk_messages
     jz .skip_top_val
 
     ; Parse messages array: [ { "role": "...", "content": "..." }, ... ]
@@ -2184,28 +2143,10 @@ http_parse_chat_json:
     jmp .mfield_lp
 
 .mfield_key:
-    lea rdi,[http_json_key]
-    mov edx,60
-    call json_parse_string
-    cmp rax,-1
-    je .fail
-    mov r12,rax                         ; field key_len
-    call json_skip_ws
-    cmp rsi,r15
-    jae .fail
-    cmp byte [rsi],':'
-    jne .fail
-    inc rsi
-    call json_skip_ws
+    JSON_READ_KEY http_json_key, 60
 
     ; Check "role"
-    push rsi
-    lea rdi,[http_json_key]
-    mov esi,r12d
-    lea rdx,[k_jk_role]
-    call http_slice_eq
-    pop rsi
-    test eax,eax
+    JSON_KEY_IS k_jk_role
     jz .chk_mcontent
     lea rdi,[http_json_val]
     mov edx,30
@@ -2254,13 +2195,7 @@ http_parse_chat_json:
     jmp .mfield_lp
 
 .chk_mcontent:
-    push rsi
-    lea rdi,[http_json_key]
-    mov esi,r12d
-    lea rdx,[k_jk_content]
-    call http_slice_eq
-    pop rsi
-    test eax,eax
+    JSON_KEY_IS k_jk_content
     jz .chk_mtcalls
 
     cmp rsi,r15
@@ -2325,26 +2260,8 @@ http_parse_chat_json:
     inc rsi
     jmp .cpart_f
 .cpart_k:
-    lea rdi,[http_json_key]
-    mov edx,60
-    call json_parse_string
-    cmp rax,-1
-    je .fail
-    mov r12,rax
-    call json_skip_ws
-    cmp rsi,r15
-    jae .fail
-    cmp byte [rsi],':'
-    jne .fail
-    inc rsi
-    call json_skip_ws
-    push rsi
-    lea rdi,[http_json_key]
-    mov esi,r12d
-    lea rdx,[k_jk_text]
-    call http_slice_eq
-    pop rsi
-    test eax,eax
+    JSON_READ_KEY http_json_key, 60
+    JSON_KEY_IS k_jk_text
     jz .cpart_sv
     mov rdi,[http_msg_text_cur]
     lea rdx,[http_msg_text_buf + HTTP_MSG_TEXT_CAP - 1]
