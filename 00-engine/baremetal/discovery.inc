@@ -86,6 +86,11 @@ discover_acpi:
     je .chk_used
     cmp eax,'DMAR'
     je .chk_used
+    cmp eax,'APIC'                      ; optional: smp_prepare validates it
+    jne .not_madt
+    mov [madt],rsi
+    jmp .advance
+.not_madt:
     cmp eax,'FACP'
     jne .advance
 .chk_used:

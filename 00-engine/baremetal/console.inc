@@ -1276,6 +1276,7 @@ shell:
     command c_gpu,gpu_probe
     command c_net,net_print_status
     command c_idle,idle_status
+    command c_cpus,smp_status
     command c_shutdown,poweroff
     command c_reboot,reboot
     say unknown

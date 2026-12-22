@@ -1,32 +1,5 @@
 install_descriptors:
-    lea rax,[gdt]
-    mov [gdtr+2],rax
-    lgdt [gdtr]
-    push qword 8
-    lea rax,[.cs]
-    push rax
-    retfq
-.cs:
-    mov eax,16
-    mov ds,ax
-    mov es,ax
-    mov ss,ax
-    lea rax,[tss]
-    mov word [gdt+24],103
-    mov [gdt+26],ax
-    shr rax,16
-    mov [gdt+28],al
-    mov byte [gdt+29],0x89
-    mov [gdt+31],ah
-    shr rax,16
-    mov [gdt+32],eax
-    lea rax,[exception_top]
-    mov [tss+36],rax
-    mov word [tss+102],104
-    mov eax,24
-    ltr ax
     lea rdi,[idt]
-    mov [idtr+2],rdi
     lea rsi,[vectors]
     mov ecx,256
 .gate:
@@ -41,7 +14,43 @@ install_descriptors:
     add rdi,16
     add rsi,16
     loop .gate
-    lidt [idtr]
+    lea rdi,[gdt]
+    lea rsi,[tss]
+    lea rdx,[exception_top]
+; Load one CPU's descriptors: rdi = its GDT, rsi = its zeroed TSS, rdx = its
+; exception stack top. The IDT is shared.
+load_descriptors:
+    push rdi
+    push word 39
+    lgdt [rsp]
+    add rsp,10
+    push qword 8
+    lea rax,[.cs]
+    push rax
+    retfq
+.cs:
+    mov eax,16
+    mov ds,ax
+    mov es,ax
+    mov ss,ax
+    mov rax,rsi
+    mov word [rdi+24],103
+    mov [rdi+26],ax
+    shr rax,16
+    mov [rdi+28],al
+    mov byte [rdi+29],0x89
+    mov [rdi+31],ah
+    shr rax,16
+    mov [rdi+32],eax
+    mov [rsi+36],rdx
+    mov word [rsi+102],104
+    mov eax,24
+    ltr ax
+    lea rax,[idt]
+    push rax
+    push word 4095
+    lidt [rsp]
+    add rsp,10
     ret
 align 16
 vectors:
@@ -78,9 +87,9 @@ exception:
     call hex
     field k_error,[rsp+56]
     call nl
+    mov [draw_enabled],bl               ; the other CPUs may go on
     cmp qword [rsp+48],3
     jne halt
-    mov [draw_enabled],bl
     pop rbx
     pop rsi
     pop rdi
@@ -134,7 +143,11 @@ setup_cpu:
 .sse_only:
     ret
 
-; Index 0 = WB, 3 = UC, 4 = WC. Use a single BSP and clear global TLBs.
+; Index 0 = WB, 3 = UC, 4 = WC. Runs on the boot CPU and clears global TLBs;
+; the others load the same value before they turn paging on (smp.inc).
+MSR_PAT         equ 0x277
+PAT_LOW         equ 0x00070406
+PAT_HIGH        equ 0x00070401
 install_pat:
     mov r8,cr0
     mov r9,cr4
@@ -148,9 +161,9 @@ install_pat:
     mov cr4,rax
     mov rax,cr3
     mov cr3,rax
-    mov ecx,0x277
-    mov eax,0x00070406
-    mov edx,0x00070401
+    mov ecx,MSR_PAT
+    mov eax,PAT_LOW
+    mov edx,PAT_HIGH
     wrmsr
     wbinvd
     mov rax,[pt_base]
@@ -371,7 +384,6 @@ build_tables:
     dec r14d
     jmp .device
 .framebuffer:
-    call lapic_detect
     mov rdi,[lapic_base]
     test rdi,rdi
     jz .no_lapic

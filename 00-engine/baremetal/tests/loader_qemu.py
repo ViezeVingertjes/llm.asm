@@ -1,12 +1,14 @@
-"""Boot the loader in QEMU/OVMF without a GPU and check that its idle prompt sleeps.
+"""Boot the loader in QEMU/OVMF without a GPU: CPU start-up, idle sleep, input, HTTP.
 
-usage: idle_qemu.py EFI LOG [--scenario NAME] [--max-idle PERCENT] [--tcg]
+usage: loader_qemu.py EFI LOG [--scenario NAME] [--max-idle PERCENT] [--fault-efi EFI] [--tcg]
 
 Scenarios (default: all that this host can run):
-  plain   one CPU, no NIC
+  plain   four CPUs: each must run a job, then sleep; no NIC
+  fault   as plain with EFI built with -DCPU_FAULT_TEST: the job crashes on one
+          CPU, and the others must carry on (needs --fault-efi)
   net     one CPU, e1000: HTTP must still answer while the prompt sleeps
   lan     as net, on a segment with 100 broadcast frames per second
-  x2apic  firmware hands over in x2APIC mode (KVM only)
+  x2apic  four CPUs, firmware hands over in x2APIC mode (KVM only)
   c1e     AMD family 10h, where HLT can stop the timer: must poll, not sleep
 
 Each run boots to the shell, measures the host CPU time QEMU uses over 4 s at
@@ -31,8 +33,9 @@ PROMPT = b"m0> "
 ap = argparse.ArgumentParser()
 ap.add_argument("efi")
 ap.add_argument("log")
-ap.add_argument("--scenario", choices=("plain", "net", "lan", "x2apic", "c1e"))
+ap.add_argument("--scenario", choices=("plain", "fault", "net", "lan", "x2apic", "c1e"))
 ap.add_argument("--max-idle", type=float, default=15.0)
+ap.add_argument("--fault-efi")
 ap.add_argument("--tcg", action="store_true", help="do not use KVM")
 a = ap.parse_args()
 kvm = not a.tcg and os.access("/dev/kvm", os.R_OK | os.W_OK)
@@ -43,9 +46,10 @@ class Guest:
     def __init__(self, scenario, work):
         esp = os.path.join(work, "esp/EFI/BOOT")
         os.makedirs(esp)
-        shutil.copyfile(a.efi, os.path.join(esp, "BOOTX64.EFI"))
+        shutil.copyfile(a.fault_efi if scenario == "fault" else a.efi, os.path.join(esp, "BOOTX64.EFI"))
         shutil.copyfile(vars_template, os.path.join(work, "vars.fd"))
-        machine, smp, extra = "q35", "1", ["-net", "none"]
+        self.cpus = 4 if scenario in ("plain", "fault", "x2apic") else 1
+        machine, smp, extra = "q35", str(self.cpus), ["-net", "none"]
         if scenario == "net":
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
@@ -63,13 +67,15 @@ class Guest:
                      f"localaddr=127.0.0.1:{self.guest_wire[1]}", "-device", "e1000,netdev=n0,romfile="]
         if scenario == "x2apic":
             # OVMF switches to x2APIC mode when more than 255 CPUs are possible.
-            machine, smp = "q35,kernel-irqchip=split", "1,maxcpus=288"
+            machine, smp = "q35,kernel-irqchip=split", "4,maxcpus=288"
             extra += ["-device", "intel-iommu,intremap=on,eim=on"]
+        self.work = work
         self.log = b""
         self.proc = subprocess.Popen(
             ["qemu-system-x86_64", "-machine", f"{machine},accel={'kvm' if kvm else 'tcg'}",
-             "-cpu", "phenom" if scenario == "c1e" else "host" if kvm else "max", "-m", "2G", "-smp", smp, "-vga", "std",
-             "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot", *extra,
+             "-cpu", "phenom,vendor=AuthenticAMD" if scenario == "c1e" else "host" if kvm else "max", "-m", "2G", "-smp", smp, "-vga", "std",
+             "-display", "none", "-serial", "stdio",
+             "-monitor", f"unix:{work}/monitor,server,nowait", "-no-reboot", *extra,
              "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code}",
              "-drive", f"if=pflash,unit=1,format=raw,file={work}/vars.fd",
              "-drive", f"format=raw,file=fat:rw:{work}/esp"],
@@ -105,6 +111,25 @@ class Guest:
         while not stop.wait(0.01):
             self.wire.sendto(arp.ljust(60, b"\0"), self.guest_wire)
 
+    def screen(self):
+        """The pixels on the display right now."""
+        path = os.path.join(self.work, "screen.ppm")
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(os.path.join(self.work, "monitor"))
+            s.sendall(f"screendump {path}\n".encode())
+            end = time.monotonic() + 5
+            size = -1
+            while time.monotonic() < end:       # complete once it stops growing
+                time.sleep(0.1)
+                now = os.path.getsize(path) if os.path.exists(path) else -1
+                if now > 0 and now == size:
+                    break
+                size = now
+        with open(path, "rb") as f:
+            pixels = f.read()
+        os.remove(path)
+        return pixels
+
     def cpu_seconds(self):
         with open(f"/proc/{self.proc.pid}/stat") as f:
             fields = f.read().rsplit(")", 1)[1].split()
@@ -128,7 +153,7 @@ def boot(scenario, work):
 
 
 def run(scenario):
-    with tempfile.TemporaryDirectory(prefix="idle-qemu-", dir=os.environ.get("TMPDIR")) as work:
+    with tempfile.TemporaryDirectory(prefix="loader-qemu-", dir=os.environ.get("TMPDIR")) as work:
         guest = boot(scenario, work)
         try:
             guest.wait_for(PROMPT, 60)
@@ -150,6 +175,13 @@ def run(scenario):
             assert values["sleeps"] > 2000 if sleeps else values["sleeps"] == 0, status
             assert values["ticks"] >= values["sleeps"] and values["stray"] == 0, status
             assert values["x2apic"] == (scenario == "x2apic"), status
+            cpus, _ = guest.command("cpus")
+            found = [int(v, 16) for v in re.findall(r"=([0-9A-F]{16})", cpus)]
+            good = guest.cpus - (scenario == "fault")
+            assert found[-3:] == [guest.cpus, good, good], f"want {guest.cpus} CPUs found, {good} good: {cpus}"
+            before = guest.screen()
+            guest.command("help")
+            assert guest.screen() != before, "the display no longer shows shell output"
             slowest = max(guest.command("help")[1] for _ in range(10))
             print(f"{scenario}: slowest of 10 'help' round trips {slowest * 1000:.0f} ms")
             assert slowest < 0.25
@@ -190,7 +222,10 @@ def run(scenario):
 
 open(a.log, "wb").close()
 failed = False
-for name in [a.scenario] if a.scenario else ["plain", "net", "lan", "x2apic", "c1e"]:
+for name in [a.scenario] if a.scenario else ["plain", "fault", "net", "lan", "x2apic", "c1e"]:
+    if name == "fault" and not a.fault_efi:
+        print("fault: SKIP (needs --fault-efi)")
+        continue
     if name == "x2apic" and not kvm:
         print("x2apic: SKIP (needs KVM)")
         continue

@@ -242,6 +242,8 @@ entry:
     say welcome
 %endif
     call discover_acpi
+    call lapic_detect
+    call smp_prepare
     call scan_pci
     call read_bar_resources
     call report_pci
@@ -346,7 +348,9 @@ entry:
 %endif
     mov byte [draw_enabled],1
     say console_ready
+    call lapic_init
     call idle_init
+    call smp_init
     call xhci_kbd_init
     cmp byte [xhci_active],0
     je .xhci_done
@@ -368,9 +372,11 @@ fail:
     call hex
     call nl
 halt:
+    call cpu_dead
+.stop:
     cli
     hlt
-    jmp halt
+    jmp .stop
 
 ; Check whether current [volume] has MODEL.DAT; if not (e.g. fast 2-disk boot),
 ; scan all EFI SimpleFileSystem handles to find the volume carrying MODEL.DAT.
@@ -594,6 +600,7 @@ check_model:
 %include "discovery.inc"
 %include "runtime.inc"
 %include "idle.inc"
+%include "smp.inc"
 %include "console.inc"
 %include "mouse.inc"
 %include "drivers/usb_xhci/xhci_kbd.inc"

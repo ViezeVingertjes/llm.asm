@@ -39,6 +39,10 @@ cursor_x: resd 1
 cursor_y: resd 1
 foreground: resd 1
 masks: resd 4
+madt: resq 1
+ap_boot_page: resq 1
+cpu_areas: resq 1
+cpu_count: resd 1                       ; the boot CPU not included
 lapic_base: resq 1
 idle_ticks: resq 1
 idle_stray: resq 1

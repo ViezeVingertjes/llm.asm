@@ -72,7 +72,7 @@ lapic_read:
     ret
 
 ; Find the local APIC in the mode the firmware left it. Leaves lapic_base = 0
-; and lapic_x2 = 0 when there is none. Called by build_tables, which maps it.
+; and lapic_x2 = 0 when there is none. Runs before build_tables, which maps it.
 lapic_detect:
     push rbx
     mov eax,1
@@ -101,6 +101,8 @@ interrupt:
     mov eax,[rsp+16]
     cmp eax,VEC_SPURIOUS
     je .done                            ; spurious: never acknowledged
+    cmp eax,VEC_WAKE
+    je .eoi                             ; ending the HLT was all it had to do
     cmp eax,VEC_TIMER
     jne .stray
     inc qword [idle_ticks]
@@ -138,6 +140,25 @@ timer_stops_in_hlt:
     pop rbx
     ret
 
+; Prepare the interrupt hardware and the clock that idle_init and smp_init use.
+lapic_init:
+    cmp qword [lapic_base],0
+    je lapic_enable.ret
+    mov al,0xff                         ; nothing here uses the 8259s: mask them,
+    out 0xa1,al                         ; firmware may have left the PIT running
+    out 0x21,al
+    call net_calibrate_tsc
+; Enable this CPU's local APIC for the runtime's own vectors only, with its
+; timer stopped until cpu_idle arms it.
+lapic_enable:
+    lapic_set LAPIC_LVT_LINT0,LAPIC_MASKED
+    lapic_set LAPIC_TPR,TPR_TIMER_ONLY
+    lapic_set LAPIC_SVR,0x100|VEC_SPURIOUS
+    lapic_set LAPIC_TMR_DIV,3           ; bus clock / 16
+    lapic_set LAPIC_LVT_TIMER,VEC_TIMER ; one-shot
+.ret:
+    ret
+
 ; Calibrate the timer against the TSC clock and prove that it fires.
 idle_init:
     push rbx
@@ -146,15 +167,6 @@ idle_init:
     je .off
     call timer_stops_in_hlt
     je .off
-    mov al,0xff                         ; nothing here uses the 8259s: mask them,
-    out 0xa1,al                         ; firmware may have left the PIT running
-    out 0x21,al
-    call net_calibrate_tsc
-    lapic_set LAPIC_LVT_LINT0,LAPIC_MASKED
-    lapic_set LAPIC_TPR,TPR_TIMER_ONLY
-    lapic_set LAPIC_SVR,0x100|VEC_SPURIOUS
-    lapic_set LAPIC_TMR_DIV,3           ; bus clock / 16
-    lapic_set LAPIC_LVT_TIMER,VEC_TIMER ; one-shot
     ; Count down for 10 ms, starting on a millisecond edge. A stolen CPU (host
     ; preemption, SMI) stretches the window and skews the count: try again.
     mov r12d,10
