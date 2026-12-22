@@ -1432,6 +1432,8 @@ puts_wide:
     ret
 
 %include "tests/probe_console.inc"
+
+%include "efi_reloc.inc"
 %macro guid 11
     dd %1
     dw %2,%3

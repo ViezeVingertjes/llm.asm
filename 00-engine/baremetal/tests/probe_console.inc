@@ -1,4 +1,4 @@
-; Console output and the relocation page of nvprobe.asm and netprobe.asm
+; Console output of nvprobe.asm and netprobe.asm
 
 ; puts: print the NUL-terminated ASCII string at rdi through ConOut, turning
 ; LF into CR LF. Clobbers rax, rcx, rdx and r8-r11, like an EFI call.
@@ -77,12 +77,3 @@ print_dec:
     call puts
     pop rdi
     ret
-
-align 4096, db 0
-; One DIR64 fixup on the first data qword, which entry checks.
-reloc_page:
-    dd data_page-image,12
-    dw 0xa000,0
-align 4096, db 0
-data_page:
-    dq PREFERRED_BASE+entry-image

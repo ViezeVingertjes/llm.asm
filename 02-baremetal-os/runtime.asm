@@ -544,10 +544,6 @@ sys_write_all:
 sys_clock_ns:
     jmp     timer_ns
 
-; ============================================================================
-; String & Numeric Formatting / Parsing Helpers (Identical ABI to Phase 1)
-; ============================================================================
-
 %include "strfmt.inc"
 
 ; void write_hex64_raw(uint64 val in rdi) — prints 8 or 16 hex digits (no 0x prefix)

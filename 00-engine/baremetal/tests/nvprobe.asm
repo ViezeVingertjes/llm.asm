@@ -63,30 +63,7 @@
 %define WPR2 4
 %define HWCFG2 5
 
-; rax = firmware function, remaining arguments in SysV order.
-efi_call:
-    push rbp
-    mov rbp,rsp
-    and rsp,-16
-    sub rsp,48
-    mov [rsp+32],r8
-    mov [rsp+40],r9
-    mov r9,rcx
-    mov r8,rdx
-    mov rdx,rsi
-    mov rcx,rdi
-    call rax
-    leave
-    ret
-%macro boot_call 1
-    mov rax,[bs]
-    mov rax,[rax+%1]
-    call efi_call
-%endmacro
-%macro say 1
-    lea rdi,[rel %1]
-    call puts
-%endmacro
+%include "efi_call.inc"
 
 entry:
     push rbx
@@ -493,6 +470,8 @@ wait_key:
     ret
 
 %include "tests/probe_console.inc"
+
+%include "efi_reloc.inc"
 pci_io_guid: dd 0x4cf5b200
     dw 0x68b8,0x4ca5
     db 0x9e,0xec,0xb2,0x3e,0x3f,0x50,0x02,0x9a

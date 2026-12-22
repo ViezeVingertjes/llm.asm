@@ -66,6 +66,8 @@ MACRO_FILES = [os.path.join(DENSE, "sass_sm86.inc"), os.path.join(DENSE, "q4k", 
 DENSE_MACRO_FILES = MACRO_FILES + [os.path.join(DENSE, "q4k", "kernels_kq_imma_sm86.inc"),
                                    os.path.join(DENSE, "kernels_prefill_sm86.asm"),
                                    os.path.join(DENSE, "kernels_sm86.asm"),
+                                   os.path.join(DENSE, "kernels_matvec_q8.inc"),
+                                   os.path.join(DENSE, "kernels_argmax.inc"),
                                    os.path.join(DENSE, "..", "qwen35-moe", "sass_qwen35_ext.inc")]
 INC_DIRS = [DENSE + "/", os.path.join(DENSE, "q4k") + "/"]
 

@@ -2735,8 +2735,10 @@ ab_pack_gemm:
     ret
 %endif
 
-; Arguments and grid of a batched HMMA launch (W_va in rdx, M in eax, K in ecx)
+; Arguments and grid of a batched HMMA launch: Y_va in r13, W_va in rdx, M in eax,
+; K in ecx
 %macro HMMA_ARGS 0
+    mov [args+0x00],r13             ; Y_va
     mov [args+0x08],rdx             ; W_va
     mov [args+0x10],r12             ; X_va
     mov [args+0x18],r15             ; scale_va
@@ -3142,7 +3144,6 @@ emit_fast_gemv:
     jmp .done
 .hmma:
     mov eax,[rbx+tensor.n]
-    mov [args+0x00],r13             ; Y_va
     HMMA_ARGS
 %ifdef SASS_SM120
     mov dword [k_regs],126          ; +2=128 -> 4 CTAs/SM
@@ -3316,7 +3317,6 @@ emit_fast_gemv:
     add rdx,[weights]
     test edx,15
     jnz .try_q4k_gemv
-    mov [args+0x00],r13             ; Y_va
     HMMA_ARGS
 %ifdef SASS_SM120
     mov dword [k_regs],122          ; max R119 -> 122+2=124 <= 128 (4 CTAs/SM)
@@ -3391,7 +3391,6 @@ emit_fast_gemv:
     add rdx,[weights]
     test edx,15
     jnz .try_q5k_gemv
-    mov [args+0x00],r13             ; Y_va
     HMMA_ARGS
 %ifdef SASS_SM120
     mov dword [k_regs],126
@@ -3480,7 +3479,6 @@ emit_fast_gemv:
     add rdx,[weights]
     test edx,1
     jnz .try_q6k_dec
-    mov [args+0x00],r13             ; Y_va
     HMMA_ARGS
 %ifdef SASS_SM120
     mov dword [k_regs],126
@@ -3583,7 +3581,6 @@ emit_fast_gemv:
     jnz .try_f32_gemv
     test ecx,31
     jnz .try_f32_gemv
-    mov [args+0x00],r13             ; Y_va
     mov rdx,[rbx+tensor.offset]
     add rdx,[weights]
     HMMA_ARGS
@@ -3682,7 +3679,6 @@ emit_fast_gemv:
     add rdx,[weights]
     test edx,15
     jnz .fallback
-    mov [args+0x00],r13             ; Y_va
     HMMA_ARGS
     mov dword [k_regs],128
     mov dword [k_shmem],0x4000

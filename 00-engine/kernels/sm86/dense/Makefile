@@ -45,7 +45,7 @@ all: $(BUILD)/asm-llm-gpu
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/nvrm.o: nvrm.asm $(BUILD)/sass.flags $(BUILD)/isa.flags nvrm_consts.inc nvrm_print.inc qmd_v5_table.inc | $(BUILD)
+$(BUILD)/nvrm.o: nvrm.asm $(BUILD)/sass.flags $(BUILD)/isa.flags nvrm_consts.inc nvrm_print.inc pb_sem.inc qmd_v5_table.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/sampling.o: sampling.asm $(BUILD)/isa.flags | $(BUILD)
@@ -63,7 +63,7 @@ $(BUILD)/isa.flags: FORCE | $(BUILD)
 $(BUILD)/q4k.flags: FORCE | $(BUILD)
 	@echo '$(Q4K_DEFINES)' | cmp -s - $@ || echo '$(Q4K_DEFINES)' > $@
 
-$(BUILD)/kernels_sm86.o: kernels_sm86.asm $(BUILD)/sass.flags kernels_sample_sm86.inc kernels_prefill_sm86.asm matvec_128.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm q4k/kernels_q4k_vec_sm86.inc q4k/kernels_kq_imma_sm86.inc | $(BUILD)
+$(BUILD)/kernels_sm86.o: kernels_sm86.asm $(BUILD)/sass.flags kernels_sample_sm86.inc kernels_prefill_sm86.asm matvec_128.inc kernels_matvec_q8.inc kernels_argmax.inc sass_sm86.inc q4k/sass_q4k_ext.inc q4k/kernels_q4k_sm86.asm q4k/kernels_q4k_prefill_sm86.asm q4k/kernels_q4k_dp4a_sm86.asm q4k/kernels_q4k_vec_sm86.inc q4k/kernels_kq_imma_sm86.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc $(SHARED)/sse2_compat.inc $(SHARED)/f16_sse2.inc $(BUILD)/isa.flags $(BUILD)/q4k.flags | $(BUILD)
@@ -72,7 +72,7 @@ $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc 
 $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags $(BUILD)/isa.flags $(BUILD)/q4k.flags gguf_consts.inc gmod_defs.inc layer_state.inc layer_info.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags $(BUILD)/isa.flags $(BUILD)/q4k.flags gguf_consts.inc gmod_defs.inc layer_state.inc layer_info.inc bake_macros.inc pb_sem.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(BUILD)/isa.flags prompt_file.inc chat_io.inc $(SHARED)/constants.inc | $(BUILD)

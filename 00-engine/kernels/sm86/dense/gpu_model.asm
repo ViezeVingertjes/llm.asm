@@ -36,6 +36,7 @@ extern k_matvec_q4_k_q8_1, k_matvec_q4_k_q8_1_4w, k_matvec_swiglu_q4_k_q8_1
 extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 extern k_mv_q4k_v4, k_mv_q4k_c4, k_mv_q6k_w4
 %include "nvrm_consts.inc"
+%include "pb_sem.inc"
 
 %define GPU_ALLOC_SYSMEM    1
 %define GPU_ALLOC_CPU       2
@@ -141,18 +142,6 @@ extern k_rmsnorm_batch_outf16, k_swiglu_batch_f32
 extern k_copy_last_x
 
 ; --- GPU Model State (g_gmod) ---
-%define GMOD_VRAM_WEIGHTS   0
-%define GMOD_VRAM_EMB       8
-%define GMOD_VRAM_LAYERS    16
-%define GMOD_VRAM_FNORM     24
-%define GMOD_VRAM_CODE      32
-%define GMOD_VRAM_ACTS      40
-%define GMOD_VRAM_ROPE_COS  48
-%define GMOD_VRAM_ROPE_SIN  56
-%define GMOD_VRAM_KCACHE    64
-%define GMOD_VRAM_VCACHE    72
-%define GMOD_SYS_CTRL       80      ; low-VA sysmem (state, sem, pushbufs, prompt_ids, QMDs, chains)
-%define GMOD_STATE_VA       88      ; +0x00000: {tok, pos, out_tok, pad, B, start_pos, B_pad}; SM120: +12 splits - 1, +28 chunk
 %include "gmod_defs.inc"
 %define GMOD_CHAIN5_VA      400     ; Blackwell: v05 shadows of all packed chains, 512B stride
 %define GMOD_SIZE           416
@@ -167,9 +156,6 @@ extern k_copy_last_x
 %error "SK_CTR_BYTES must hold one counter per split tile"
 %endif
 %endif
-%define QCLASS_Q8           0
-%define QCLASS_Q4K          1
-%define QCLASS_Q6K          2
 
 %define BP_PATCH_GY_B        1
 %define BP_PATCH_GX_BPAD     2
@@ -721,6 +707,7 @@ build_pushbuf_sked:
     ret
 
 %include "layer_info.inc"
+%include "bake_macros.inc"
 
 ; ----------------------------------------------------------------------------
 ; pf_gemm_entry(edi = weight class) -> rax = the kernel pack's prefill GEMM
@@ -1446,44 +1433,6 @@ bake_bp_rmsnorm_f16:
     pop     rbp
     pop     rbx
     ret
-
-; The LM head (Q8_0 / Q4_K / Q6_K, tied or not) and the two argmax stages
-%macro BAKE_HEAD_ARGMAX 0
-    mov     eax, [rel out_stride]
-    mov     [rel arg_stride], eax
-    mov     dword [rel arg_add], 0
-    mov     eax, [rel out_qc]
-    mov     [rel arg_qc], eax
-    mov     rdi, [rsp + 168]
-    mov     rsi, [rbp + GMOD_VA_LOGITS]
-    mov     rdx, [rel output_va]
-    mov     rcx, [rbp + GMOD_VA_XB]
-    mov     r8d, [rbx + CTX_VOCAB_SIZE]
-    mov     r9d, [rbx + CTX_DIM]
-    call    bake_decode_matvec
-    inc     qword [rsp + 168]
-
-    ; --- GPU Argmax Stage 1: k_argmax_p1 (64 blocks x 256 threads, LDG.E.128) ---
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_argmax_p1]
-    mov     rdx, 64
-    mov     rcx, 256
-    mov     r8d, 32
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_LOGITS]
-    mov     [rdx + 0x160], rax
-    mov     rax,[argmax_scratch]
-    mov     [rdx + 0x168], rax
-    mov     eax, [rbx + CTX_VOCAB_SIZE]
-    mov     [rdx + 0x170], eax
-    inc     qword [rsp + 168]
-
-    ; --- GPU Argmax Stage 2: k_argmax_p2 (1 warp, zero BAR.SYNC -> state[+8]) ---
-    mov     rdi, [rsp + 168]
-    call    bake_selection_tail
-    inc     qword [rsp + 168]
-%endmacro
 
 ; ============================================================================
 ; int64 gpu_model_init(const char *asmbin_path, uint64 max_seq_override, uint32 gpu_idx)
@@ -2382,29 +2331,6 @@ gpu_model_init:
     add     rcx, rax
     mov     [rsp + 248], rcx            ; v_cache_l_va
 
-%macro BAKE_LAYER_NORM 1
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_rmsnorm]
-    mov     rdx, 1
-    mov     rcx, 256
-    mov     r8d, 40
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_XB]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VA_X]
-    mov     [rdx + 0x168], rax
-    mov     rax, %1
-    mov     [rdx + 0x170], rax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x178], eax
-    mov     eax, [rbx + CTX_RMS_EPS]
-    mov     [rdx + 0x17c], eax
-    mov     eax, [rbp + GMOD_INV_DIM]
-    mov     [rdx + 0x180], eax
-    inc     qword [rsp + 168]
-%endmacro
-
 %macro BAKE_LAYER_NORM_Q8_1 1
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_rmsnorm_q8_1]
@@ -2442,27 +2368,6 @@ gpu_model_init:
     mov     [rdx + 0x188], rax
     mov     rax, [rbp + GMOD_VA_PX_SC]
     mov     [rdx + 0x190], rax
-    inc     qword [rsp + 168]
-%endmacro
-
-%macro BAKE_QUANT_Q8_1 2
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_quant_q8_1_vec]
-    mov     rdx, %2
-    add     rdx, 255
-    shr     rdx, 8
-    mov     rcx, 256
-    mov     r8d, 32
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x168], rax
-    mov     rax, %1
-    mov     [rdx + 0x170], rax
-    mov     rax, %2
-    mov     [rdx + 0x178], eax
     inc     qword [rsp + 168]
 %endmacro
 
@@ -3062,8 +2967,7 @@ gpu_model_init:
     BAKE_LAYER_NORM_Q8_1 [rbp + GMOD_VRAM_FNORM]
 .dec_lm_head:
 
-    ; --- LM Head (native Q8_0 / Q4_K / Q6_K, tied or untied) ---
-    BAKE_HEAD_ARGMAX
+    BAKE_HEAD_ARGMAX bake_selection_tail
 
     mov     eax, [rsp + 168]
     mov     [rbp + GMOD_NUM_QMDS_DEC], eax
@@ -3711,8 +3615,7 @@ gpu_model_init:
     BAKE_LAYER_NORM_Q8_1 [rbp + GMOD_VRAM_FNORM]
 .bp_lm_head:
 
-    ; LM head (native Q8_0 / Q4_K / Q6_K, tied or untied)
-    BAKE_HEAD_ARGMAX
+    BAKE_HEAD_ARGMAX bake_selection_tail
 
     mov     eax, [rsp + 168]
     sub     eax,[bp_slot_base]
@@ -3878,22 +3781,7 @@ gpu_model_init:
     inc     ecx
     mov     dword [r8 + rcx*4], 0
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_SEM_ADDR_LO, 5)
-    inc     ecx
-    mov     [r8 + rcx*4], r9d
-    inc     ecx
-    mov     rax, r9
-    shr     rax, 32
-    mov     [r8 + rcx*4], eax
-    inc     ecx
-    mov     [r8 + rcx*4], r10d
-    inc     ecx
-    mov     rax, r10
-    shr     rax, 32
-    mov     [r8 + rcx*4], eax
-    inc     ecx
-    mov     dword [r8 + rcx*4], NVC56F_SEM_EXEC_REL64
-    inc     ecx
+    PB_SEM_REL64
     sfence
     mov     rdi, r8
     mov     rsi, rcx

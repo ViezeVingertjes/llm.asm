@@ -60,30 +60,7 @@
 %define UP_BYTES ((40 << 20) + 4093)
 %define EH_WAIT_MS 2000                 ; case 9 runs out in 2 s
 
-; rax = firmware function, remaining arguments in SysV order (up to six).
-efi_call:
-    push rbp
-    mov rbp,rsp
-    and rsp,-16
-    sub rsp,48
-    mov [rsp+32],r8
-    mov [rsp+40],r9
-    mov r9,rcx
-    mov r8,rdx
-    mov rdx,rsi
-    mov rcx,rdi
-    call rax
-    leave
-    ret
-%macro boot_call 1
-    mov rax,[bs]
-    mov rax,[rax+%1]
-    call efi_call
-%endmacro
-%macro say 1
-    lea rdi,[rel %1]
-    call puts
-%endmacro
+%include "efi_call.inc"
 
 ; watchdog(edi = code): 120 s, as bmb.asm.
 watchdog:
@@ -617,13 +594,7 @@ print_hex:
     pop rdi
     ret
 
-align 4096, db 0
-reloc_page:
-    dd data_page-image,12
-    dw 0xa000,0
-align 4096, db 0
-data_page:
-    dq PREFERRED_BASE+entry-image
+%include "efi_reloc.inc"
 SIMGPU_DATA
 k_wd_fail: db 'FAIL watchdog XMM preservation',13,10,0
 k_banner: db 'eh_sim: GB20x engine HAL in QEMU (SIM, edu device, no GPU)',13,10,0

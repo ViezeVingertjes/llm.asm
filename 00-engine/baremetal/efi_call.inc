@@ -1,4 +1,4 @@
-; Calls into UEFI firmware, for the test applications bmload.asm and bmnet.asm.
+; Calls into UEFI firmware ([bs] = boot services) and printing a string
 
 ; rax = firmware function, remaining arguments in SysV order (up to six).
 efi_call:

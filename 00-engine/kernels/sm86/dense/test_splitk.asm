@@ -222,6 +222,7 @@ __?SECT?__
 %endmacro
 
 %include "test_gpu_print.inc"
+%include "test_gpu_rng.inc"
 
 ; fill_bytes(rdi = ptr, rsi = bytes, a multiple of 8): random bytes
 fill_bytes:
@@ -359,7 +360,7 @@ fill_q4k:
     call    rng_u64
     mov     rdx, 0x3f3f3f3f00000000
     and     rax, rdx
-    call    rng_u64.d_dmin
+    call    rng_d_dmin
     mov     [rbx], rax
     add     rbx, 8
     dec     r13

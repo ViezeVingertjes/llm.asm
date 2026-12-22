@@ -75,7 +75,7 @@ bm_linux_syscall:
     je .exit
     cmp eax,SYS_exit
     je .exit
-    ; anything else is a path the M3 blob does not expect: say so, ENOSYS
+    ; anything else is a path the blob does not expect: say so, ENOSYS
     mov r12d,eax
     lea rdi,[rel k_sys_bad]
     call log_cstr

@@ -12,26 +12,7 @@
 %define Q35_ARENA_END (Q35_ARENA_VA+Q35_ARENA_PAGES*4096)
 %define Q35_PLE_VA 0x0000333300000000   ; PLE table loaded in pieces is mapped here, contiguous
 
-; rax = firmware function, remaining arguments in SysV order.
-efi_call:
-    push rbp
-    mov rbp,rsp
-    and rsp,-16
-    sub rsp,48
-    mov [rsp+32],r8
-    mov [rsp+40],r9
-    mov r9,rcx
-    mov r8,rdx
-    mov rdx,rsi
-    mov rcx,rdi
-    call rax
-    leave
-    ret
-%macro boot_call 1
-    mov rax,[bs]
-    mov rax,[rax+%1]
-    call efi_call
-%endmacro
+%include "efi_call.inc"
 %macro checked 0
     test rax,rax
     js fail
@@ -67,10 +48,6 @@ boot_pages:
     pop r12
     pop rbx
     ret
-%macro say 1
-    lea rdi,[rel %1]
-    call puts
-%endmacro
 %macro field 2
     say %1
     mov rax,%2

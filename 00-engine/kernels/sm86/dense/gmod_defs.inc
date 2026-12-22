@@ -1,4 +1,16 @@
-; Offsets in g_gmod, from GMOD_SEM_VA on (shared by sm86, sm70 and multi-arch)
+; Offsets in g_gmod up to the parts each engine adds, and weight classes
+%define GMOD_VRAM_WEIGHTS   0
+%define GMOD_VRAM_EMB       8
+%define GMOD_VRAM_LAYERS    16
+%define GMOD_VRAM_FNORM     24
+%define GMOD_VRAM_CODE      32
+%define GMOD_VRAM_ACTS      40
+%define GMOD_VRAM_ROPE_COS  48
+%define GMOD_VRAM_ROPE_SIN  56
+%define GMOD_VRAM_KCACHE    64
+%define GMOD_VRAM_VCACHE    72
+%define GMOD_SYS_CTRL       80      ; low-VA sysmem (state, sem, pushbufs, prompt_ids, QMDs, chains)
+%define GMOD_STATE_VA       88      ; +0x00000: {tok, pos, out_tok, pad, B, start_pos, B_pad}; SM120: +12 splits - 1, +28 chunk
 %define GMOD_SEM_VA         96      ; +0x00100: u64 sem_done
 %define GMOD_PB_PREFILL_VA  104     ; +0x00200
 %define GMOD_PB_DECODE_VA   112     ; +0x00300
@@ -45,3 +57,7 @@
 %define GMOD_CHAIN_BPL_VA   384     ; packed batched prefill chain (+ logits)
 %define GMOD_NUM_QMDS_BP    392     ; u32 (e.g. 281)
 %define GMOD_NUM_QMDS_BPL   396     ; u32 (e.g. 286)
+
+%define QCLASS_Q8           0
+%define QCLASS_Q4K          1
+%define QCLASS_Q6K          2

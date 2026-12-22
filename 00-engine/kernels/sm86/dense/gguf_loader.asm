@@ -916,6 +916,7 @@ gg_upload:
     vzeroupper
 %ifdef SM70
     xor eax, eax
+.ret:
 %endif
     add rsp, 48
     pop r15
@@ -930,14 +931,7 @@ gg_upload:
     sfence
     vzeroupper
     mov rax, -1
-    add rsp, 48
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    pop rbp
-    ret
+    jmp .ret
 %endif
 
 ; Row codec ABI: rsi = source, rdi = native destination, r15 = K.

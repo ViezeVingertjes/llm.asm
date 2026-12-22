@@ -225,6 +225,7 @@ __?SECT?__
 %endmacro
 
 %include "test_gpu_print.inc"
+%include "test_gpu_rng.inc"
 
 ; fill_f32(rdi = ptr, rsi = count): values in about [-1.5, 1.5]
 fill_f32:
@@ -309,7 +310,7 @@ fill_q4k:
     call    rng_u64
     mov     rdx, 0x3f3f3f3f00000000
     and     rax, rdx
-    call    rng_u64.d_dmin
+    call    rng_d_dmin
     mov     [rbx], rax
     add     rbx, 8
     dec     r13

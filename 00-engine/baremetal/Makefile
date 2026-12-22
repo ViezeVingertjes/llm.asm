@@ -141,7 +141,7 @@ $(NVPROBE)/nasm.flags: $(NVPROBE)/nasm.flags.force
 	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
-$(NVPROBE)/BOOTX64.EFI: tests/nvprobe.asm efi_header.inc tests/probe_console.inc $(NVPROBE)/nasm.flags
+$(NVPROBE)/BOOTX64.EFI: tests/nvprobe.asm $(wildcard efi_*.inc) tests/probe_console.inc $(NVPROBE)/nasm.flags
 	mkdir -p $(NVPROBE)/optical
 	nasm -Werror $(NASMFLAGS) -f bin $< -o $@
 
@@ -210,7 +210,7 @@ $(NETPROBE)/nasm.flags: $(NETPROBE)/nasm.flags.force
 	@printf '%s\n' '$(NETPROBE_DEFS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
-$(NETPROBE)/BOOTX64.EFI: tests/netprobe.asm efi_header.inc tests/probe_console.inc $(NETPROBE)/nasm.flags
+$(NETPROBE)/BOOTX64.EFI: tests/netprobe.asm $(wildcard efi_*.inc) tests/probe_console.inc $(NETPROBE)/nasm.flags
 	mkdir -p $(@D)
 	nasm -Werror $(NETPROBE_DEFS) -f bin $< -o $@
 
@@ -325,7 +325,7 @@ BMB_PROBE_TAG := -probe
 BMB_AUDIT_FLAGS := --probe
 endif
 BMB_OUT := build/bmb-$(BMB_FW)-s$(BMB_STEP)$(BMB_PROBE_TAG)$(BMB_TAG)
-BMB_SRC := drivers/nvidia_gb20x/bmb.asm $(wildcard drivers/nvidia_gb20x/*.inc) efi_header.inc \
+BMB_SRC := drivers/nvidia_gb20x/bmb.asm $(wildcard drivers/nvidia_gb20x/*.inc) $(wildcard efi_*.inc) \
 	drivers/nvidia_ga10x/r610_rpc.asm drivers/nvidia_ga10x/radix3.asm drivers/nvidia_ga10x/r610_structs.inc ../kernels/sm86/dense/hello_kernel.inc ../kernels/sm86/dense/nvrm_consts.inc ../kernels/sm86/dense/sass_sm86.inc ../kernels/sm86/dense/qmd_v5_table.inc
 
 bmb: $(BMB_OUT)/bmb.iso $(BMB_OUT)/bmb.img
@@ -410,9 +410,11 @@ build/test_mouse: tests/native_mouse.asm mouse.inc os/wm_split.inc os/app_fs.inc
 	nasm -Werror -f elf64 $< -o build/native_mouse.o
 	ld -z noexecstack -o $@ build/native_mouse.o
 
-build/test_wm_abi: tests/native_wm_abi.asm os/wm_split.inc os/app_fs.inc os/tiny_c.inc os/theme.inc os/os_data.inc os/chat_families.inc net/tcp_layout.inc hal/llm_ops.inc state.inc | build
-	nasm -Werror -f elf64 $< -o build/native_wm_abi.o
+# Makefile: a build from before the .d file existed must run once more
+build/test_wm_abi: tests/native_wm_abi.asm Makefile | build
+	nasm -Werror -f elf64 -MD build/native_wm_abi.d -MQ $@ -MP $< -o build/native_wm_abi.o
 	ld -z noexecstack -o $@ build/native_wm_abi.o
+-include build/native_wm_abi.d
 
 build/native_http_sec: tests/native_http_sec.asm net/http_openai.inc net/net_data.inc net/net_state.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc build/nasm.flags | build
 	nasm -Werror $(NASMFLAGS) -f elf64 $< -o build/native_http_sec.o
@@ -529,7 +531,7 @@ ehsim-test: build/ehsim/boot.iso
 		grep -q 'EHSIM: unsupported engine CPU' build/ehsim/no-$$feature.log; \
 	done
 
-build/ehsim/BOOTX64.EFI: tests/eh_sim.asm tests/eh_simgpu.inc efi_header.inc drivers/nvidia_gb20x/gb20x_eh.inc drivers/nvidia_ga10x/r610_rpc.asm
+build/ehsim/BOOTX64.EFI: tests/eh_sim.asm tests/eh_simgpu.inc $(wildcard efi_*.inc) drivers/nvidia_gb20x/gb20x_eh.inc drivers/nvidia_ga10x/r610_rpc.asm
 	mkdir -p $(@D)
 	nasm -Werror -f bin $< -o $@
 
@@ -559,18 +561,19 @@ m3blob: $(M3B)/m3_blob.bin
 
 $(M3B)/%.o: $(M3_DENSE)/%.asm m3/bm_syscall.mac
 	mkdir -p $(@D)
-	$(M3_NASM) -P m3/bm_syscall.mac $< -o $@
+	$(M3_NASM) -MD $(@:.o=.d) -MP -P m3/bm_syscall.mac $< -o $@
 $(M3B)/%.o: $(M3_SHARED)/%.asm m3/bm_syscall.mac
 	mkdir -p $(@D)
-	$(M3_NASM) -P m3/bm_syscall.mac $< -o $@
+	$(M3_NASM) -MD $(@:.o=.d) -MP -P m3/bm_syscall.mac $< -o $@
 $(M3B)/bm_dense_main.o: m3/bm_dense_main.asm m3/m3_env.inc m3/bm_host.inc
 	mkdir -p $(@D)
-	$(M3_NASM) $< -o $@
+	$(M3_NASM) -MD $(@:.o=.d) -MP $< -o $@
 $(M3B)/nvrm_weak.o: $(M3B)/nvrm.o
 	$(M3_OBJCOPY) $(addprefix -W ,$(M3_WEAK)) $< $@
 
 M3_OBJS := $(M3B)/bm_dense_main.o $(M3B)/nvrm_weak.o $(addprefix $(M3B)/,$(addsuffix .o,$(filter-out nvrm,$(M3_ENGINE)) $(M3_SHARED_OBJS)))
 
+-include $(wildcard $(M3B)/*.d)
 $(M3B)/m3_blob.elf: $(M3_OBJS)
 	$(M3_LD) -static -nostdlib -q -z noexecstack -z max-page-size=4096 \
 		-e bm_dense_entry -o $@ $(M3_OBJS)
@@ -655,21 +658,21 @@ $(M5B)/swiglu_q8.inc: $(M3_DENSE)/kernels_prefill_sm86.asm
 
 $(M5B)/kernels.o: $(M5_Q35)/kernels.asm $(wildcard $(M5_Q35)/kernels_*.asm $(M5_Q35)/*.inc) $(M5B)/swiglu_q8.inc $(M5B)/q8_imma.inc $(M5B)/decode_quant.inc $(M3_DENSE)/sass_sm86.inc
 	mkdir -p $(@D)
-	$(M5_NASM) $< -o $@
+	$(M5_NASM) -MD $(@:.o=.d) -MP $< -o $@
 
 $(M5B)/k_externs.inc: $(M5B)/kernels.o
 	$(M3_NM) -g --defined-only $< | awk '{print "extern " $$3}' > $@
 
 $(M5B)/nvrm.o: $(M3_DENSE)/nvrm.asm $(M3_DENSE)/nvrm_consts.inc $(M3_DENSE)/nvrm_print.inc $(M3_DENSE)/qmd_v5_table.inc m3/bm_syscall.mac
 	mkdir -p $(@D)
-	$(M5_NASM) -P m3/bm_syscall.mac $< -o $@
+	$(M5_NASM) -MD $(@:.o=.d) -MP -P m3/bm_syscall.mac $< -o $@
 
 $(M5B)/nvrm_weak.o: $(M5B)/nvrm.o
 	$(M3_OBJCOPY) $(addprefix -W ,$(M3_WEAK)) $< $@
 
 $(M5B)/%.o: $(M3_SHARED)/%.asm $(M3_SHARED)/constants.inc $(M3_SHARED)/isa.inc m3/bm_syscall.mac
 	mkdir -p $(@D)
-	$(M5_NASM) -P m3/bm_syscall.mac $< -o $@
+	$(M5_NASM) -MD $(@:.o=.d) -MP -P m3/bm_syscall.mac $< -o $@
 
 $(M5B)/pretok.o: $(M3_SHARED)/pretok.asm $(M3_SHARED)/unicode.inc $(M3_SHARED)/constants.inc m3/bm_syscall.mac
 	mkdir -p $(@D)
@@ -679,10 +682,11 @@ $(M5B)/bm_qwen35_main.o: m5/bm_qwen35_main.asm m5/m5_device.asm m3/m3_env.inc m3
 		$(M3_SHARED)/constants.inc $(M3_DENSE)/nvrm_consts.inc $(M3_DENSE)/qmd_v5_table.inc \
 		$(wildcard $(M5_Q35)/host_*.asm $(M5_Q35)/gguf_*.asm $(M5_Q35)/*.inc)
 	mkdir -p $(@D)
-	$(M5_NASM) $< -o $@
+	$(M5_NASM) -MD $(@:.o=.d) -MP $< -o $@
 
 M5_OBJS := $(M5B)/bm_qwen35_main.o $(M5B)/kernels.o $(M5B)/nvrm_weak.o $(addprefix $(M5B)/,$(addsuffix .o,$(M5_SHARED_OBJS))) $(M5B)/pretok.o
 
+-include $(wildcard $(M5B)/*.d)
 $(M5B)/m5_blob.elf: $(M5_OBJS)
 	$(M3_LD) -static -nostdlib -q -z noexecstack -z max-page-size=4096 \
 		-e bm_qwen35_entry -o $@ $(M5_OBJS)
