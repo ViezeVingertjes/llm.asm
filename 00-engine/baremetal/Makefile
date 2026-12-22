@@ -563,7 +563,7 @@ $(M3B)/%.o: $(M3_DENSE)/%.asm m3/bm_syscall.mac
 $(M3B)/%.o: $(M3_SHARED)/%.asm m3/bm_syscall.mac
 	mkdir -p $(@D)
 	$(M3_NASM) -P m3/bm_syscall.mac $< -o $@
-$(M3B)/bm_dense_main.o: m3/bm_dense_main.asm m3/m3_env.inc
+$(M3B)/bm_dense_main.o: m3/bm_dense_main.asm m3/m3_env.inc m3/bm_host.inc
 	mkdir -p $(@D)
 	$(M3_NASM) $< -o $@
 $(M3B)/nvrm_weak.o: $(M3B)/nvrm.o
@@ -675,7 +675,7 @@ $(M5B)/pretok.o: $(M3_SHARED)/pretok.asm $(M3_SHARED)/unicode.inc $(M3_SHARED)/c
 	mkdir -p $(@D)
 	(cd $(M3_SHARED) && nasm -Werror -f elf64 -P $(CURDIR)/m3/bm_syscall.mac pretok.asm -o $(CURDIR)/$@)
 
-$(M5B)/bm_qwen35_main.o: m5/bm_qwen35_main.asm m5/m5_device.asm m3/m3_env.inc $(M5B)/k_externs.inc \
+$(M5B)/bm_qwen35_main.o: m5/bm_qwen35_main.asm m5/m5_device.asm m3/m3_env.inc m3/bm_host.inc $(M5B)/k_externs.inc \
 		$(M3_SHARED)/constants.inc $(M3_DENSE)/nvrm_consts.inc $(M3_DENSE)/qmd_v5_table.inc \
 		$(wildcard $(M5_Q35)/host_*.asm $(M5_Q35)/gguf_*.asm $(M5_Q35)/*.inc)
 	mkdir -p $(@D)
