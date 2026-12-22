@@ -478,9 +478,9 @@ build_tables:
     mov r9d,UC_BITS
 %ifdef QWEN35_ENGINE
     call map_pages
-    mov rdi,0x400000           ; Map 32 MiB Qwen3.5 bare-metal engine arena at fixed 0x400000
+    mov rdi,Q35_ARENA_VA       ; Map the Qwen3.5 bare-metal engine arena
     mov rsi,[q35_arena_pa]
-    mov r8d,8192
+    mov r8d,Q35_ARENA_PAGES
     xor r9d,r9d
     call map_pages
     ; A PLE shard loaded in pieces (q35_alloc_ple) is mapped back to back at
@@ -512,62 +512,6 @@ build_tables:
 %else
     jmp map_pages
 %endif
-
-; Single-owner bump allocator across EfiConventionalMemory descriptors.
-init_allocator:
-    mov rax,[map_ptr]
-    mov [alloc_desc],rax
-    add rax,[map_len]
-    mov [alloc_end],rax
-    ret
-frame_alloc:
-    mov rax,[alloc_next]
-    cmp rax,[alloc_limit]
-    jb .take
-    mov rdx,[alloc_desc]
-.search:
-    cmp rdx,[alloc_end]
-    jae .empty
-    mov ecx,[rdx]
-    mov rax,[rdx+8]
-    mov r8,[rdx+24]
-    add rdx,[desc_size]
-    cmp ecx,7
-    jne .search
-    test r8,r8
-    jz .search
-    mov [alloc_desc],rdx
-    shl r8,12
-    add r8,rax
-    mov [alloc_limit],r8
-    test rax,rax
-    jnz .take
-    mov eax,4096
-    mov [alloc_next],rax
-    jmp frame_alloc
-.take:
-%ifdef QWEN35_ENGINE
-    cmp rax,0x400000
-    jb .q35_ok
-    cmp rax,0x2400000
-    jae .q35_ok
-    mov rax,0x2400000
-    cmp rax,[alloc_limit]
-    jae .q35_skip_desc
-    mov [alloc_next],rax
-    jmp frame_alloc
-.q35_skip_desc:
-    mov rax,[alloc_limit]
-    mov [alloc_next],rax
-    jmp frame_alloc
-.q35_ok:
-%endif
-    lea rdx,[rax+4096]
-    mov [alloc_next],rdx
-    ret
-.empty:
-    xor eax,eax
-    ret
 
 ; Walk active CPU mappings without mutating page tables. RAX = resolved PA,
 ; RDX = raw hardware leaf. Missing mappings return RDX=0.

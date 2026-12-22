@@ -41,6 +41,36 @@ CPU_READY       equ 2
 CPU_BUSY        equ 3
 CPU_DEAD        equ 4                   ; did not start in time, or crashed
 
+; A lock: dd 1 if taken, dw 0, then what SGDT stores: its owner's GDT, which on a
+; started CPU is at the start of its CPU_AREA.
+LOCK_OWNER      equ 8
+LOCK_SIZE       equ 16
+
+; Take the lock %1. Gives up, without it, once the flag %2 is set. The owner is
+; known before anything here can crash, and no register changes.
+%macro spin_acquire 1-2
+%%try:
+    lock bts dword [%1],0
+    jnc %%taken
+%%wait:
+    pause
+%if %0 > 1
+    cmp dword %2,0
+    jne %%done
+%endif
+    cmp dword [%1],0
+    jne %%wait
+    jmp %%try
+%%taken:
+    sgdt [%1+LOCK_OWNER-2]
+%%done:
+%endmacro
+
+%macro spin_release 1
+    mov qword [%1+LOCK_OWNER],0
+    mov dword [%1],0
+%endmacro
+
 ; -> eax = APIC ID of this CPU, in the mode of the boot CPU. Uses no stack.
 %macro this_apic_id 0
     cmp byte [lapic_x2],0
@@ -98,6 +128,7 @@ cpu_dead:
     call cpu_offset
     jnc .ret
     add rax,[cpu_areas]
+    call memory_cpu_dead
     cmp dword [threads_busy],0
     je .mark
     mov ecx,[rax+CPU_ID]
@@ -142,28 +173,11 @@ smp_prepare:
     mov eax,CPU_MAX
     cmp edx,eax
     cmova edx,eax
-    imul r12d,edx,CPU_AREA/4096
-.allocate:
-    xor edi,edi                         ; AllocateAnyPages
-    mov esi,2
-    mov edx,r12d
-    lea rcx,[cpu_areas]
-    boot_call 40
+    imul edx,edx,CPU_AREA/4096
+    lea rdi,[cpu_areas]
+    call boot_pages
     test rax,rax
     js .ret
-%ifdef QWEN35_ENGINE
-    ; build_tables maps the engine arena over 4-36 MiB. Keep a block that touches
-    ; it allocated, so that the next one lands elsewhere.
-    mov rax,[cpu_areas]
-    cmp rax,0x2400000
-    jae .placed
-    mov edx,r12d
-    shl rdx,12
-    add rax,rdx
-    cmp rax,0x400000
-    ja .allocate
-.placed:
-%endif
     mov rbx,[madt]
     mov r12d,[rbx+4]
     add r12,rbx                         ; end of the table
@@ -550,7 +564,7 @@ smp_status:
     call cpus_ready
     mov ebx,eax
     field k_smp_ready,rbx
-    field k_smp_passed,r13
+    field k_passed,r13
     pop r13
     pop r12
     pop rbx

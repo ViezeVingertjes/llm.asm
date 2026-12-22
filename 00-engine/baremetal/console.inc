@@ -1173,22 +1173,20 @@ guest_test:
     cmp ecx,[foreground]
     jne .bad
     say k_glyph
-    mov rax,[probe_frame]
-    test rax,rax
-    jnz .probe
-    call frame_alloc
+    call page_alloc
     test rax,rax
     jz .bad
-    mov [probe_frame],rax
-.probe:
     mov qword [rax],0x610
     cmp qword [rax],0x610
     jne .bad
     push rax
     say k_frame
-    pop rax
+    mov rax,[rsp]
     call hex
     call nl
+    pop rdi
+    mov esi,1
+    call pages_free
     int3
 %ifndef GPU_TARGET_POLARIS
     call firmware_radix_test
@@ -1270,6 +1268,7 @@ shell:
 %endmacro
     command c_help,show_help
     command c_memmap,report_mem
+    command c_memory,memory_status
     command c_pci,report_pci
     command c_acpi,report_acpi
     command c_payload,report_payload
@@ -1371,7 +1370,7 @@ firmware_radix_test:
     cmp ebx,20563
     je .build
 .copy:
-    call frame_alloc
+    call page_alloc
     test rax,rax
     jz .bad
     mov [r13+rbx*8],rax

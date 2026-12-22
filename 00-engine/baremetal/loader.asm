@@ -4,6 +4,9 @@
 %define WC_BITS 0x80
 %define HIGH_TEST 0x0000123400000000
 %define HIGH_FB 0x0000222200000000
+%define Q35_ARENA_VA 0x400000           ; the engine's memory is mapped here
+%define Q35_ARENA_PAGES 8192            ; 32 MiB
+%define Q35_ARENA_END (Q35_ARENA_VA+Q35_ARENA_PAGES*4096)
 %define Q35_PLE_VA 0x0000333300000000   ; PLE table loaded in pieces is mapped here, contiguous
 
 ; rax = firmware function, remaining arguments in SysV order.
@@ -30,6 +33,37 @@ efi_call:
     test rax,rax
     js fail
 %endmacro
+
+; Before ExitBootServices: allocate edx pages that stay readable once build_tables
+; has mapped the engine arena over what was at its address. rdi = where to store
+; their address -> rax = the firmware's status
+boot_pages:
+    push rbx
+    push r12
+    mov rbx,rdi
+    mov r12d,edx
+.next:
+    xor edi,edi                         ; AllocateAnyPages
+    mov esi,2                           ; EfiLoaderData
+    mov edx,r12d
+    mov rcx,rbx
+    boot_call 40
+%ifdef QWEN35_ENGINE
+    test rax,rax
+    js .ret
+    mov rdx,[rbx]
+    cmp rdx,Q35_ARENA_END
+    jae .ret
+    mov ecx,r12d
+    shl rcx,12
+    add rdx,rcx
+    cmp rdx,Q35_ARENA_VA
+    ja .next                            ; keep it, so that the next one lands elsewhere
+.ret:
+%endif
+    pop r12
+    pop rbx
+    ret
 %macro say 1
     lea rdi,[rel %1]
     call puts
@@ -270,11 +304,9 @@ entry:
     mov qword [xhci_dma_pa],0
 .xhci_dma_ok:
     ; Allocate page tables before the final memory-map transaction.
-    xor edi,edi
-    mov esi,2
     mov edx,4096
-    lea rcx,[pt_base]
-    boot_call 40
+    lea rdi,[pt_base]
+    call boot_pages
     checked
     xor edi,edi
     xor esi,esi
@@ -293,10 +325,8 @@ entry:
     and rdx,-4096
     mov [map_capacity],rdx
     shr rdx,12
-    xor edi,edi
-    mov esi,2
-    lea rcx,[map_ptr]
-    boot_call 40
+    lea rdi,[map_ptr]
+    call boot_pages
     checked
     mov byte [efi_conout_en],0          ; Stop UEFI ConOut before final GetMemoryMap/ExitBootServices
 .retry:
@@ -343,7 +373,7 @@ entry:
     call nl
     call report_acpi
     call report_gop
-    call init_allocator
+    call memory_init
 %ifndef GPU_TARGET_POLARIS
     call clear_screen
 %endif
@@ -607,6 +637,7 @@ check_model:
 %include "idle.inc"
 %include "smp.inc"
 %include "threads.inc"
+%include "memory.inc"
 %include "console.inc"
 %include "mouse.inc"
 %include "drivers/usb_xhci/xhci_kbd.inc"

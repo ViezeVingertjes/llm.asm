@@ -5,8 +5,8 @@ usage: loader_qemu.py EFI LOG [--scenario NAME] [--max-idle PERCENT] [--fault-ef
 Scenarios (default: all that this host can run):
   plain   four CPUs: each must run a job, then sleep; no NIC
   fault   as plain with EFI built with -DCPU_FAULT_TEST: the job crashes on one
-          CPU, a thread overruns its stack on another, and the rest must carry
-          on (needs --fault-efi)
+          CPU, a thread overruns its stack on the next, and four more misuse the
+          page allocator; the rest must carry on (needs --fault-efi)
   net     one CPU, e1000: HTTP must still answer while the prompt sleeps
   lan     as net, on a segment with 100 broadcast frames per second
   x2apic  four CPUs, firmware hands over in x2APIC mode (KVM only)
@@ -75,7 +75,7 @@ def fields(text):
 
 def run(scenario):
     with tempfile.TemporaryDirectory(prefix="loader-qemu-", dir=os.environ.get("TMPDIR")) as work:
-        options = {"cpus": 4 if scenario in ("plain", "fault", "x2apic") else 1, "devices": ["-net", "none"]}
+        options = {"cpus": {"plain": 4, "fault": 7, "x2apic": 4}.get(scenario, 1), "devices": ["-net", "none"]}
         if scenario == "net":
             options.update(http=True, devices=[])
         if scenario == "lan":
@@ -119,6 +119,18 @@ def run(scenario):
             else:
                 want = [15, 15 if guest.cpus > 1 else 0]
                 assert fields(threads) == want, f"want all four parts (F) passed: {threads}"
+            memory, _ = command(guest, "memory", 30)
+            if scenario == "fault":
+                # One CPU after the other frees pages twice, the middle of a block, and
+                # a page of the kernel: invalid opcode, and nothing lost
+                for memory in memory, command(guest, "memory", 30)[0], command(guest, "memory", 30)[0]:
+                    assert "vector=0000000000000006" in memory and fields(memory)[-1] == 11, memory
+            else:
+                assert fields(memory)[-1] == 15, f"want all four parts (F) passed: {memory}"
+                # Small blocks are used again, so the heap stops growing
+                memory, _ = command(guest, "memory", 30)
+                free, heap, passed = fields(memory)
+                assert free > 10000 and 0 < heap < 200 and passed == 15, memory
             before = guest.screen()
             command(guest, "help")
             assert guest.screen() != before, "the display no longer shows shell output"
@@ -140,6 +152,10 @@ def run(scenario):
 
             result, _ = command(guest, "selftest", 30)
             assert "exception vector=0000000000000003" in result and "selftest PASS" in result, result
+            if scenario == "fault":
+                # Another CPU crashes while it changes the free lists: only that memory is lost
+                memory, _ = command(guest, "memory", 30)
+                assert "vector=0000000000000006" in memory and fields(memory)[-1] == 1, memory
             guest.type("shutdown\r")
             assert guest.proc.wait(timeout=10) == 0
             print(f"{scenario}: PASS", flush=True)

@@ -23,10 +23,18 @@ desc_size: resq 1
 pt_base: resq 1
 pt_next: resq 1
 pt_limit: resq 1
-alloc_desc: resq 1
-alloc_end: resq 1
-alloc_next: resq 1
-alloc_limit: resq 1
+pages_list: resq 2                      ; the free blocks
+pages_left: resq 1                      ; free pages
+page_map: resq 1                        ; PAGE_* for each page
+page_count: resq 1                      ; up to the end of memory
+HEAP_CLASSES    equ 8
+heap_free: resq HEAP_CLASSES            ; lists of free small blocks
+heap_pages: resq 1                      ; pages cut into small blocks
+memory_lock: resb 16                    ; LOCK_SIZE
+%ifdef CPU_FAULT_TEST
+memory_faults: resq 1                   ; times the `memory` command made a CPU crash
+memory_kept: resq 1                     ; block that one of them freed in the wrong way
+%endif
 retry_seen: resq 1
 ga102_count: resq 1
 width: resd 1
@@ -46,13 +54,14 @@ boot_cpu_id: resd 1
 threads_cpu: resd 1                     ; APIC ID of the CPU that runs threads, or -1
 threads_rsp: resq 1                     ; its stack outside of them
 threads_ready: resq 2
+sched_lock: resb 16                     ; LOCK_SIZE
 thread_cur: resq 1
 sleep_sem: resb 24
 threads_busy: resd 1
 threads_live: resd 1
 threads_asleep: resd 1
 threads_dead: resd 1
-sched_lock: resd 1
+resd 1
 test_asks: resd 1                       ; threads_test has cleared the below
 test_state:
 test_mutex: resb 24
@@ -91,7 +100,6 @@ have_s5: resb 1
 reset_val: resb 1                       ; the FADT's reset register: write this
 reset_port: resw 1                      ; to this I/O port, 0: none
 draw_enabled: resb 1
-probe_frame: resq 1
 fw_frame_count: resq 1
 fw_ranges: resq 6
 file_info: resb 512

@@ -50,20 +50,11 @@ threads_init:
 ; The queues, counts and states below change under this lock only. A CPU that
 ; crashed may hold it for ever, but nobody uses them after that.
 sched_acquire:
-    lock bts dword [sched_lock],0
-    jnc .ret
-.wait:
-    pause
-    cmp dword [threads_dead],0
-    jne .ret
-    cmp dword [sched_lock],0
-    jne .wait
-    jmp sched_acquire
-.ret:
+    spin_acquire sched_lock,[threads_dead]
     ret
 
 sched_release:
-    mov dword [sched_lock],0
+    spin_release sched_lock
     ret
 
 ; rdi = queue, rax = thread. Clobbers rcx.
