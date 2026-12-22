@@ -165,7 +165,11 @@ bm_qwen35_entry:
     fninit
 
     ; Default engine configuration (auto-sized FP16 KV up to 64K, IMMA Tensor Cores)
+%ifdef GPU_GFX803
+    mov byte [use_imma],0           ; no int8 tensor-core path on gfx803
+%else
     mov byte [use_imma],1
+%endif
     mov byte [kv_half],1
     mov dword [device],0
     mov qword [max_seq],8192
@@ -855,6 +859,10 @@ bm_json_advance:
 bm_prefill_ids:
     mov [bm_chunk_in],rsi
     mov [bm_chunk_rem],rdx
+%ifdef GPU_GFX803
+    mov [bm_pf_tok],rdx
+    mov qword [bm_pf_ticks],0
+%endif
 .lp:
     mov rdx,[bm_chunk_rem]
     test rdx,rdx
@@ -865,7 +873,20 @@ bm_prefill_ids:
     mov [bm_chunk_sz],rdx
     mov rsi,[bm_chunk_in]
     call bm_hist_put
+%ifdef GPU_GFX803
+    call bm_pm_now
+    mov [bm_pf_t0],eax
+    mov rdx,[bm_chunk_sz]
+    mov rsi,[bm_chunk_in]
     call forward
+    call flush_graph                    ; the chunk's work done before timing
+    call bm_pm_now
+    sub eax,[bm_pf_t0]
+    and eax,0xffffff
+    add [bm_pf_ticks],rax
+%else
+    call forward
+%endif
     mov rax,[bm_env_ptr]
     call [rax+ENV_NET_POLL_RX]
     test eax,eax                        ; nobody waits for the reply any more
@@ -992,6 +1013,16 @@ sys_write_str:
     mov edi,1
     jmp sys_write_all
 
+%ifdef GPU_GFX803
+; eax = ACPI PM timer (24 bits)
+bm_pm_now:
+    mov rax,[bm_env_ptr]
+    mov dx,[rax+ENV_TIMER_PORT]
+    in eax,dx
+    and eax,0xffffff
+    ret
+%endif
+
 sys_print_u64:
     push rbx
     push rcx
@@ -1064,9 +1095,15 @@ k_tok_tr_close: db '</tool_response>'
 newline:        db 10,0
 k_bm_open:      db 'M3-Engine: Parsing GGUF v3 header in RAM...',10,0
 k_bm_init:      db 'M3-Engine: Building graph geometry & BPE tokenizer...',10,0
+%ifdef GPU_GFX803
+k_bm_upload:    db 'M3-Engine: Uploading weights -> RX 580 GDDR5 via SDMA0...',10,0
+k_bm_alloc:     db 'M3-Engine: Allocating DeltaNet/KV states & gfx803 decode graph...',10,0
+k_bm_ready:     db '*** BARE-METAL LLM ENGINE READY ON AMD RX 580 (gfx803) ***',10,0
+%else
 k_bm_upload:    db 'M3-Engine: Uploading weights -> ', GPU_CARD, ' GDDR6X via 0xC7B5 DMA...',10,0
 k_bm_alloc:     db 'M3-Engine: Packing IMMA Q8 views, DeltaNet/KV states & decode graph...',10,0
 k_bm_ready:     db '*** BARE-METAL LLM ENGINE READY ON REAL ', GPU_CARD, ' (ZERO LINUX!) ***',10,0
+%endif
 
 section .bss
 bm_env_ptr:     resq 1
@@ -1077,6 +1114,11 @@ bm_chunk_sz:    resq 1
 bm_wts_mb:      resq 1
 bm_kv_mb:       resq 1
 bm_last_tok:    resd 1
+%ifdef GPU_GFX803
+bm_pf_tok:      resq 1              ; last prompt: tokens and PM-timer ticks of its prefill
+bm_pf_ticks:    resq 1
+bm_pf_t0:       resd 1
+%endif
 bm_tok_tr_open: resd 1
 bm_tok_tr_close: resd 1
 first_id:       resd 1
@@ -1107,7 +1149,11 @@ section .bss
 
 ; Include the EXACT unmodified battle-tested Qwen3.5/3.6 MoE engine modules!
 %include "gguf_qwen35.asm"
+%ifdef GPU_GFX803
+%include "host_device_gfx803.asm"
+%else
 %include "host_device.asm"
+%endif
 %include "host_graph.asm"
 %include "host_tokenizer.asm"
 %include "host_sampling.asm"

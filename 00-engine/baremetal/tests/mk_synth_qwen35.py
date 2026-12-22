@@ -6,7 +6,9 @@ Matches the exact tensor shapes and quant types of Qwen3.5-35B-A3B-Q4_K_M at min
 (~1.5 MiB) so QEMU m5sim exercises gg_open, graph_init, tokenizer_init, prepare_imma_weights,
 DeltaNet, Full Attention, MoE prefill/decode, pp512/tg128 bench, and HTTP serving.
 
-usage: mk_synth_qwen35.py OUT.gguf
+usage: mk_synth_qwen35.py OUT.gguf [--dense]
+
+--dense: the same two layers with a plain Q8_0 feed-forward network, as Qwen3.5-0.8B.
 """
 import struct
 import sys
@@ -53,7 +55,7 @@ def tensor_bytes(shape, dtype):
     return (k // blk_el) * blk_b * rows
 
 
-def build(out_path: Path):
+def build(out_path: Path, dense=False):
     dim = 256
     nhead, nkv, hdim, rope_dim = 2, 1, 128, 64
     qwidth, kvwidth = nhead * hdim, nkv * hdim
@@ -83,9 +85,13 @@ def build(out_path: Path):
         "expert_feed_forward_length": ffwidth,
         "expert_shared_feed_forward_length": sharedwidth,
     }
-    meta = {"general.architecture": scalar("qwen35moe"), "general.name": scalar("Qwen3.5-35B-A3B-Sim")}
+    arch, model = "qwen35moe", "Qwen3.5-35B-A3B-Sim"
+    if dense:
+        arch, model = "qwen35", "Qwen3.5-0.8B-Sim"
+        params = {k: v for k, v in params.items() if "expert" not in k} | {"feed_forward_length": ffwidth}
+    meta = {"general.architecture": scalar(arch), "general.name": scalar(model)}
     for k, v in params.items():
-        meta["qwen35moe." + k] = scalar(v)
+        meta[f"{arch}.{k}"] = scalar(v)
     meta["tokenizer.ggml.tokens"] = array(tokens, 8)
     meta["tokenizer.ggml.merges"] = array(["a b", "ab c"], 8)
     meta["tokenizer.ggml.token_type"] = array([3 if 256 <= i < 260 else 1 for i in range(vocab)], 5)
@@ -96,10 +102,16 @@ def build(out_path: Path):
         rows.append((name, shape, dtype, bytes(tensor_bytes(shape, dtype))))
 
     add("token_embd.weight", (dim, vocab), 8)
-    add("output.weight", (dim, vocab), 14)
+    if not dense:                       # else tied to token_embd
+        add("output.weight", (dim, vocab), 14)
     add("output_norm.weight", (dim,), 0)
 
     def add_moe(blk):
+        if dense:
+            add(f"blk.{blk}.ffn_gate.weight", (dim, ffwidth), 8)
+            add(f"blk.{blk}.ffn_up.weight", (dim, ffwidth), 8)
+            add(f"blk.{blk}.ffn_down.weight", (ffwidth, dim), 8)
+            return
         add(f"blk.{blk}.ffn_gate_inp.weight", (dim, experts), 0)
         add(f"blk.{blk}.ffn_gate_exps.weight", (dim, ffwidth, experts), 12)
         add(f"blk.{blk}.ffn_up_exps.weight", (dim, ffwidth, experts), 12)
@@ -146,8 +158,8 @@ def build(out_path: Path):
     out_path.parent.mkdir(parents=True, exist_ok=True)
     raw = bytes(hdr) + bytes(-len(hdr) % 32) + bytes(data)
     out_path.write_bytes(raw)
-    print(f"synth qwen35moe GGUF: {out_path} ({len(raw)} B, {len(rows)} tensors, 2 layers: 1 DeltaNet + 1 Full-Attn)")
+    print(f"synth {arch} GGUF: {out_path} ({len(raw)} B, {len(rows)} tensors, 2 layers: 1 DeltaNet + 1 Full-Attn)")
 
 
 if __name__ == "__main__":
-    build(Path(sys.argv[1]))
+    build(Path(sys.argv[1]), dense="--dense" in sys.argv[2:])

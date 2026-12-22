@@ -293,6 +293,11 @@ gpu_probe:
     test eax,eax
     jz .done
     call pol_run_m3b
+%ifdef QWEN35_ENGINE
+    test eax,eax
+    jz .done
+    call pol_run_qwen35
+%endif
     jmp .done
 .no_mmio:
     lea rdi,[k_pol_nommio]

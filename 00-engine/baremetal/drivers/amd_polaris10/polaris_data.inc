@@ -209,6 +209,12 @@ k_pol_m3_sp:   db `  `,0
 k_pol_m3_buf:  db ` buf=`,0
 k_pol_m3b_pack: db `M3b test pack missing or bad`,0
 k_pol_m3b_pass: db `*** M3b PASS: gfx803 Qwen3.5 decode kernels match the Python reference ***`,0
+k_pol_q35_path: dw __utf16__('\EFI\llmasm\QWEN35.GGUF'),0
+k_pol_q35_loading: db 'Loading \EFI\llmasm\QWEN35.GGUF: ',0
+k_pol_q35_missing: db 'No \EFI\llmasm\QWEN35.GGUF on the boot volume: the qwen35 engine will not start',13,10,0
+k_pol_q35_overlap: db 'GGUF or sysmem pool overlaps the engine arena VA 0x400000-0x2400000: engine skipped',13,10,0
+k_pol_q35_vram: db `M3c engine VRAM past the BAR window: bytes=`,0
+k_pol_q35_go:  db `M3c starting the qwen35 engine (gfx803 kernels) at 0x400000`,0
 k_pol_m3_oom:  db `M3 out of HAL memory`,0
 k_pol_m3_pass: db `*** M3a PASS: 5 gfx803 decode kernels match the CPU reference on Polaris ***`,0
 k_pol_wbr:     db `rptr_report=`,0
@@ -266,6 +272,8 @@ align 8, db 0
 pol_m3b_va:       times 16 dq 0         ; GPU VA of each buffer of a test case
 pol_m3b_cpu:      times 16 dq 0         ; and its CPU address
 pol_m3b_ok:       dd 0
+pol_q35_vram_cur: dq 0                  ; engine VRAM past the BAR (pol_q35_alloc)
+pol_q35_vram_end: dq 0
 pol_m3b_badbuf:   dd 0
 align 8, db 0
 pol_hal_pkt:      times 32 dd 0

@@ -186,7 +186,9 @@ kvm = not a.tcg and kvm_usable()
 def run(name, disk, work):
     image, cpus, check = SCENARIOS[name]
     guest = boot(name, os.path.join(a.build, f"engine-sim{image}.EFI"), os.path.join(work, name), kvm,
-                 cpus=cpus, memory="4G", http=True, devices=[
+                 cpus=cpus, memory="4G", http=True,
+                 files={"EFI/llmasm/QWEN35.GGUF": a.gguf},      # where the Polaris image looks
+                 devices=[
                      "-drive", f"if=none,id=model,format=raw,file={disk}", "-device", "virtio-blk-pci,drive=model"])
     try:
         guest.wait_for(b"Online", 60)

@@ -50,16 +50,31 @@ build/gfx803_kernels.inc: build/gfx803_kernels.bin ;
 build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
 	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@
 
+# what the EFI images link in: microcode and the gfx803 kernel / test packs
+TARGET_BLOBS := $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin
+# the engine's host code is the sm86 one (graph, GGUF, tokenizer)
+QWEN35_DEPS := $(wildcard ../kernels/gfx803/host_*.asm ../kernels/sm86/qwen35-moe/*.asm ../kernels/sm86/qwen35-moe/*.inc) \
+               build/gfx803_kernels.bin build/gfx803_kernels.inc
+
+# engine-test: gfx803 has no expert kernels, so a dense model
+SIM_GGUF := build/synth-qwen35-dense.gguf
+SIM_BLOBS := $(TARGET_BLOBS)
+
+# BOOTX64.EFI: the bring-up image (test pack) without the engine
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(TARGET_BLOBS) build/nasm.flags
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(filter-out -DQWEN35_ENGINE,$(BAREMETAL_DEFINES)) $(NASMFLAGS) -f bin $< -o $@
+
 .PHONY: loader-test
 # Boots without a GPU: every CPU must run a job, and the idle prompt must sleep
 # and still answer keys and HTTP.
 loader-test: build/BOOTX64.EFI
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DCPU_FAULT_TEST -f bin loader.asm -o build/cpu-fault.EFI
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(filter-out -DQWEN35_ENGINE,$(BAREMETAL_DEFINES)) $(NASMFLAGS) -DCPU_FAULT_TEST -f bin loader.asm -o build/cpu-fault.EFI
 	python3 tests/loader_qemu.py $< build/loader.log --fault-efi build/cpu-fault.EFI
-
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin build/nasm.flags
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 else
+TARGET_BLOBS := build/manifest.inc build/ga102_blobs.inc
+QWEN35_DEPS :=
+# engine-test: the simulated GPU needs no firmware
+SIM_GGUF := build/m5sim/synth-qwen35-moe.gguf
 all: build/BOOTX64.EFI build/libgpu.so
 endif
 
@@ -95,25 +110,29 @@ endif
 qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
 		../../shared/tokenizer.asm ../../shared/constants.inc \
 		gpu_strings.inc build/.gsp-chip-$(GSP_CHIP) \
-		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
+		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc) \
+		$(QWEN35_DEPS) build/nasm.flags
 	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR) TARGET_DEFINES="$(TARGET_DEFINES)"
 
 QWEN35_EFI_DEPS := loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/nasm.flags
 
-build/BOOTX64_QWEN35.EFI: $(QWEN35_EFI_DEPS) build/manifest.inc build/ga102_blobs.inc
+build/BOOTX64_QWEN35.EFI: $(QWEN35_EFI_DEPS) $(TARGET_BLOBS)
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
 
 .PHONY: engine-test
-# The Qwen image on a simulated GPU in QEMU: no GPU, firmware or model file needed.
-engine-test: $(addprefix build/engine-sim,.EFI -slow.EFI -crash.EFI -hang.EFI) build/m5sim/synth-qwen35-moe.gguf
+# The Qwen image on a simulated GPU in QEMU: no GPU or model file needed.
+engine-test: $(addprefix build/engine-sim,.EFI -slow.EFI -crash.EFI -hang.EFI) $(SIM_GGUF)
 	python3 tests/engine_qemu.py build $(lastword $^) build/engine-sim.log
+
+build/synth-qwen35-dense.gguf: tests/mk_synth_qwen35.py
+	python3 $< $@ --dense
 
 build/engine-sim-slow.EFI: SIM_DEFINES := -DSIM_FAULT=1
 build/engine-sim-crash.EFI: SIM_DEFINES := -DSIM_FAULT=2
 build/engine-sim-hang.EFI: SIM_DEFINES := -DSIM_FAULT=3
-build/engine-sim%EFI: $(QWEN35_EFI_DEPS)
+build/engine-sim%EFI: $(QWEN35_EFI_DEPS) $(SIM_BLOBS)
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DGPU_SIM $(SIM_DEFINES) -f bin $< -o $@
 
 iso: build/BOOTX64_QWEN35.EFI

@@ -128,9 +128,19 @@ engine_fail:
 %ifdef GPU_SIM
 %define GPU_WAIT sim_wait
 %define GPU_COPY sim_copy
+%define GPU_SUBMIT sim_submit
+%elifdef GPU_TARGET_POLARIS
+%define GPU_WAIT pol_q35_wait
+%define GPU_COPY pol_q35_dma
+%define GPU_SUBMIT pol_q35_submit
 %else
 %define GPU_WAIT m2_wait_u64
 %define GPU_COPY m2_dma_copy
+%endif
+%ifdef GPU_TARGET_POLARIS
+engine_gpu_submit:                      ; this one waits as well
+    call GPU_SUBMIT
+    jmp engine_gpu_wait.check
 %endif
 engine_gpu_copy:
     call GPU_COPY

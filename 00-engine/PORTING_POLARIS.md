@@ -114,7 +114,7 @@ M3 k_argmax_fast_p1+p2 id=...7A69
 
 Each SASS warp becomes one 32-lane half of a wave64 (thread `t` is warp `t >> 5`, lane `t & 31`), so the grids and block sizes are unchanged. Warp reductions are `ds_swizzle` butterflies (`SWAP` 16 to 1). Data written by an earlier dispatch is read with `glc`. Q8_0 quants at any alignment are read with `buffer_load_dwordx3` plus `v_alignbyte_b32`.
 
-There is no readable reference for these kernels besides the SASS, so [`tools/gfx803_testpack.py`](tools/gfx803_testpack.py) implements one in float64 Python. It writes `build/gfx803_tests.bin`: 13 cases with deterministic inputs and expected outputs. The runner in `polaris_m3.inc` allocates each case's buffers (weights and KV caches in VRAM), launches it, and compares every checked buffer:
+There is no readable reference for these kernels besides the SASS, so [`tools/gfx803_testpack.py`](tools/gfx803_testpack.py) implements one in float64 Python. It writes `build/gfx803_tests.bin`: 13 cases at first, 102 now with the batched GEMV, striped attention, Qwen4 K-quant and IQ cases. The inputs and expected outputs are deterministic. The runner in `polaris_m3.inc` allocates each case's buffers (weights and KV caches in VRAM), launches it, and compares every checked buffer:
 
 ```
 M3b k_embed_q8_fast  OK   maxerr=...0
@@ -140,9 +140,31 @@ The cases cover:
 - attention over 302 f16 cache positions;
 - an attention warp with no tokens.
 
-Still to do for Qwen3.5 decode:
-- **M3c**: a `launch_ex` adapter (args → kernarg, `fill_launch`, a barrier between dependent dispatches) in place of QMD building.
-- **M3d**: end-to-end token generation on the card.
+### M3c: the qwen35 engine on the card
+
+With `-DQWEN35_ENGINE` the Polaris image runs the bare-metal Qwen3.5 engine after M3b passes. On the RX 580 it answers its smoke prompt with Qwen3.5-0.8B Q8_0 (unsloth GGUF) at **35 tok/s**, with a 64K FP16 KV cache. The first answer was coherent and ended at the end-of-text token.
+
+Engine side (`baremetal/qwen35`, `GPU_ISA=gfx803`, NASM define `GPU_GFX803`):
+- `tools/gfx803_engine_kernels.py` writes `kernels_gfx803.asm` in place of the SASS `kernels.o`.
+  - It places the gfx803 blob between `sass_begin` and `sass_end`, with one label per ported kernel.
+  - Every other `k_*` symbol the engine declares extern gets a 1-byte stub. Launching one stops the engine with `gfx803: kernel not ported: <name>`.
+  - It also writes `g803_ktab` (offset, RSRC, LDS and block size per kernel).
+- `kernels/gfx803/host_device_gfx803.asm` replaces `host_device.asm` and keeps its symbols and graph API.
+  - `launch_ex` copies `args` into a 256-byte kernarg slot and calls `fill_launch` into a host IB. It then appends `EVENT_WRITE CS_PARTIAL_FLUSH` and `ACQUIRE_MEM (TCL1 | SH_KCACHE)`, 48 dwords per op.
+  - `flush_graph` and `bake_decode_pool` upload the kargs and IB to a pool in BAR-visible VRAM. Submits go through `ENV_GPU_SUBMIT` and are synchronous.
+- `host_graph.asm`, under `GPU_GFX803`:
+  - `forward` runs prompts in batched chunks of up to 15 tokens (see "Batched prefill" below). At first it looped over single tokens.
+  - Past position 1024, decode attention takes the striped path (see "Long-context attention" below). At first it always took the vector path.
+  - The engine runs with `use_imma = 0`.
+
+EFI side (`drivers/amd_polaris10/polaris_qwen35.inc`):
+- Before `ExitBootServices` it allocates the 32 MiB engine arena and reads `\EFI\llmasm\QWEN35.GGUF` from the boot volume.
+- After M3b it maps the VRAM BAR at its MC address (`0xF400000000`). One VA is then both the CPU and the GPU pointer for BAR-visible VRAM.
+- It fills the `bm_env` table with the Polaris HAL and calls the engine at `0x400000`.
+- Allocator flags: `16` gives BAR VRAM, `2` gives the sysmem pool, and anything else gives VRAM past the BAR (weights, KV, activations).
+- The NVIDIA GSP-RM temperature and P-state queries in the HUD do nothing on Polaris.
+
+Build the engine EFI with `make -C baremetal TARGET=amd-polaris10 qwen35-efi` (-> `baremetal/build/BOOTX64_QWEN35.EFI`): the gfx803 pack, `qwen35/build/qwen35_bm.bin` (`GPU_ISA=gfx803`) and the image with `-DQWEN35_ENGINE -DGPU_TARGET_POLARIS` (`targets/amd-polaris10.mk`). `build/nasm.flags` records the target and flags and `qwen35/build/isa.stamp` the ISA, so switching between GA10x and Polaris rebuilds instead of reusing objects.
 
 ## Build and boot (Linux host)
 
@@ -151,8 +173,11 @@ sudo apt install nasm make zstd llvm        # llvm only for the ISA check
 cd 00-engine
 python3 tools/check_polaris.py isa                       # gfx803 encodings vs llvm-mc
 python3 tools/check_polaris.py regs --linux /usr/src/linux-source-*   # offsets/masks vs amdgpu headers
-make TARGET=amd-polaris10                                # -> bin/BOOTX64.EFI
+make TARGET=amd-polaris10                                # -> bin/BOOTX64.EFI (bring-up, no engine)
+make -C baremetal TARGET=amd-polaris10 qwen35-efi        # -> baremetal/build/BOOTX64_QWEN35.EFI
 ```
+
+There is no Linux-static userland for gfx803 (`UNPORTED_BINS`). Checked with NASM 2.16; NASM 3.01 rejects some of the shared NVIDIA-side sources the EFI includes (`[warning push]` in `endstruc`, `runtime.inc`).
 
 Firmware is read from `/lib/firmware/amdgpu` (`.bin`, `.bin.zst` or `.bin.xz`).
 To use another directory, pass `AMD_FW_DIR=/path`.
@@ -221,5 +246,42 @@ M2 RELEASE_MEM fence signaled rptr=...
 ## Next milestones
 
 - **Optional**: a snooped GART (finding 8) for cached CPU access to the pool, and a larger pool or 64-bit `AllocatePages` placement for model staging.
-- **M3c**: run the qwen35 engine's decode graph on the card. A `launch_ex` adapter copies `args` into a kernarg slot and emits `fill_launch` into one IB, with a barrier (`CS_PARTIAL_FLUSH` + `ACQUIRE_MEM`) between dependent dispatches. It runs with `use_imma = 0`.
-- **M3d**: end-to-end token generation, then prefill (`batch > 1` kernels) and speed work (DPP reductions, wider loads).
+- **M3d**: the HUD and banners name the RX 580. The `/prof` chat command runs the baked decode graph one dispatch per submit and prints the time per kernel.
+  - First profile, one 0.8B token: the whole graph takes 29.2 ms. Of that, `k_gemv_q8_1w` takes 20.0 ms and `k_gemv_q8_swiglu_1w` takes 6.4 ms. The barrier between dispatches costs ~24 µs per submit and is not the bottleneck.
+  - The GEMVs read ~30 GB/s because the card runs at its VBIOS boot clocks: **sclk 300 MHz, mclk 300 MHz** (~38 GB/s peak). Linux scales to 1411 and 2000 MHz.
+- **Batched prefill**: `k_gemv_q8_1w_bt` and `k_gemv_q8_swiglu_1w_bt` read each Q8_0 block once and multiply it with up to 8 tokens (one accumulator per token, groups of 8). They take the 1w kargs plus `+0xf8` T. `launch_ex` switches to them when `grid_y > 1`. `forward` runs up to 512 tokens (`CHUNK`) in one batched graph: on gfx803 `host_graph.asm` sets `PF_BATCH_MIN` out of reach, so the graph never takes the NVIDIA prefill branches (HMMA/IMMA GEMMs, chunked DeltaNet, flash attention) and keeps the batched GEMVs, per-token DeltaNet and vector attention, which take any batch. From 64 tokens the Q8 GEMVs become the `k_gemm_q8_g8` GEMM (below).
+  - The 128 threads of a workgroup load the x tile of the token group (8 tokens × 256 floats) in the same batch as the weights and share it through LDS, so each 256-column step waits on memory once.
+  - A 23-token prompt prefills in 15 ms (~1500 tok/s), and a 15-token chunk's kernels take 11.7 ms (`/profb`). One token at a time took ~3.3 ms per token (`/pfone` switches modes).
+  - The two `_bt` GEMVs are bound by LDS reads and occupancy, not by weight reads:
+    - Groups of 16 tokens read the weights only once per chunk, yet measured slower (19.7 ms against 18.5 ms for both kernels).
+    - Register blocking: in `k_gemv_q8_1w_bt` each 32-lane half computes two consecutive rows. Every x value read from LDS feeds two rows, and a workgroup's x tile serves 8 rows (grid `(M + 7) / 8`; `launch_ex` halves the grid). 84 VGPRs, still 3 waves per SIMD. The kernel went from 14.3 to 10.4 ms per chunk, and the 23-token prefill from 30 to 24 ms.
+    - The same for `k_gemv_q8_swiglu_1w_bt` (gate and up weights for two rows) needs 124 VGPRs, so 2 waves per SIMD. It measured slightly slower (4.23 against 4.09 ms), and still slower with the software pipeline (3.94 against 3.83 ms), so swiglu keeps one row per half. Three waves per SIMD (84 VGPRs) cannot fit two rows: the accumulators (2 rows x gate/up x 8 tokens) take 32, the x tile staging 16 and the in-flight raw weights 16 before any dequantised weights. That would need x loaded straight into LDS (LDS DMA) or 4-token groups.
+    - Split K (tried, not kept): `k_gemv_q8_1w_bt` split K over grid y (2, 4 or 8 workgroups per row block). Each wrote its partial sums to VRAM and counted itself in with an atomic; the last one added the partials. It was correct, but no faster: 10.39 ms (up to 4 splits) and 10.48 ms (up to 8) against 10.37 ms unsplit. The first version, where the last workgroup added the partials one load at a time, was slower (13.8 ms). Few workgroups are not the limit for the 1024-row matrices.
+    - Software pipelining (kept, both kernels): once a step's weights are dequantised and its x tile is in LDS, the staging registers are free, so the next step's loads go out before this step's math, at no VGPR cost. `k_gemv_q8_1w_bt` 10.4 -> 9.6 ms, swiglu 4.08 -> 3.83 ms per chunk; the 23-token prefill 24 -> 22 ms.
+    - x straight into LDS (kept, both kernels): the x tile goes from memory to LDS with `buffer_load_dword ... lds` (gfx8 LDS DMA: LDS address = M0 + offset + lane * 4). Wave w loads tokens 4w .. 4w + 3, 256 bytes per instruction, with the token's x offset in `soffset` and its LDS row in M0 (set back to -1 for the `ds_read`s). The 16 tile staging VGPRs are gone. With one LDS buffer, the next tile is loaded after a step's math, once every wave is past a barrier; the next weights still go out before the math.
+      - `k_gemv_q8_swiglu_1w_bt`: 80 -> 64 VGPRs (4 waves per SIMD), 3.83 -> 3.20 ms per chunk.
+      - `k_gemv_q8_1w_bt`: 84 -> 68 VGPRs gave 9.6 -> 9.30 ms. The row register is only needed for the stores, so it is recomputed there and v2-v5 hold the second row's raw weights: 64 VGPRs (4 waves per SIMD), 8.61 ms.
+      - The 23-token prefill 22 -> 20 ms; decode unchanged (203.9 tok/s).
+    - One 8-token group per workgroup row (kept, both kernels): grid y = (T + 7) / 8 instead of one workgroup looping over the groups. Each group reads the weights anyway, so this costs no extra reads and gives T / 8 times the workgroups. 15-token chunk 13.6 -> 11.7 ms; the Q8 GEMVs with M = 16 (DeltaNet, 2 workgroups before) went from 14.7 to 0.7 ms at 256 tokens.
+- **Prefill GEMM** (`k_gemm_q8_g8`, from 64 tokens, M % 64 == 0): one workgroup computes 64 rows x 64 tokens.
+  - Per 16-column step it dequantises the weight tile and copies the x tile to LDS, k-major. Each thread owns 8 rows x 4 tokens (32 accumulators): per k, 3 `ds_read_b128` (8 weights, 4 x values) feed 32 FMAs, against 2 FMAs per float in the GEMVs. The next k's operands are read during this k's FMAs, and the next step's global loads go out before the step's math.
+  - K split inside the workgroup (kept): 256 threads in two halves, each taking every other Q8_0 block with its own LDS tiles; at the end half 1 hands its sums to half 0 through LDS. With 128 threads a 64-token prefill had only M / 64 workgroups (16 for M = 1024), under one wave per SIMD; the halves double the waves without more workgroups. 256 tokens 127.5 -> 103.4 ms per chunk.
+  - Swiglu runs as two passes: gate into y, then up with flags bit2, `y = silu(y) * up`. `launch_ex` picks the GEMM from `g8_gemm_min` tokens (64; `/gemm` cycles 64, 16, never) when M % 64 == 0, else the batched GEMVs. Three testpack cases cover T = 70 (two token tiles, residual + sigmoid), 16, and 40 (swiglu pass).
+  - Measured (`/profb64`, `/profb256`: one 64- or 256-token chunk, op by op):
+
+    | Prefill | Batched GEMVs | GEMM, 128 threads | GEMM, K split |
+    |---|---|---|---|
+    | 64 tokens | 40.0 ms | 49.0 ms | 40.9 ms |
+    | 256 tokens | 144.6 ms | 127.5 ms | 103.4 ms |
+    | 377-token prompt (HTTP, 1 output token) | 0.227 s | 0.183 s | 0.157 s |
+
+    The 377-token prompt took 0.308 s in chunks of 15 before; it now runs at ~2400 tok/s with the same output. At 64 tokens the two paths tie, hence the threshold. The GEMM reaches about half of the FP32 peak; the per-token DeltaNet recurrence (13 ms per 256 tokens) is now the next largest op.
+  - `/profb` profiles one batched chunk op by op.
+- **Long-context attention**:
+  - The vector kernel (`k_attn_gate_256_half`) is correct at any length, but it runs one workgroup per head, so its cost grows with the context. At 1134 tokens it takes 1.39 ms of a 5.9 ms token.
+  - From position 1024, decode now uses `k_attn_gate_256_stripes` and `k_attn_merge_stripes`, as on NVIDIA:
+    - The stripes kernel spreads each head's tokens over 8 workgroups (grid z), each writing its partial softmax (m, l, unnormalised O) to the scratch at `+0x40`.
+    - The merge kernel combines the partials and applies the gate.
+  - At ~1100 tokens: 227.5 tok/s with stripes, 184.1 tok/s with the vector kernel. Both answers are correct.
+  - M3b has cases for both kernels and now takes `grid_z` (packed as `grid_y | grid_z << 16`).
+  - Test commands: `/fill` adds ~1035 filler tokens to the context; `/stripes` switches between the striped and vector paths.

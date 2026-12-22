@@ -5,7 +5,7 @@
 ; It replaces the GPU bring-up and the five functions through which the engine
 ; reaches the GPU (bm_env). GPU memory is RAM, a copy is a copy, and waiting for
 ; a launch completes it after SIM_LAUNCH_MS. Everything else is the code of the
-; NVIDIA image: boot, model load, tokenizer, graph building, chat, HTTP.
+; hardware image: boot, model load, tokenizer, graph building, chat, HTTP.
 ;
 ; No shader runs, so all logits are zero and the generated tokens mean nothing.
 ; ============================================================================
@@ -33,6 +33,37 @@ sim_reserve:
     mov [m2_vram_limit],rax
     ret
 
+%ifdef GPU_TARGET_POLARIS
+SIM_FB_MC equ 0xf400000000              ; where the RX 580 has its VRAM
+SIM_BAR   equ SIM_VRAM_PAGES*4096/2     ; half of it behind the BAR
+
+; In place of gpu_probe: what the bring-up leaves for pol_run_qwen35
+sim_probe:
+    say k_sim_gpu
+    mov rdi,[m2_vram_cur]
+    mov [pol_vram_bar],rdi
+    mov ecx,SIM_VRAM_PAGES*4096/8
+    xor eax,eax
+    rep stosq
+    mov qword [pol_vram_bar_len],SIM_BAR
+    mov qword [pol_vram_bytes],SIM_VRAM_PAGES*4096
+    mov rdi,SIM_FB_MC
+    mov [pol_fb_mc],rdi
+    mov [m2_vram_cur],rdi
+    add rdi,SIM_BAR
+    mov [m2_vram_limit],rdi
+    ; Only the GPU reaches the rest on a real card. Here sim_copy does.
+    mov rsi,[pol_vram_bar]
+    add rsi,SIM_BAR
+    mov r8d,SIM_BAR/4096
+    xor r9d,r9d
+    call map_pages
+    mov rax,[pol_sys_pa]
+    mov [pol_sys_cur],rax
+    add rax,POL_SYSPOOL_PAGES*4096
+    mov [pol_sys_end],rax
+    jmp pol_run_qwen35
+%else
 ; In place of gpu_probe
 sim_probe:
     say k_sim_gpu
@@ -70,6 +101,7 @@ sim_alloc:
 .oom:
     xor eax,eax
     ret
+%endif
 
 ; rdi = destination, rsi = source, rdx = bytes
 sim_copy:
@@ -85,7 +117,12 @@ sim_copy:
     ret
 
 sim_submit:
+%ifdef GPU_TARGET_POLARIS
+    lea rdi,[sim_fence]                 ; submits and waits: eax = 1 done, 0 timeout
+    jmp sim_wait
+%else
     ret
+%endif
 
 ; rdi = semaphore, rsi = value the launch would write
 sim_wait:
@@ -114,8 +151,11 @@ sim_wait:
     mov eax,1
     ret
 
+align 8, db 0
+sim_fence: dq 0
 k_sim_gpu: db `GPU: SIMULATED, no shader runs, output is meaningless\r\n`,0
 
+%ifndef GPU_TARGET_POLARIS
 ; What build/ga102_blobs.inc defines, so that the NVIDIA bring-up assembles
 ; without NVIDIA's firmware. It is never called.
 ga102_booter_load_img:
@@ -137,3 +177,4 @@ GSPRM_BOOT_CODE_OFF equ 0
 GSPRM_BOOT_DATA_OFF equ 0
 GSPRM_BOOT_MANIFEST_OFF equ 0
 GSPRM_BOOT_SIZE equ 0
+%endif

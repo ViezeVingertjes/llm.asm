@@ -16,11 +16,14 @@ def kvm_usable():
 
 
 class Guest:
-    def __init__(self, efi, work, kvm, cpus=1, machine="q35", smp=None, cpu=None, memory="2G", http=False, devices=()):
+    def __init__(self, efi, work, kvm, cpus=1, machine="q35", smp=None, cpu=None, memory="2G", http=False, devices=(), files=None):
         code, vars_template = resolve_ovmf(None, None)
         esp = os.path.join(work, "esp/EFI/BOOT")
         os.makedirs(esp)
         shutil.copyfile(efi, os.path.join(esp, "BOOTX64.EFI"))
+        for path, source in (files or {}).items():
+            os.makedirs(os.path.dirname(os.path.join(work, "esp", path)), exist_ok=True)
+            shutil.copyfile(source, os.path.join(work, "esp", path))
         shutil.copyfile(vars_template, os.path.join(work, "vars.fd"))
         if http:
             with socket.socket() as s:
