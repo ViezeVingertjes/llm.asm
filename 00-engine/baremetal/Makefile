@@ -410,6 +410,10 @@ build/test_mouse: tests/native_mouse.asm mouse.inc os/wm_split.inc os/app_fs.inc
 	nasm -Werror -f elf64 $< -o build/native_mouse.o
 	ld -z noexecstack -o $@ build/native_mouse.o
 
+build/test_wm_abi: tests/native_wm_abi.asm os/wm_split.inc os/app_fs.inc os/tiny_c.inc os/theme.inc os/os_data.inc os/chat_families.inc net/tcp_layout.inc hal/llm_ops.inc state.inc | build
+	nasm -Werror -f elf64 $< -o build/native_wm_abi.o
+	ld -z noexecstack -o $@ build/native_wm_abi.o
+
 build/native_http_sec: tests/native_http_sec.asm net/http_openai.inc net/net_data.inc net/net_state.inc net/tcp_layout.inc net/web_ui.inc hal/net_layout.inc state.inc os/tiny_c_state.inc build/nasm.flags | build
 	nasm -Werror $(NASMFLAGS) -f elf64 $< -o build/native_http_sec.o
 	ld -z noexecstack -o $@ build/native_http_sec.o
@@ -446,11 +450,12 @@ test-net: build/test_rtl8168h build/test_arp build/test_tcp build/test_tcpc
 	build/test_tcp
 	build/test_tcpc
 
-verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/native_http_sec build/native_json_gate build/native_sample_gate test-net
+verify: build/libgpu.so build/native build/test_tiny_c build/test_mouse build/test_wm_abi build/native_http_sec build/native_json_gate build/native_sample_gate test-net
 	build/native "$(FIRMWARE)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "$(FIRMWARE)" "$(NVIDIA)" "$(TARGET)"
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_tiny_c.py build/test_tiny_c
 	build/test_mouse
+	build/test_wm_abi
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_http_security.py build/native_http_sec
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/test_json_gate.py build/native_json_gate
 	build/native_sample_gate
