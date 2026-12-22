@@ -80,6 +80,7 @@ g8_max_batch: dd CHUNK                  ; prefill tokens per batched graph (/pfo
 %define G8_Q4_BATCH 32
 %endif
 g8_q4_batch: dd G8_Q4_BATCH             ; the same for Qwen4
+%define G8_WIDE_BATCH 64                ; the most for a model wider than 1024 (a full Q8 GEMM tile)
 g8_indep: db 0                         ; next GEMV independent of the previous (launch_ex)
 g8_prof_dyn: db 0                       ; flush_graph times op by op (/profb)
 g8_no_stripes: db 0                     ; /stripes: 1 = vector attention past 1024

@@ -7312,7 +7312,14 @@ forward:
     je .g8_one
     mov eax,[g8_max_batch]
     cmp byte [is_qwen4],0
-    je .g8_lim
+    jne .g8_qwen4
+    cmp qword [dim],1024
+    jbe .g8_lim
+    cmp eax,G8_WIDE_BATCH               ; a larger model: keep one submit well under a second
+    jbe .g8_lim
+    mov eax,G8_WIDE_BATCH
+    jmp .g8_lim
+.g8_qwen4:
     mov eax,[g8_q4_batch]
 .g8_lim:
     cmp edx,eax

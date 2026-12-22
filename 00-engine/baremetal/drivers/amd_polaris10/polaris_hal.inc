@@ -251,8 +251,13 @@ pol_hal_submit:
     ret
 
 ; ----------------------------------------------------------------------------
-; pol_hal_wait_u64(rdi = CPU ptr, rsi = target) -> eax 1 / 0 after 2 s
+; pol_hal_wait_u64(rdi = CPU ptr, rsi = target) -> eax 1 / 0 after a timeout
 ; ----------------------------------------------------------------------------
+%ifdef QWEN35_ENGINE
+%define POL_HAL_WAIT_MS 15000           ; as m2_wait_u64: one prompt chunk of a 9B takes seconds
+%else
+%define POL_HAL_WAIT_MS 2000
+%endif
 pol_hal_wait_u64:
     push rbx
     push r12
@@ -286,7 +291,7 @@ pol_hal_wait_u64:
     pop rsi
     pop rdi
     sub rax,rbx
-    cmp rax,2000
+    cmp rax,POL_HAL_WAIT_MS
     jb .spin
     xor eax,eax
     jmp .out
