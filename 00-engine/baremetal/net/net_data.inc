@@ -176,7 +176,7 @@ k_err_param:     db `{"error":{"message":"Unsupported or out-of-range parameter 
 K_ERR_PARAM_LEN  equ ($ - k_err_param)
 k_err_notfound:  db `{"error":{"message":"Not found","type":"not_found"}}`
 K_ERR_NOTFOUND_LEN equ ($ - k_err_notfound)
-k_err_large:     db `{"error":{"message":"Request exceeds 24 KiB receive buffer","type":"invalid_request_error"}}`
+k_err_large:     db `{"error":{"message":"Request exceeds 96 KiB receive buffer","type":"invalid_request_error"}}`
 K_ERR_LARGE_LEN  equ ($ - k_err_large)
 k_err_ct:        db `{"error":{"message":"Content-Type must be application/json","type":"invalid_request_error"}}`
 K_ERR_CT_LEN     equ ($ - k_err_ct)

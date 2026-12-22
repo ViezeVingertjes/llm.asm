@@ -828,7 +828,7 @@ tui_query_hw:
 
 tui_query_temp:
 %ifdef GPU_TARGET_POLARIS
-    ret                                 ; no GSP-RM on AMD: the HUD keeps its defaults
+    jmp pol_telemetry_all               ; every card's SMC temperature and VRAM use
 %else
     push rbx
     push rdi
@@ -871,6 +871,35 @@ tui_query_temp:
     pop rcx
     pop rdi
     pop rbx
+    ret
+%endif
+
+%ifdef GPU_TARGET_POLARIS
+; tui_fmt_kvarch -> rdx = "KV   : <layers> layers, <MiB> MiB cache" of the
+; loaded model (llm_info_cur). Keeps the other registers.
+tui_fmt_kvarch:
+    push rax
+    push rsi
+    push rdi
+    push r14
+    lea rdi,[hud_kv_buf]
+    lea r14,[rdi+63]
+    lea rsi,[k_hud_kv0]
+    call http_buf_puts
+    mov rax,[llm_info_cur+LLM_INFO_N_LAYERS]
+    call http_buf_u64
+    lea rsi,[k_hud_kv1]
+    call http_buf_puts
+    mov rax,[llm_info_cur+LLM_INFO_KV_MB]
+    call http_buf_u64
+    lea rsi,[k_hud_kv2]
+    call http_buf_puts
+    mov byte [rdi],0
+    lea rdx,[hud_kv_buf]
+    pop r14
+    pop rdi
+    pop rsi
+    pop rax
     ret
 %endif
 
@@ -926,6 +955,9 @@ tui_push_gpu_sample:
     mov rbx,[gpu_bar0]
     test rbx,rbx
     jz .no_t
+%ifdef GPU_TARGET_POLARIS
+    jmp .no_t                           ; temperature: pol_telemetry_all
+%endif
     mov eax,[rbx+NV_THERM_TSENSOR]
     test eax,0x20000000
     jz .no_t
@@ -950,7 +982,11 @@ tui_push_gpu_sample:
     xor eax,eax
     test rbx,rbx
     jz .got_pct
+%ifdef GPU_TARGET_POLARIS
+    test dword [rbx+mmGRBM_STATUS*4],GRBM_STATUS_GUI_ACTIVE
+%else
     test dword [rbx+NV_PGRAPH_STATUS],1
+%endif
     jz .got_pct
     mov eax,100
 .got_pct:
@@ -1160,7 +1196,11 @@ tui_draw_hud_cards:
     call fb_text1x
     mov edi,HUD_IN_X
     mov esi,704
+%ifdef GPU_TARGET_POLARIS
+    call tui_fmt_kvarch                 ; the loaded model's layers and KV size
+%else
     lea rdx,[k_hud_kvarch]
+%endif
     mov ecx,[os_theme+TH_MUTED]
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
@@ -1335,6 +1375,14 @@ tui_hud_refresh_cards:
     call fb_text1x
 
     ; === Card 3: GDDR6X VRAM ===
+%ifdef GPU_TARGET_POLARIS
+    mov r13d,[pol_vram_total_mib]       ; every card (pol_telemetry_all)
+    mov r15d,[pol_vram_used_mib]
+    mov r14,r13                         ; free (printed below)
+    sub r14,r15
+    test r13,r13
+    jnz .vr_ok
+%endif
     mov r13,[m1_usable_fb]
     shr r13,20
     test r13,r13
@@ -1376,15 +1424,16 @@ tui_hud_refresh_cards:
     call tui_draw_seg_bar
     pop r9
 
+    push r9                             ; tui_fmt_u64 clobbers r9
     lea rdi,[hud_str_buf]
     mov esi,ebx
     mov edx,3
     mov cl,' '
     call tui_fmt_u64
+    pop rcx
     mov edi,1204
     mov esi,386
     lea rdx,[hud_str_buf]
-    mov ecx,r9d
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
     mov edi,1230
@@ -1473,7 +1522,9 @@ tui_hud_refresh_cards:
     imul rax,434
     xor edx,edx
     div r13
-    mov r14d,eax
+    mov r14d,434                        ; segments never past the track
+    cmp eax,r14d
+    cmovb r14d,eax
     mov edi,ebp
     mov esi,439
     mov edx,r14d
@@ -1486,7 +1537,10 @@ tui_hud_refresh_cards:
     imul rax,434
     xor edx,edx
     div r13
-    mov r14d,eax
+    mov r14d,HUD_IN_X+1+434
+    sub r14d,ebp
+    cmp eax,r14d
+    cmovb r14d,eax
     mov edi,ebp
     mov esi,439
     mov edx,r14d

@@ -131,7 +131,9 @@ ple_vocab:      resq 16
 ple_prev:       resd 2              ; [oldest (t-2), newest (t-1)], init -1
 q4_inv_sqrt_dim: resd 1
 alignb 8
-; GPU buffers for Qwen4 (allocated in qwen4_alloc)
+hc_fuse_bo:     resq 1              ; gfx803: block output whose HC write the next read fuses, or 0
+; GPU buffers for Qwen4 (allocated in qwen4_alloc). sR .. s_ple_hist is one
+; block of pointers that gfx803 keeps per card (G8_NQ4, host_multi_gfx803.asm).
 sR:             resq 1              ; [CHUNK, 4*dim] f32
 sR_norm:        resq 1              ; [CHUNK, 4*dim] f32
 s_hc_lo:        resq 1              ; [CHUNK, hc_lr] f32
@@ -298,6 +300,9 @@ qwen4_init_meta:
 
     ; Optional in-file MTP layer (blk.40.nextn.*)
     mov byte [mtp_ready],0
+%ifdef GPU_GFX803
+    jmp .no_mtp                     ; MTP not ported to gfx803 yet
+%endif
     cmp byte [mtp_disabled],0
     jne .no_mtp
     cmp qword [mtp_n_layers],1
@@ -721,6 +726,14 @@ iq4nl_dequant_128:
 qwen4_ple_stage:
     cmp qword [ple_table_base],0
     je .done
+%ifdef GPU_GFX803
+    push rsi
+    push rdx
+    movzx edi,byte [g8_layer_dev+1]    ; layer 1's card owns the PLE buffers
+    call g8_dev_switch
+    pop rdx
+    pop rsi
+%endif
     push rbx
     push rbp
     push r12
@@ -776,8 +789,39 @@ qwen4_ple_stage:
     mov r9,rax                      ; r9 = mixed_3
 
     ; Gather 16 heads (h=0..7 use mixed_2, h=8..15 use mixed_3)
+%ifdef GPU_GFX803
+    ; the 16 rows' offsets first, then all read at once from the disk
+    xor ebx,ebx
+.off:
+    mov rax,r8
+    cmp ebx,8
+    cmovae rax,r9
+    xor edx,edx
+    div qword [ple_vocab+rbx*8]
+    add rdx,[ple_offset+rbx*8]
+    imul rdx,[ple_row_bytes]
+    mov [g8_ple_offs+rbx*8],rdx
+    inc ebx
+    cmp ebx,16
+    jb .off
+    call g8_ple_rows
+    mov [g8_ple_ok],al
+%ifdef G8_PROF_AUTO
+    movzx eax,al
+    add [g8_ple_nm],eax
+    inc dword [g8_ple_nc]
+%endif
+%endif
     xor ebx,ebx                     ; h = 0..15
 .head:
+%ifdef GPU_GFX803
+    mov rdx,[g8_ple_offs+rbx*8]
+    mov rsi,rdx
+    cmp byte [g8_ple_ok],0
+    jne .row_in
+    call g8_ple_row                 ; the row may be on the disk
+.row_in:
+%else
     mov rax,r8
     cmp ebx,8
     cmovae rax,r9
@@ -787,6 +831,7 @@ qwen4_ple_stage:
     imul rdx,[ple_row_bytes]        ; * 72 bytes
     mov rsi,[ple_table_base]
     add rsi,rdx
+%endif
     mov rdi,r15
     push r8
     push r9
@@ -860,8 +905,19 @@ emit_hc_read:
     mov r15,r9                      ; mixed_out_va
 
     ; 1. sR_norm = hc_norm4(R_va, norm_t)
+%ifdef GPU_GFX803
+    mov rax,[hc_fuse_bo]
+    test rax,rax
+    jz .plain_norm
+    mov qword [hc_fuse_bo],0
+    mov rdx,rax
+    call emit_hc_write_norm4        ; the pending HC write, then the norm
+    jmp .normed
+.plain_norm:
+%endif
     mov rdx,[sR_norm]
     call emit_hc_norm4
+.normed:
 
     ; 2. s_hc_lo = sR_norm @ down_t.T  ([batch, 8192] -> [batch, 256])
     mov qword [imma_input],0
@@ -877,6 +933,9 @@ emit_hc_read:
     ; 3. Optional s_hc_inj = sR_norm @ inj_t.T  ([batch, 8192] -> [batch, 4])
     test r14,r14
     jz .no_inj
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,r14
     mov rsi,[sR_norm]
     mov rdx,[s_hc_inj]
@@ -932,6 +991,43 @@ emit_hc_read:
     pop r12
     pop rbx
     ret
+
+%ifdef GPU_GFX803
+; Emit k_hc_write_norm4 (dim 2048): R += bo * 2*sigmoid(s_hc_inj/4), then
+; sR_norm = hc_norm4(R, norm_t). RDI = R_va, RSI = norm_t*, RDX = bo_va
+emit_hc_write_norm4:
+    mov [args+0x00],rdi
+    mov [args+0x08],rdx
+    ARG64_AT 0x10,[s_hc_inj]
+    mov rax,[rsi+tensor.offset]
+    add rax,[weights]
+    mov [args+0x18],rax
+    ARG64_AT 0x20,[sR_norm]
+    mov eax,[dim]
+    mov [args+0x28],eax
+    mov eax,[epsilon]
+    mov [args+0x2c],eax
+    movss xmm0,[one]
+    cvtsi2ss xmm1,qword [dim]
+    divss xmm0,xmm1
+    movss [args+0x30],xmm0
+    mov eax,[batch]
+    mov [grid_y],eax
+    mov dword [grid_z],1
+    OP_EX k_hc_write_norm4,4,256,48,1024
+    ret
+
+; The block-output HC write before an HC read: fused into that read's norm
+; on gfx803 when dim is 2048, else emitted now. RDI = R_va, RSI = bo_va
+emit_hc_write_fusable:
+    cmp qword [dim],2048
+    jne .now
+    mov [hc_fuse_bo],rsi
+    ret
+.now:
+    mov rdx,[s_hc_inj]
+    jmp emit_hc_write
+%endif
 
 ; Emit Hyper-Connection residual write: sR += blk_out * 2*sigmoid(s_hc_inj/4)
 ; RDI = R_va, RSI = blk_out_va, RDX = inj_va

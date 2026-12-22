@@ -75,6 +75,22 @@ pol_post_all:
     push r13
     push r14
     push r15
+    ; LlmGpus (same GUID, one dword): how many cards the engine spreads the
+    ; model over; unset = the engine decides
+    mov qword [pol_gpus_size],4
+    mov rax,[system_table]
+    mov rax,[rax+88]                    ; RuntimeServices
+    mov rax,[rax+72]                    ; GetVariable
+    lea rdi,[k_pol_gpus_name]
+    lea rsi,[pol_trace_guid]
+    xor edx,edx
+    lea rcx,[pol_gpus_size]
+    lea r8,[pol_gpus_want]
+    call efi_call
+    test rax,rax
+    jz .want_ok
+    mov dword [pol_gpus_want],0
+.want_ok:
     mov edi,2                           ; ByProtocol
     lea rsi,[pol_pciio_guid]
     xor edx,edx

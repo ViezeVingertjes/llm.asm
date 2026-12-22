@@ -364,7 +364,7 @@ k_st_decode:   db `INFERRING `,0
 k_hud_c1:      db ` GPU 0 :: `, GPU_CARD, ` `, GPU_CHIP, ` `,0
 k_hud_c2:      db ` GPU COMPUTE UTIL (NVTOP) `,0
 %ifdef GPU_TARGET_POLARIS
-k_hud_c3:      db ` GDDR5 MEMORY (8 GB) `,0
+k_hud_c3:      db ` GDDR5 MEMORY (ALL CARDS) `,0
 %else
 k_hud_c3:      db ` GDDR6X MEMORY (24 GB) `,0
 %endif
@@ -424,7 +424,9 @@ k_hud_host:    db `HOST : x86-64 Ring0 (ZERO OS)`,0
 k_hud_uptm:    db `UPTM : `,0
 k_hud_64k:     db `| 64K NATIVE`,0
 %ifdef GPU_TARGET_POLARIS
-k_hud_kvarch:  db `KV   : 6L FP16 + 18L DeltaNet`,0
+k_hud_kv0:     db `KV   : `,0                ; tui_fmt_kvarch
+k_hud_kv1:     db ` layers, `,0
+k_hud_kv2:     db ` MiB cache`,0
 %else
 k_hud_kvarch:  db `KV   : 10L FP16 + 30L DeltaNet`,0
 %endif

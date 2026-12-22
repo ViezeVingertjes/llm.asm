@@ -839,7 +839,7 @@ ga102_run_qwen35:
     mov rax,[q35_ple_size]
     mov [rbx+232],rax                   ; ENV_PLE_SIZE
     lea rax,[engine_fail]
-    mov [rbx+240],rax                   ; ENV_FATAL
+    mov [rbx+376],rax                   ; ENV_FATAL
     call engine_init
 
     ; Jump into Qwen3.5 bare-metal engine at VA 0x400000!

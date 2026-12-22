@@ -35,6 +35,10 @@ pol_q35_load_payloads:
     boot_call 40
     checked
     mov qword [q35_gguf_pa],0
+    mov qword [pol_disk_map],0
+    mov qword [pol_ple_map],0
+    call pol_disk_load_map              ; a model too big for RAM: on disk
+    jnc .map
     mov rdi,[volume]
     lea rsi,[file_handle]
     lea rdx,[k_pol_q35_path]
@@ -54,6 +58,8 @@ pol_q35_load_payloads:
     checked
     mov rax,[file_info+8]
     mov [q35_gguf_size],rax
+    cmp rax,GGUF_MIN_HDR                ; magic, version and the two counts
+    jb fail
     say k_pol_q35_loading
     mov rax,[q35_gguf_size]
     shr rax,20
@@ -73,13 +79,36 @@ pol_q35_load_payloads:
     mov rsi,[q35_gguf_size]
     call pol_q35_clear_of_arena
     jc .overlap
-    mov r15,[q35_gguf_pa]
-    mov r14,r15
-    add r14,[q35_gguf_size]
+    mov rdi,[q35_gguf_pa]
+    mov rsi,[q35_gguf_size]
+    call pol_q35_read_file
+    mov rax,[q35_gguf_pa]
+    cmp dword [rax],0x46554747          ; "GGUF"
+    jne fail
+    say k_q35_loaded
+    ret
+.map:
+    call pol_disk_load_ple_map         ; Qwen4: the PLE table shard, rows read per token
+    ret
+.missing:
+    say k_pol_q35_missing
+    ret
+.overlap:
+    mov qword [q35_gguf_pa],0
+    say k_pol_q35_overlap
+    ret
+
+; pol_q35_read_file(rdi = destination, rsi = bytes): read [file_handle] in
+; 16 MiB chunks (a dot on serial each), then close it
+pol_q35_read_file:
+    push r14
+    push r15
+    mov r15,rdi
+    lea r14,[rdi+rsi]
 .read:
     mov rcx,r14
     sub rcx,r15
-    jz .read_done
+    jz .done
     mov eax,POL_Q35_READ_CHUNK
     cmp rcx,rax
     cmova rcx,rax
@@ -100,22 +129,13 @@ pol_q35_load_payloads:
     mov al,'.'
     call emit_serial_only
     jmp .read
-.read_done:
+.done:
     mov rdi,[file_handle]
     mov rax,[rdi+16]                    ; Close
     call efi_call
     call nl
-    mov rax,[q35_gguf_pa]
-    cmp dword [rax],0x46554747          ; "GGUF"
-    jne fail
-    say k_q35_loaded
-    ret
-.missing:
-    say k_pol_q35_missing
-    ret
-.overlap:
-    mov qword [q35_gguf_pa],0
-    say k_pol_q35_overlap
+    pop r15
+    pop r14
     ret
 
 ; CF set when [rdi, rdi+rsi) intersects [0x400000, 0x2400000)
@@ -168,8 +188,62 @@ pol_q35_submit:
     mov rsi,rax
     mov rdi,[pol_work_cpu]
     add rdi,POL_W_HAL_FENCE
-    jmp pol_hal_wait_u64
+    call pol_hal_wait_u64
+    test eax,eax
+    jz pol_q35_hung
+    ret
 .bad:
+    xor eax,eax
+    ret
+
+; pol_q35_hung(rdi = fence address, rsi = value waited for) -> eax 0: which
+; card timed out, where its compute queue stopped (IB read pointer = the
+; dispatch it is on), what the CP / shader arrays are doing, and whether the
+; fence still arrives within 2 s more (slow) or not (hung)
+pol_q35_hung:
+    push r15
+    push r12
+    push r13
+    mov r12,rdi
+    mov r13,rsi
+    lea rdi,[k_pol_card]
+    mov esi,[pol_dev_cur]
+    call pol_field
+    lea rdi,[k_pol_fwant]
+    mov rsi,r13
+    call pol_field
+    lea rdi,[k_pol_fhave]
+    mov rsi,[r12]
+    call pol_field
+    call nl
+    mov r15,[pol_mmio]
+    call pol_cp_dump
+    PWR mmSRBM_GFX_CNTL,SRBM_SEL(1,0,0,0)   ; the queue's own CP_HQD registers
+    PSHOW k_pol_ibbase,mmCP_HQD_IB_BASE_ADDR
+    PSHOW k_pol_ibbasehi,mmCP_HQD_IB_BASE_ADDR_HI
+    PSHOW k_pol_ibrptr,mmCP_HQD_IB_RPTR
+    lea rdi,[k_pol_ibsize]              ; dwords of this card's last submit
+    mov esi,[pol_hal_pkt+40]
+    and esi,0xfffff
+    call pol_field
+    PSHOW k_pol_pqrptr,mmCP_HQD_PQ_RPTR
+    PSHOW k_pol_pqwptr,mmCP_HQD_PQ_WPTR
+    PWR mmSRBM_GFX_CNTL,0
+    PSHOW k_pol_wfact,mmSPI_CSQ_WF_ACTIVE_STATUS
+    call nl
+    mov rdi,r12
+    mov rsi,r13
+    call pol_hal_wait_u64
+    lea rdi,[k_pol_flate]
+    mov esi,eax
+    call pol_field
+    lea rdi,[k_pol_fhave]
+    mov rsi,[r12]
+    call pol_field
+    call nl
+    pop r13
+    pop r12
+    pop r15
     xor eax,eax
     ret
 
@@ -186,6 +260,40 @@ pol_q35_wait:
     mov eax,1                           ; submits are synchronous
     ret
 
+; pol_q35_submit_async(rdi = IB VA, esi = dwords) -> rax = fence value of the
+; selected card, 0 error (ENV_GPU_SUBMIT_ASYNC); pol_q35_wait_fence(rdi =
+; fence) -> eax 1 reached / 0 timeout, on the selected card (ENV_GPU_WAIT_FENCE)
+pol_q35_submit_async:
+    call pol_hal_submit
+    test rax,rax
+    jnz .ok
+    ; the ring did not drain: the card is still on an earlier submit
+    mov rdi,[pol_work_cpu]
+    add rdi,POL_W_HAL_FENCE
+    mov rsi,[pol_hal_seq]
+    call pol_q35_hung
+.ok:
+    ret
+pol_q35_wait_fence:
+    mov rsi,rdi
+    mov rdi,[pol_work_cpu]
+    add rdi,POL_W_HAL_FENCE
+    call pol_hal_wait_u64
+    test eax,eax
+    jz pol_q35_hung
+    ret
+
+; pol_q35_select(edi = engine device 0..ndev-1): later alloc, DMA and submit
+; calls go to that card
+pol_q35_select:
+    push r15
+    mov eax,edi
+    lea rcx,[pol_q35_devs]
+    movzx ecx,byte [rcx+rax]
+    call pol_dev_select
+    pop r15
+    ret
+
 ; ----------------------------------------------------------------------------
 ; pol_run_qwen35 - after M3b passed
 ; ----------------------------------------------------------------------------
@@ -195,6 +303,12 @@ pol_run_qwen35:
     push r13
     cmp qword [q35_gguf_pa],0
     je .out
+    cmp qword [pol_disk_map],0
+    je .in_ram
+    call pol_disk_open
+    test eax,eax
+    jz .out
+.in_ram:
     mov rdi,[pol_sys_pa]
     mov esi,POL_SYSPOOL_PAGES*4096
     call pol_q35_clear_of_arena
@@ -202,6 +316,34 @@ pol_run_qwen35:
     say k_pol_q35_overlap
     jmp .out
 .pool_ok:
+    ; the M2c..M3b test buffers are done with: the engine gets the whole
+    ; sysmem pool past the M2b area (with several cards those tests leave too
+    ; little for the hidden-state bounce of a wide model)
+    mov rax,[pol_sys_pa]
+    add rax,0x400000
+    mov [pol_sys_cur],rax
+    ; every card that passed M2..M3b is an engine device: CPU alias of its
+    ; BAR window and its engine VRAM range (each card's VRAM has its own MC
+    ; address, pol_fb_relocate, so one VA means one card)
+    mov dword [pol_q35_ndev],0
+    xor r12d,r12d
+.dev:
+    cmp r12d,[pol_dev_count]
+    jae .devs_done
+    lea rax,[pol_dev_ok]
+    cmp byte [rax+r12],0
+    je .dev_next
+    test r12d,r12d
+    jnz .dev_take
+    test dword [pol_gpus_want],0x100    ; LlmGpus bit 8: leave card 0 out (tests)
+    jnz .dev_next
+.dev_take:
+    mov ecx,r12d
+    call pol_dev_select
+    mov eax,[pol_q35_ndev]
+    lea rdx,[pol_q35_devs]
+    mov [rdx+rax],r12b
+    inc dword [pol_q35_ndev]
     ; CPU alias: VA [pol_fb_mc] -> BAR0, write-combined
     mov rdi,[pol_fb_mc]
     mov rsi,[pol_vram_bar]
@@ -209,8 +351,6 @@ pol_run_qwen35:
     shr r8,12
     mov r9d,WC_BITS
     call map_pages
-    mov rax,cr3
-    mov cr3,rax
     ; engine VRAM: everything past the BAR window
     mov rax,[pol_vram_bar_len]
     add rax,0x1fffff
@@ -220,11 +360,29 @@ pol_run_qwen35:
     mov rax,[pol_fb_mc]
     add rax,[pol_vram_bytes]
     mov [pol_q35_vram_end],rax
+    sub rax,[pol_q35_vram_cur]
+    mov ecx,[pol_q35_ndev]
+    lea rdx,[pol_q35_free]
+    mov [rdx+rcx*8-8],rax               ; ENV_VRAM_FREE_DEV of this engine device
+    lea rdi,[k_pol_card]
+    mov esi,r12d
+    call pol_field
     lea rdi,[k_pol_q35_vram]
     mov rsi,[pol_q35_vram_end]
     sub rsi,[pol_q35_vram_cur]
     call pol_field
+    lea rdi,[k_pol_q35_at]
+    mov rsi,[pol_q35_vram_cur]
+    call pol_field
     call nl
+.dev_next:
+    inc r12d
+    jmp .dev
+.devs_done:
+    mov rax,cr3
+    mov cr3,rax
+    movzx ecx,byte [pol_q35_devs]       ; engine device 0
+    call pol_dev_select
     ; zero the arena and copy the engine to VA 0x400000
     mov edi,0x400000
     mov ecx,(POL_Q35_ARENA_PAGES * 4096) / 8
@@ -297,10 +455,46 @@ pol_run_qwen35:
     mov [rbx+208],rax                   ; ENV_LLM_OPS
     lea rax,[os_main_run]
     mov [rbx+216],rax                   ; ENV_OS_RUN
-    mov qword [rbx+224],0               ; ENV_PLE_BASE: no PLE table yet
-    mov qword [rbx+232],0               ; ENV_PLE_SIZE
+    xor eax,eax
+    xor ecx,ecx
+    xor edx,edx
+    mov rsi,[pol_ple_map]
+    test rsi,rsi
+    jz .env_ple
+    mov rax,[rsi+48]
+    add rax,rsi                         ; the shard's GGUF header copy
+    mov rcx,[rsi+8]
+    lea rdx,[pol_ple_read]
+    lea rdi,[pol_ple_read_multi]
+    mov [rbx+288],rdi                   ; ENV_PLE_READ_MULTI
+.env_ple:
+    mov [rbx+224],rax                   ; ENV_PLE_BASE (0: no PLE table)
+    mov [rbx+232],rcx                   ; ENV_PLE_SIZE
+    mov [rbx+280],rdx                   ; ENV_PLE_READ: rows come from the disk
+    lea rax,[pol_q35_select]
+    mov [rbx+240],rax                   ; ENV_GPU_SELECT
+    movzx eax,byte [pol_gpus_want]
+    shl rax,32
+    mov ecx,[pol_q35_ndev]
+    or rax,rcx
+    mov [rbx+248],rax                   ; ENV_GPU_COUNT: devices | wanted << 32
+    xor eax,eax
+    xor ecx,ecx
+    cmp qword [pol_disk_map],0
+    je .env_disk
+    lea rax,[pol_disk_read]
+    mov rcx,[pol_disk_buf]
+.env_disk:
+    mov [rbx+256],rax                   ; ENV_DISK_READ (0: the GGUF is in RAM)
+    mov [rbx+264],rcx                   ; ENV_DISK_BUF
+    lea rax,[pol_q35_free]
+    mov [rbx+272],rax                   ; ENV_VRAM_FREE_DEV
+    lea rax,[engine_gpu_submit_async]
+    mov [rbx+296],rax                   ; ENV_GPU_SUBMIT_ASYNC
+    lea rax,[engine_gpu_wait_fence]
+    mov [rbx+304],rax                   ; ENV_GPU_WAIT_FENCE
     lea rax,[engine_fail]
-    mov [rbx+240],rax                   ; ENV_FATAL
+    mov [rbx+376],rax                   ; ENV_FATAL: past the slots of the multi-card engine
     call engine_init
     lea rdi,[k_pol_q35_go]
     call puts
@@ -309,6 +503,7 @@ pol_run_qwen35:
     mov eax,0x400000
     call rax
     mov qword [http_gen_fn],0
+    mov byte [net_in_infer],0           ; a fatal error inside a request: keep serving /log
     mov byte [tui_active],0
     mov byte [font_scale],1
     mov dword [scroll_top],0

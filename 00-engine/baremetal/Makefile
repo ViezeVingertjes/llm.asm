@@ -40,14 +40,15 @@ build/polaris10_%.bin: | build
 	else echo "missing $$src[.zst|.xz]: install linux-firmware or set AMD_FW_DIR"; exit 1; fi
 
 # gfx803 kernel pack (llvm-mc with the AMDGPU target)
-GFX803_SRC := ../kernels/gfx803/decode_base.s ../kernels/gfx803/decode_qwen35.s
+GFX803_SRC := ../kernels/gfx803/decode_base.s ../kernels/gfx803/decode_qwen35.s \
+              ../kernels/gfx803/iq_grids.s ../kernels/gfx803/decode_qwen4.s
 # One run writes both files: the .bin owns the recipe and the .inc follows it,
 # so make -j never starts build_gfx803.py twice.
 build/gfx803_kernels.bin: $(GFX803_SRC) ../tools/build_gfx803.py | build
 	python3 ../tools/build_gfx803.py $(GFX803_SRC) build/
 build/gfx803_kernels.inc: build/gfx803_kernels.bin ;
 
-build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
+build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py ../tools/iq_grids.py
 	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@
 
 # what the EFI images link in: microcode and the gfx803 kernel / test packs
@@ -519,8 +520,8 @@ build/fuzz_dhcp: $(FUZZ_DIR)/fuzz_dhcp.c build/dhcp_shim.o $(FUZZ_DIR)/fuzz_guar
 # Fuzz into a scratch copy so the committed corpus stays pristine.
 fuzz: build/fuzz_http build/fuzz_json build/fuzz_dhcp build/fuzz_http_get
 	rm -rf build/corpus && cp -r $(FUZZ_DIR)/corpus build/corpus
-	./build/fuzz_http -max_total_time=$(FUZZ_SECONDS) -max_len=24576 -dict=$(FUZZ_DIR)/http.dict build/corpus/http
-	./build/fuzz_json -max_total_time=$(FUZZ_SECONDS) -max_len=24576 -dict=$(FUZZ_DIR)/json.dict build/corpus/json
+	./build/fuzz_http -max_total_time=$(FUZZ_SECONDS) -max_len=98304 -dict=$(FUZZ_DIR)/http.dict build/corpus/http
+	./build/fuzz_json -max_total_time=$(FUZZ_SECONDS) -max_len=98304 -dict=$(FUZZ_DIR)/json.dict build/corpus/json
 	./build/fuzz_dhcp -max_total_time=$(FUZZ_SECONDS) -max_len=1200  -dict=$(FUZZ_DIR)/dhcp.dict build/corpus/dhcp
 	./build/fuzz_http_get -max_total_time=$(FUZZ_SECONDS) -max_len=8192 -dict=$(FUZZ_DIR)/http.dict build/corpus/http_get
 

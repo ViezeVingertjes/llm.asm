@@ -331,11 +331,7 @@ bm_sys_cur:     resq 1
 bm_sys_end:     resq 1
 bm_vram_va_cur: resq 1
 bm_vram_va_mapped: resq 1
-%ifdef GPU_TARGET_POLARIS
-q35_env:        resq 48             ; ENV_* slots (bm_qwen35_main.asm): + disk / PLE reads
-%else
-q35_env:        resq 32
-%endif
+q35_env:        resq 48             ; ENV_* slots (bm_qwen35_main.asm)
 ; --- llm.asm Split-Pane TUI & Live nvtop GPU HUD State ---
 vp_x0:          resd 1
 vp_x1:          resd 1
@@ -359,6 +355,9 @@ hud_wait_tot:   resq 1
 hud_gpu_hist:   resb 40
 hud_tps_hist:   resb 32
 hud_str_buf:    resb 32
+%ifdef GPU_TARGET_POLARIS
+hud_kv_buf:     resb 64             ; tui_fmt_kvarch
+%endif
 reserve_align 64
 q35_hud_metrics: resb 128
 q35_menu_key:   resq 1
@@ -492,7 +491,7 @@ app_code_pool:      resb 16 * 32768
 reserve_align 4096
 app_data_pool:      resb 16 * 32768
 reserve_align 4096
-agent_tok_ids:      resd 16384
+agent_tok_ids:      resd 65536          ; AGENT_TOK_CAP
 reserve_align 4096
 agent_tc_buf:       resb 32768
 reserve_align 4096

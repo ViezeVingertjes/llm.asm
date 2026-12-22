@@ -213,6 +213,38 @@ k_pol_q35_path: dw __utf16__('\EFI\llmasm\QWEN35.GGUF'),0
 k_pol_q35_loading: db 'Loading \EFI\llmasm\QWEN35.GGUF: ',0
 k_pol_q35_missing: db 'No \EFI\llmasm\QWEN35.GGUF on the boot volume: the qwen35 engine will not start',13,10,0
 k_pol_q35_overlap: db 'GGUF or sysmem pool overlaps the engine arena VA 0x400000-0x2400000: engine skipped',13,10,0
+k_pol_disk_path: dw __utf16__('\EFI\llmasm\QWEN35.MAP'),0
+k_pol_disk_loading: db 'Loading a disk map: ',0
+k_pol_ple_path: dw __utf16__('\EFI\llmasm\PLE.MAP'),0
+k_pol_ple_model: db 'PLE table on disk: ',0
+k_pol_ple_ext: db ', extents ',0
+k_pol_ple_ok: db 'disk: PLE map checked (',0
+k_pol_ple_other: db 'PLE.MAP names another disk than QWEN35.MAP: PLE table not used',0
+k_pol_disk_model: db 'model on disk: ',0
+k_pol_disk_hdr: db 'header ',0
+k_pol_disk_ext: db ' KiB, extents ',0
+k_pol_disk_bad: db 'not a valid disk map (tools/model_disk_map.py): not used',13,10,0
+k_pol_disk_noctl: db 'disk: no AHCI controller usable for the model map',0
+k_pol_disk_nodisk: db 'disk: no SATA disk has the GPT disk GUID of QWEN35.MAP',0
+k_pol_disk_moved: db 'disk: the model file changed or moved (extent at file offset ',0
+k_pol_disk_moved2: db '): run tools/model_disk_map.py again',0
+k_pol_disk_ok: db 'disk: AHCI port ',0
+k_pol_disk_ok2: db ', model map checked (',0
+k_pol_disk_ok3: db ' extents)',0
+k_pol_disk_err: db 'disk: read failed  TFD=',0
+k_pol_ncq_none: db 'disk: no NCQ (controller or disk), PLE rows one at a time',0
+k_ncq_t_start:  db 'N',0
+k_ncq_t_done:   db 'n',0
+k_ncq_t_tmo:    db 'T',0
+k_ncq_t_err:    db 'E',0
+k_pol_ncq_yes:  db 'disk: NCQ, queue depth ',0
+k_pol_ncq_is:   db ' IS=',0
+k_pol_ncq_serr: db ' SERR=',0
+k_pol_ncq_sact: db ' SACT=',0
+k_pol_ncq_fb:   db 'disk: PLE batch one row at a time, reason ',0
+k_pol_ncq_off:  db ' offset ',0
+k_pol_ncq_err:  db 'disk: NCQ PLE read failed, one row at a time from now on  TFD=',0
+k_pol_disk_err_is: db ' IS=',0
 k_pol_q35_vram: db `M3c engine VRAM past the BAR window: bytes=`,0
 k_pol_q35_go:  db `M3c starting the qwen35 engine (gfx803 kernels) at 0x400000`,0
 k_pol_m4_start: db `M4 SMC DPM  boot: `,0
@@ -256,6 +288,8 @@ pol_trace_guid: dd 0x6c6c6d61
                 dw 0x736d, 0x4f53
                 db 0x80, 0x00, 0x70, 0x6f, 0x73, 0x74, 0x00, 0x01
 k_pol_trace_name: dw __utf16__('LlmPost'), 0
+k_pol_gpus_name: dw __utf16__('LlmGpus'), 0
+pol_gpus_size: dq 0
 pol_trace_n:   dd 0
 align 8
 pol_trace_buf: times 30 dq 0
@@ -296,6 +330,25 @@ k_pol_fmm:     db ` fence(MM_DATA)=`,0
 k_pol_o0:      db ` out[0]=`,0
 k_pol_err:     db `POLARIS M2 ERR step=`,0
 k_pol_card:    db `GPU `,0
+k_pol_q35_at:  db ` from MC `,0
+k_pol_fwant:   db ` GPU timeout, fence wanted `,0
+k_pol_fhave:   db ` fence is `,0
+k_pol_flate:   db `  after 2 s more: arrived=`,0
+k_pol_ibbase:  db `HUNG IB_BASE=`,0
+k_pol_ibbasehi: db ` HI=`,0
+k_pol_ibsize:  db ` IB_SIZE=`,0
+k_pol_ibrptr:  db ` IB_RPTR=`,0
+k_pol_pqrptr:  db ` PQ_RPTR=`,0
+k_pol_pqwptr:  db ` PQ_WPTR=`,0
+k_pol_wfact:   db ` WF_ACTIVE=`,0
+k_pol_fbmove:  db `VRAM moved: MC_VM_FB_LOCATION=`,0
+k_pol_sapdef:  db ` SAP_DEF=`,0
+k_pol_hdpnb:   db ` HDP_NS_BASE=`,0
+k_pol_hdpni:   db ` INFO=`,0
+k_pol_hdpns:   db ` SIZE=`,0
+k_pol_vgamb:   db ` VGA_MEM_BASE=`,0
+k_pol_vgahdp:  db ` VGA_HDP=`,0
+k_pol_vgarc:   db ` VGA_RENDER=`,0
 k_pol_bus:     db ` bus=`,0
 
 ; --- Driver state (lives in the writable data image) --------------------------
@@ -307,11 +360,31 @@ pol_sys_cur:      dq 0                  ; HAL sysmem bump allocator (0: not set 
 pol_sys_end:      dq 0
 pol_gpu_ops:      times 8 dq 0          ; hal/gpu_ops.inc vtable (pol_hal_publish)
 pol_dev_cur:      dd 0                  ; card whose state is in the block below
+pol_vram_total_mib: dd 0                ; pol_telemetry_all: VRAM of every card
+pol_vram_used_mib:  dd 0                ; and how much of it is allocated
 pol_dev_count:    dd 0                  ; cards found by gpu_probe
+pol_q35_ndev:     dd 0                  ; engine devices (cards that passed)
+pol_q35_devs:     times POL_MAX_DEV db 0 ; engine device -> card
+pol_q35_free:     times POL_MAX_DEV dq 0 ; free engine VRAM per engine device
+pol_disk_map:     dq 0                  ; QWEN35.MAP in RAM (0: the GGUF itself is in RAM)
+pol_disk_map_size: dq 0
+pol_ple_map:      dq 0                  ; PLE.MAP in RAM (0: no PLE table on disk)
+pol_map_tmp:      dq 0
+pol_disk_buf:     dq 0                  ; ENV_DISK_BUF
+pol_disk_dma:     dq 0                  ; AHCI command list, FIS, command table, a sector
+pol_ahci_abar:    dq 0
+pol_ncq_buf:      dq 0                  ; NCQ command tables + rows (PLE_NCQ_BYTES)
+pol_ncq_off:      db 0                  ; 1: no NCQ PLE reads (unsupported or failed)
+pol_ncq_why:      db 0
+pol_ahci_op:      db 0x25               ; pol_ahci_cmd's ATA command
+pol_ahci_port:    dq 0                  ; registers of the port holding the model
+pol_ahci_portno:  dd 0
+pol_gpus_want:    dd 0                  ; NV variable LlmGpus: cards (0: engine decides), bit 8: skip card 0
 pol_dev_ok:       times POL_MAX_DEV db 0 ; card passed M2..M3b
 ; Per card: pol_dev_select swaps this block with the card's slot.
 align 16, db 0
 pol_dev_begin:
+pol_m2_vram:      dq 0, 0, 0            ; m2_vram_base/cur/limit (state.inc) of this card
 pol_mmio:         dq 0
 pol_mmio_len:     dq 0
 pol_vram_bar:     dq 0

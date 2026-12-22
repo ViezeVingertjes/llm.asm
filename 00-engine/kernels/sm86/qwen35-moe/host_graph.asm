@@ -111,7 +111,11 @@ final_norm_name: db 'output_norm.weight',0
 %macro TABLE 1
     dq %1 %+ _f32,%1 %+ _f16,0,0,0,0,0,0,%1 %+ _q8,0,0,0
     dq %1 %+ _q4k,%1 %+ _q5k,%1 %+ _q6k
+%ifdef GPU_GFX803
+    dq 0,0,0,%1 %+ _iq3xxs,0,%1 %+ _iq4nl,%1 %+ _iq3s,%1 %+ _iq2s,%1 %+ _iq4xs,0,0,0,0,0,0,%1 %+ _bf16
+%else
     dq 0,0,0,0,0,0,0,0,%1 %+ _iq4xs,0,0,0,0,0,0,%1 %+ _bf16
+%endif
 %endmacro
 gemv_types: TABLE k_gemv
 embed_types: TABLE k_embed
@@ -523,6 +527,11 @@ section .text
     FIELD AN,'attn_norm.weight'
     FIELD PN,'post_attention_norm.weight'
     FIELD QKV,'attn_qkv.weight'
+%ifdef GPU_GFX803
+%if QKV != G8_L_QKV
+%error G8_L_QKV in host_multi_gfx803.asm must match QKV
+%endif
+%endif
     FIELD Z,'attn_gate.weight'
     FIELD ALPHA,'ssm_alpha.weight'
     FIELD BETA,'ssm_beta.weight'
@@ -877,6 +886,10 @@ graph_alloc:
     and rax,~255
     add r12,rax
 .act_alloc_now:
+%ifdef GPU_GFX803
+    mov rdi,r12
+    call g8_alloc_acts              ; one block per card
+%else
     mov rdi,r12
     xor esi,esi
     call alloc_checked
@@ -887,6 +900,7 @@ graph_alloc:
     add [rdi],rax
     add rdi,8
     loop .rebase_act
+%endif
     pop r15
     pop r14
     pop r13
@@ -894,7 +908,19 @@ graph_alloc:
 
     cmp byte [is_qwen4],0
     je .no_q4_alloc
+%ifdef GPU_GFX803
+    ; Qwen4 buffers on every card (g8_dev_switch swaps sR .. s_ple_hist)
+    mov ebx,[g8_ndev]
+.q4_dev:
+    dec ebx
+    mov edi,ebx
+    call g8_dev_switch
     call qwen4_alloc
+    test ebx,ebx
+    jnz .q4_dev
+%else
+    call qwen4_alloc
+%endif
 .no_q4_alloc:
     cmp byte [use_imma],0
     je .have_imma
@@ -928,10 +954,17 @@ graph_alloc:
     call d3_prepare_router_bf16
 %endif
 %endif
+%ifdef GPU_GFX803
+    mov edi,4<<20
+    xor esi,esi
+    lea rdx,[logits]
+    call g8_alloc_each
+%else
     mov edi,4<<20
     xor esi,esi
     call alloc_checked
     mov [logits],rax
+%endif
 %ifdef SASS_SM120
     ; Place GPU-read state_va & token_ids_va in BAR-mapped WC VRAM (+0x100 so state_va-8 stays in page)
     mov edi,16384
@@ -1041,8 +1074,13 @@ graph_alloc:
 %endif
     mov edi,CHUNK*1024
     mov esi,2|16                    ; BAR-mapped WC VRAM for fast GPU RoPE reads + NT burst writes
+%ifdef GPU_GFX803
+    lea rdx,[rope_va]
+    call g8_alloc_each
+%else
     call alloc_checked
     mov [rope_va],rax
+%endif
 %ifdef Q4_MIXED
     call allocate_history
     jmp graph_alloc_frequencies
@@ -1052,6 +1090,10 @@ allocate_history:
     lea r13,[layers]
     lea r14,[state_ptrs]
 .layer:
+%ifdef GPU_GFX803
+    movzx edi,byte [g8_layer_dev+r12]
+    call g8_dev_switch              ; the layer's state lives on its card
+%endif
 %ifdef PAGED_KV
     cmp byte [mtp_ready],0
     jne .eager
@@ -1095,6 +1137,10 @@ allocate_history:
 %ifdef Q4_MIXED
     ret
 graph_alloc_frequencies:
+%endif
+%ifdef GPU_GFX803
+    xor edi,edi
+    call g8_dev_switch
 %endif
     ; Cache inverse frequencies for partial RoPE.
     xor ecx,ecx
@@ -1141,16 +1187,25 @@ clear_state:
     lea r13,[layers]
     lea r14,[state_ptrs]
 .zero:
+%ifdef GPU_GFX803
+    movzx edi,byte [g8_layer_dev+r12]
+    call g8_state_dev
+%endif
     cmp qword [r13+QKV],0
     je .skip
+%ifdef GPU_GFX803
+%define CLEAR_DMA g8_dma
+%else
+%define CLEAR_DMA gpu_dma_copy
+%endif
     mov rdi,[r14]
     mov rsi,[stage]
     mov rdx,[conv_bytes]
-    call gpu_dma_copy
+    call CLEAR_DMA
     mov rdi,[r14+8]
     mov rsi,[stage]
     mov rdx,[ssm_bytes]
-    call gpu_dma_copy
+    call CLEAR_DMA
 .skip:
     inc r12
     add r13,320
@@ -1159,6 +1214,10 @@ clear_state:
     jb .zero
     cmp byte [is_qwen4],0
     je .clear_done
+%ifdef GPU_GFX803
+    movzx edi,byte [g8_layer_dev+1]    ; the PLE history lives on layer 1's card
+    call g8_state_dev
+%endif
     call qwen4_clear_state
 .clear_done:
     ret
@@ -3309,7 +3368,7 @@ emit_fast_gemv:
     test eax,eax
     jnz .done
 %endif
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .try_q4k_gemv
     mov eax,[rbx+tensor.n]
     test eax,63
@@ -3398,7 +3457,7 @@ emit_fast_gemv:
     test eax,eax
     jnz .done
 %endif
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .try_q5k_gemv
     mov eax,[rbx+tensor.n]
     test eax,63
@@ -3456,8 +3515,10 @@ emit_fast_gemv:
     call launch_ex
     jmp .done
 .try_q5k_gemv:
+%ifndef GPU_GFX803
     test r14d,2
     jnz .fallback
+%endif
     test ecx,255
     jnz .fallback
     mov rax,[rbx+tensor.offset]
@@ -3475,6 +3536,10 @@ emit_fast_gemv:
     add esi,3
     shr esi,2
     mov dword [grid_z],1
+%ifdef GPU_GFX803
+    mov [args+0x30],r15             ; sigmoid scale (flags bit1)
+    jmp .q5_1w                      ; 1w / batched kernels take the scale
+%endif
     cmp dword [rbx+tensor.n],256
     jb .q5_1w
     cmp byte [mtp_verify_snap],0    ; same kernel as single-token decode
@@ -3501,7 +3566,7 @@ emit_fast_gemv:
     test eax,eax
     jnz .done
 %endif
-    cmp qword [batch],16
+    cmp qword [batch],PF_BATCH_MIN
     jb .try_q6k_dec
     mov eax,[rbx+tensor.n]
     test eax,63
@@ -3583,8 +3648,10 @@ emit_fast_gemv:
     OP_EX k_matvec_q6_k_q8_1,rsi,128,48,1024
     jmp .done
 .q6_f32:
+%ifndef GPU_GFX803
     test r14d,2
     jnz .fallback
+%endif
     mov rax,[rbx+tensor.offset]
     add rax,[weights]
     mov [args+0x00],rax
@@ -3600,6 +3667,10 @@ emit_fast_gemv:
     add esi,3
     shr esi,2
     mov dword [grid_z],1
+%ifdef GPU_GFX803
+    mov [args+0x30],r15             ; sigmoid scale (flags bit1)
+    jmp .q6_1w                      ; 1w / batched kernels take any batch
+%endif
     cmp dword [rbx+tensor.n],256
     jb .q6_1w
     cmp byte [mtp_verify_snap],0    ; same kernel as single-token decode
@@ -3729,6 +3800,9 @@ emit_fast_gemv:
     jmp .done
 
 .try_bf16:
+%ifdef GPU_GFX803
+    jmp .fallback                   ; no HMMA: the generic GEMV, grid y = batch
+%endif
     cmp qword [batch],2
     jb .fallback
     cmp byte [mtp_verify_snap],0    ; same kernel as single-token decode
@@ -3850,8 +3924,12 @@ compute_rope_angles:
     lea rsi,[rope_cache]
     add rsi,rax
     imul rdx,rcx                    ; total bytes = batch * rope_dim * 4
+%ifdef GPU_GFX803
+    call g8_rope_upload             ; every card's copy
+%else
     mov rdi,[rope_va]
     call stream_to_gpu
+%endif
     pop rbx
     ret
 .live_rope:
@@ -3884,15 +3962,23 @@ compute_rope_angles:
     mov rdx,rdi
     lea rsi,[rope_host]
     sub rdx,rsi
+%ifdef GPU_GFX803
+    call g8_rope_upload             ; every card's copy
+%else
     mov rdi,[rope_va]
     call stream_to_gpu
+%endif
     pop rbx
     ret
 
 ; Emit token embedding lookup (RDI = ids_va, uses [batch], writes [sx]).
 emit_embed:
     push r15
-    mov r15,rdi
+    mov r15,rdi                     ; ids_va (state_va or token_ids_va)
+%ifdef GPU_GFX803
+    movzx edi,byte [g8_layer_dev]
+    call g8_dev_switch              ; the embedding runs on layer 0's card
+%endif
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
@@ -4128,7 +4214,18 @@ emit_forward_layers:
     lea r13,[layers]
     lea r14,[state_ptrs]
 .layer:
+%ifdef GPU_GFX803
+    movzx edi,byte [g8_layer_dev+r12]
+    cmp edi,[g8_cur_dev]
+    je .same_card
+    call g8_boundary                ; run / bake what is there, sx follows
+.same_card:
+%endif
     call emit_one_layer
+%ifdef G8_PROBE
+    mov edi,r12d
+    call g8_probe_layer
+%endif
     inc r12
     add r13,320
     add r14,16
@@ -4327,6 +4424,9 @@ emit_one_layer:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,[r13+Z]
     mov rsi,[sx_norm]
     mov rdx,[sz]
@@ -4361,6 +4461,9 @@ emit_one_layer:
     test eax,eax
     jnz .dn_conv
 %endif
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,[r13+ALPHA]
     mov rsi,[sx_norm]
     mov rdx,[sa]
@@ -4368,6 +4471,9 @@ emit_one_layer:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,[r13+BETA]
     mov rsi,[sx_norm]
     mov rdx,[sb]
@@ -4823,8 +4929,12 @@ emit_one_layer:
     je .ffn
     mov rdi,[sR]
     mov rsi,[sx]
+%ifdef GPU_GFX803
+    call emit_hc_write_fusable      ; folded into the FFN read's norm
+%else
     mov rdx,[s_hc_inj]
     call emit_hc_write
+%endif
     jmp .ffn
 
 .attention:
@@ -4939,6 +5049,9 @@ emit_one_layer:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,[r13+WK]
     mov rsi,[sx_norm]
     mov rdx,[sk]
@@ -4946,6 +5059,9 @@ emit_one_layer:
     xor r8d,r8d
     xor r9d,r9d
     call emit_fast_gemv
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rdi,[r13+WV]
     mov rsi,[sx_norm]
     mov rdx,[sv]
@@ -5261,8 +5377,12 @@ emit_one_layer:
     je .ffn
     mov rdi,[sR]
     mov rsi,[sx]
+%ifdef GPU_GFX803
+    call emit_hc_write_fusable      ; folded into the FFN read's norm
+%else
     mov rdx,[s_hc_inj]
     call emit_hc_write
+%endif
 
 .ffn:
     cmp byte [is_qwen4],0
@@ -5469,6 +5589,9 @@ emit_one_layer:
     mov dword [grid_z],1
     mov rsi,[experts]
     inc rsi
+%ifdef GPU_GFX803
+    jmp .router_gemv                ; k_gemv_f32_4w: same arguments
+%endif
     cmp qword [dim],2048
     jne .router_gemv
     cmp qword [batch],1
@@ -6667,12 +6790,18 @@ emit_one_layer:
     OP_EX k_shared_gu_q8_dp4a,[sharedwidth],128,48,1024
     jmp .sh_down
 .sh_float:
+%ifdef GPU_GFX803
+    jmp .sh_gu_1w                       ; gfx803 has the 1w kernel (and its _bt)
+%endif
     ; 4-warp/row for sharedwidth=512 (2048 warps = 25 warps/SM) when dim>=1024!
     cmp qword [dim],1024
     jb .sh_gu_1w
     OP_EX k_gemv_q8_swiglu_4w,[sharedwidth],128,64,1024
     jmp .sh_down
 .sh_gu_1w:
+%ifdef GPU_GFX803
+    mov byte [g8_indep],1           ; independent of the previous GEMV
+%endif
     mov rsi,[sharedwidth]
     add rsi,3
     shr rsi,2
@@ -6815,6 +6944,10 @@ emit_project_head:
     mov ecx,1
     call emit_rmsnorm
 .ph_lm:
+%ifdef G8_LMSPLIT
+    mov rax,[pending]
+    mov [g8_hd_pre],eax
+%endif
     mov rdi,[lm_head]
     mov rsi,[snorm]
 %ifdef Q4_BATCH_HEAD
@@ -6824,7 +6957,20 @@ emit_project_head:
     xor ecx,ecx
     xor r8d,r8d
     xor r9d,r9d
+%ifdef G8_LMSPLIT
+    ; [lm_head] has the head's card's rows only: a dynamic graph gets the
+    ; rest from card 0 here (host_multi_gfx803.asm)
+    call emit_fast_gemv
+    cmp dword [g8_lm_mh],0
+    je .ph_ret
+    mov rax,[target_pool]
+    cmp rax,[qmd_pool]
+    je g8_head_dyn
+.ph_ret:
+    ret
+%else
     jmp emit_fast_gemv
+%endif
 
 %ifdef SASS_SM120
 ; Greedy head: final norm + LM head + argmax (RDI = head input, as emit_project_head).
@@ -6922,8 +7068,71 @@ emit_argmax_from:
     OP_EX k_argmax_fast_p2,1,128,32,1024
     ret
 
+%ifdef G8_LMSPLIT
+; Decode graph with the LM head split over two cards (run_decode_pool,
+; g8_head_split): the head's card's rows (emit_project_head) get a
+; k_argmax_fast_p1 into ctrl + G8_LMS_WIN, no p2: the host picks the winner.
+g8_emit_split:
+    mov rsi,[logits]
+    mov rdi,[ctrl]
+    add rdi,G8_LMS_WIN
+    mov edx,[g8_lm_mh]
+    call g8_emit_p1
+    mov eax,[pending]
+    mov [g8_hd_end],eax
+    ret
+
+; after bake_decode_pool: card 0's head pool gets rows g8_lm_mh.. and
+; their p1
+g8_bake_split:
+    cmp dword [g8_hd_end],0
+    je .out
+    push r12
+    mov r12d,[g8_cur_dev]
+    xor edi,edi
+    call g8_dev_switch
+    mov rax,[g8_hd_pool]
+    mov [target_pool],rax
+    mov qword [pending],0
+    lea rdi,[g8_lm_half]
+    mov rsi,[snorm]
+    mov rdx,[logits]
+    xor ecx,ecx
+    xor r8d,r8d
+    xor r9d,r9d
+    call emit_fast_gemv
+    mov rsi,[logits]
+    mov rdi,[ctrl]
+    add rdi,G8_LMS_WIN+128*8
+    mov edx,[g8_lm_half+tensor.n]
+    call g8_emit_p1
+    mov rdi,[g8_hd_pool]
+    call g8_upload
+    mov eax,[pending]
+    mov [g8_hd_cnt],eax
+    mov qword [pending],0
+    mov edi,r12d
+    call g8_dev_switch
+    pop r12
+.out:
+    ret
+
+; k_argmax_fast_p1 over RSI (EDX floats) -> 128 winners at RDI
+g8_emit_p1:
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov [args+0x00],rsi
+    mov [args+0x08],rdi
+    mov [args+0x10],edx
+    OP_EX k_argmax_fast_p1,128,256,32,1024
+    ret
+%endif
+
 ; Build a reusable single-submit graph for the current attention geometry.
 build_decode_graph:
+%ifdef GPU_GFX803
+    mov dword [g8_nseg],0
+%endif
     cmp qword [position],DECODE_LONG_POSITION
     setae byte [dec_long]
     mov rax,[dec_pool]
@@ -6943,9 +7152,23 @@ build_decode_graph:
     call emit_head_argmax
 %else
     call emit_project_head
+%ifdef G8_LMSPLIT
+    mov dword [g8_hd_end],0
+    cmp dword [g8_lm_mh],0
+    je .bdg_whole
+    call g8_emit_split              ; the argmax: winners of both cards
+    jmp .bdg_bake
+.bdg_whole:
+%endif
     call emit_argmax
+%ifdef G8_LMSPLIT
+.bdg_bake:
+%endif
 %endif
     call bake_decode_pool
+%ifdef G8_LMSPLIT
+    call g8_bake_split
+%endif
     cmp byte [mtp_ready],0
     je .bdg_done
     call build_mtp_graphs
@@ -7035,6 +7258,15 @@ decode_step_and_head:
 ; Process a chunk at the current absolute position. RSI = host token IDs,
 ; EDX = token count. Uses persistent dec_pool when EDX == 1!
 forward:
+%ifdef G8_TRACE
+    push rdi
+    push rsi
+    lea rdi,[g8_t_fwd]
+    mov rsi,[position]
+    call g8_trace
+    pop rsi
+    pop rdi
+%endif
     test edx,edx
     jz bad_shape
     cmp edx,CHUNK
@@ -7072,8 +7304,77 @@ forward:
     pop rsi
 %endif
 
+%ifdef GPU_GFX803
+    ; gfx803 runs up to g8_max_batch tokens per graph (CHUNK; /pfone: 1),
+    ; Qwen4 one token per graph (no batched i-quant kernels yet). Chunk
+    ; before the PLE stage: each chunk's forward runs it for its tokens.
+    cmp edx,1
+    je .g8_one
+    mov eax,[g8_max_batch]
+    cmp byte [is_qwen4],0
+    je .g8_lim
+    mov eax,[g8_q4_batch]
+.g8_lim:
+    cmp edx,eax
+    jbe .g8_one
+    push rbx
+    push r12
+    push r13
+    mov rbx,rsi
+    mov r12d,edx
+    mov r13d,eax
+.gfx803_chunk:
+    mov rsi,rbx
+    mov edx,r13d
+    cmp r12d,edx
+    cmovb edx,r12d
+    sub r12d,edx
+    lea rbx,[rbx+rdx*4]
+%ifdef G8_PFPIPE
+    ; several cards: this chunk's last card runs on while card 0 takes the
+    ; next one (host_multi_gfx803.asm); chunks alternate their host inputs
+    push rsi
+    push rdx
+    call g8_pf_ok
+    jz .g8_pp_off
+    test r12d,r12d
+    setnz byte [g8_pf_more]
+    mov [g8_pf_nids],rbx            ; the next chunk, for its PLE rows
+    mov eax,r13d
+    cmp r12d,eax
+    cmovb eax,r12d
+    mov [g8_pf_nn],eax
+    movzx edi,byte [g8_pf_par]
+    xor edi,1
+    call g8_pf_parity
+.g8_pp_off:
+    pop rdx
+    pop rsi
+%endif
+    call forward
+    test r12d,r12d
+    jnz .gfx803_chunk
+%ifdef G8_PFPIPE
+    mov byte [g8_pf_more],0         ; the last chunk was waited on
+    mov dword [g8_pf_nn],0
+    xor edi,edi
+    call g8_pf_parity
+%endif
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.g8_one:
+%endif
     cmp byte [is_qwen4],0
     je .fwd_no_ple
+%ifdef GPU_GFX803
+    cmp byte [g8_pf_ple_done],0     ; read during the previous chunk
+    je .fwd_ple
+    mov byte [g8_pf_ple_done],0
+    jmp .fwd_no_ple
+.fwd_ple:
+%endif
     push rsi
     push rdx
     call qwen4_ple_stage
@@ -7081,29 +7382,12 @@ forward:
     pop rsi
 .fwd_no_ple:
 %ifdef GPU_GFX803
-    ; gfx803 runs up to g8_max_batch tokens per graph (CHUNK; /pfone: 1).
+%ifdef G8_PROBE
+    cmp qword [position],0          ; the probe reads the dynamic graph
+    je .dynamic_batch
+%endif
     cmp edx,1
-    je .single
-    cmp edx,[g8_max_batch]
-    jbe .dynamic_batch
-    push rbx
-    push r12
-    mov rbx,rsi
-    mov r12d,edx
-.gfx803_chunk:
-    mov rsi,rbx
-    mov edx,[g8_max_batch]
-    cmp r12d,edx
-    cmovb edx,r12d
-    sub r12d,edx
-    lea rbx,[rbx+rdx*4]
-    call forward
-    test r12d,r12d
-    jnz .gfx803_chunk
-    pop r12
-    pop rbx
-    ret
-.single:
+    jne .dynamic_batch
 %elifdef PROFILE_SINGLE
     jmp .dynamic_batch              ; include one-token layer times in the trace
 %else
@@ -7169,7 +7453,15 @@ forward:
     add rax,[sx]
 .fwdb_hi:
     mov [head_in],rax
+%ifdef GPU_GFX803
+    cmp byte [g8_pf_more],0
+    je .fwdb_sync
+    call g8_flush_async             ; more chunks follow: no wait here
+    jmp .fwdb_flushed
+.fwdb_sync:
+%endif
     call flush_graph
+.fwdb_flushed:
     cmp byte [mtp_ready],0
     je .fwdb_ret
     jmp mtp_after_forward

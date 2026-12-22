@@ -234,6 +234,13 @@ pol_dev_select:
     push rcx
     push rsi
     push rdi
+    ; the BAR-window allocator lives in state.inc: carry it with the block
+    mov rax,[m2_vram_base]
+    mov [pol_m2_vram],rax
+    mov rax,[m2_vram_cur]
+    mov [pol_m2_vram+8],rax
+    mov rax,[m2_vram_limit]
+    mov [pol_m2_vram+16],rax
     mov eax,[pol_dev_cur]
     imul eax,eax,POL_DEV_BYTES
     lea rdi,[pol_dev_slots]
@@ -250,12 +257,100 @@ pol_dev_select:
     lea rdi,[pol_dev_begin]
     mov ecx,POL_DEV_BYTES/8
     rep movsq
+    mov rax,[pol_m2_vram]
+    mov [m2_vram_base],rax
+    mov rax,[pol_m2_vram+8]
+    mov [m2_vram_cur],rax
+    mov rax,[pol_m2_vram+16]
+    mov [m2_vram_limit],rax
     pop rdi
     pop rsi
     pop rcx
 .r15:
     mov r15,[pol_mmio]
     ret
+
+; ----------------------------------------------------------------------------
+; pol_fb_relocate (r15 = MMIO): move this card's VRAM in its MC address space
+; to base + card * size, so every card's VRAM has its own address (the engine
+; uses one value as the CPU pointer and the GPU address of a BAR-window
+; buffer, and the CPU maps each card's BAR0 at that address). The sequence is
+; gmc_v8_0_mc_program's (SR-IOV branch): FB_LOCATION, then the HDP
+; non-surface aperture the BAR0 window goes through. Card 0 keeps the VBIOS
+; location: its GOP scanout lives there. Only FB_LOCATION and the HDP
+; non-surface base change; the rest stays as the VBIOS left it, as on card 0.
+; ----------------------------------------------------------------------------
+pol_fb_relocate:
+    call .dump
+    ; MC idle (gmc_v8_0_wait_for_idle: MCB/MCC/MCD/VMC busy bits)
+    mov ecx,1000000
+.idle:
+    PRD mmSRBM_STATUS
+    test eax,0x3f00
+    jz .idle_ok
+    pause
+    dec ecx
+    jnz .idle
+.idle_ok:
+    ; lock out the VGA aperture, stop VGA render
+    PRD mmVGA_HDP_CONTROL
+    or eax,0x10                         ; VGA_MEMORY_DISABLE
+    PWR mmVGA_HDP_CONTROL,eax
+    PRD mmVGA_RENDER_CONTROL
+    and eax,~0x30000                    ; VGA_VSTATUS_CNTL = 0
+    PWR mmVGA_RENDER_CONTROL,eax
+    PRD mmMC_VM_FB_LOCATION
+    mov ecx,eax
+    movzx edx,ax                        ; base >> 24
+    shr ecx,16                          ; top >> 24
+    sub ecx,edx
+    inc ecx                             ; size in 16 MiB units
+    imul ecx,[pol_dev_cur]
+    add edx,ecx                         ; new base >> 24
+    mov ecx,eax
+    shr ecx,16
+    sub ecx,eax                         ; (top - base) >> 24 (low half)
+    movzx ecx,cx
+    add ecx,edx                         ; new top >> 24
+    cmp ecx,0xffff
+    ja .out                             ; past the 40-bit MC space: keep it
+    ; Only the location moves: the system aperture stays off and the HDP
+    ; non-surface INFO / SIZE keep the VBIOS values, as on card 0
+    shl ecx,16
+    or ecx,edx
+    PWR mmMC_VM_FB_LOCATION,ecx
+    shl edx,16                          ; base >> 8
+    PWR mmHDP_NONSURFACE_BASE,edx
+    mov ecx,1000000
+.idle2:
+    PRD mmSRBM_STATUS
+    test eax,0x3f00
+    jz .moved
+    pause
+    dec ecx
+    jnz .idle2
+.moved:
+    lea rdi,[k_pol_fbmove]
+    mov esi,[r15+mmMC_VM_FB_LOCATION*4]
+    call pol_field
+    call nl
+    call .dump
+.out:
+    ret
+; one line: the registers that carry a VRAM address or gate the VGA path
+.dump:
+    PSHOW k_pol_fbloc,mmMC_VM_FB_LOCATION
+    PSHOW k_pol_saplo,mmMC_VM_SYSTEM_APERTURE_LOW_ADDR
+    PSHOW k_pol_saphi,mmMC_VM_SYSTEM_APERTURE_HIGH_ADDR
+    PSHOW k_pol_sapdef,mmMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR
+    PSHOW k_pol_hdpnb,mmHDP_NONSURFACE_BASE
+    PSHOW k_pol_hdpni,mmHDP_NONSURFACE_INFO
+    PSHOW k_pol_hdpns,mmHDP_NONSURFACE_SIZE
+    PSHOW k_pol_vgamb,mmVGA_MEMORY_BASE_ADDRESS
+    PSHOW k_pol_vgahdp,mmVGA_HDP_CONTROL
+    PSHOW k_pol_vgarc,mmVGA_RENDER_CONTROL
+    PSHOW k_pol_srbm,mmSRBM_STATUS
+    jmp nl
 
 ; ----------------------------------------------------------------------------
 ; pol_card_init(r12 = pci_list record, ebx = its index, rax = PCI ID entry)
@@ -373,6 +468,13 @@ pol_card_init:
     cmp qword [pol_vram_bar_len],0
     je .no_mmio
 
+    cmp dword [pol_dev_cur],0
+    je .fb_home
+    call pol_fb_relocate
+    jmp .fb_done
+.fb_home:
+    call pol_fb_relocate.dump
+.fb_done:
     PSHOW k_pol_memsize,mmCONFIG_MEMSIZE
     PSHOW k_pol_fbloc,mmMC_VM_FB_LOCATION
     PSHOW k_pol_gbaddr,mmGB_ADDR_CONFIG
@@ -411,6 +513,9 @@ pol_card_init:
     test eax,eax
     jz .out
     call pol_run_m3b
+%ifdef POL_M3B_IGNORE
+    mov eax,1                           ; experiments: run the engine anyway
+%endif
     jmp .out
 .no_mmio:
     lea rdi,[k_pol_nommio]
@@ -447,6 +552,131 @@ pol_query_telemetry:
     mov [hud_pstate_num],eax
 .out:
     pop r15
+    ret
+
+; pol_dev_q(ecx = card, rdx = field address in the per-card block) -> rax:
+; the card's copy of that qword without selecting it (the live block for the
+; selected card, its slot for the others)
+pol_dev_q:
+    cmp ecx,[pol_dev_cur]
+    jne .slot
+    mov rax,[rdx]
+    ret
+.slot:
+    push rcx
+    push rdx
+    imul ecx,ecx,POL_DEV_BYTES
+    lea rax,[pol_dev_begin]
+    sub rdx,rax
+    lea rax,[pol_dev_slots]
+    add rax,rcx
+    mov rax,[rax+rdx]
+    pop rdx
+    pop rcx
+    ret
+
+; ----------------------------------------------------------------------------
+; pol_telemetry_all - every card that passed bring-up, without selecting any:
+; [hud_temp_c] = the hottest card's CTF_TEMP, [hud_pstate_num] = 1 if one is
+; GUI_ACTIVE, [pol_vram_total_mib] / [pol_vram_used_mib] summed over the
+; cards (used = VRAM minus what the BAR window and engine allocators still
+; have). Called from the HUD tick (tui_query_temp).
+; ----------------------------------------------------------------------------
+pol_telemetry_all:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    xor ebx,ebx                         ; card
+    xor r12d,r12d                       ; hottest
+    xor r13d,r13d                       ; total bytes
+    xor r14d,r14d                       ; free bytes
+    mov dword [hud_pstate_num],0
+.card:
+    cmp ebx,[pol_dev_count]
+    jae .done
+    lea rax,[pol_dev_ok]
+    cmp byte [rax+rbx],0
+    je .next
+    mov ecx,ebx
+    lea rdx,[pol_mmio]
+    call pol_dev_q
+    mov r15,rax
+    test r15,r15
+    jz .next
+    PWR mmSMC_IND_INDEX_11,ixCG_MULT_THERMAL_STATUS
+    PRD mmSMC_IND_DATA_11
+    and eax,CTF_TEMP_MASK
+    shr eax,CTF_TEMP_SHIFT
+    cmp eax,255
+    jbe .t
+    mov eax,255
+.t:
+    cmp eax,r12d
+    cmova r12d,eax
+    PRD mmGRBM_STATUS
+    shr eax,31                          ; GUI_ACTIVE
+    or [hud_pstate_num],eax
+    mov ecx,ebx
+    lea rdx,[pol_vram_bytes]
+    call pol_dev_q
+    add r13,rax
+    ; free in the BAR window: m2_vram_limit - m2_vram_cur (state.inc for the
+    ; selected card, its saved copy for the others)
+    cmp ebx,[pol_dev_cur]
+    jne .bar_slot
+    mov rax,[m2_vram_limit]
+    sub rax,[m2_vram_cur]
+    jmp .bar_free
+.bar_slot:
+    mov ecx,ebx
+    lea rdx,[pol_m2_vram+16]
+    call pol_dev_q
+    mov rsi,rax
+    lea rdx,[pol_m2_vram+8]
+    call pol_dev_q
+    sub rsi,rax
+    mov rax,rsi
+.bar_free:
+    test rax,rax
+    js .eng
+    add r14,rax
+.eng:
+    ; free past the BAR: the engine allocator's range (empty before the engine)
+    mov ecx,ebx
+    lea rdx,[pol_q35_vram_cur]
+    call pol_dev_q
+    test rax,rax
+    jz .next
+    mov rsi,rax
+    lea rdx,[pol_q35_vram_end]
+    call pol_dev_q
+    sub rax,rsi
+    jb .next
+    add r14,rax
+.next:
+    inc ebx
+    jmp .card
+.done:
+    test r13,r13
+    jz .out
+    mov [hud_temp_c],r12d
+    mov rax,r13
+    shr rax,20
+    mov [pol_vram_total_mib],eax
+    sub r13,r14
+    jae .u
+    xor r13d,r13d
+.u:
+    shr r13,20
+    mov [pol_vram_used_mib],r13d
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; pol_read_pkg_w - SMC package power estimate (PPSMC_MSG_GetCurrPkgPwr, W)

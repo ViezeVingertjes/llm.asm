@@ -62,6 +62,8 @@ sim_probe:
     mov [pol_sys_cur],rax
     add rax,POL_SYSPOOL_PAGES*4096
     mov [pol_sys_end],rax
+    mov dword [pol_dev_count],1
+    mov byte [pol_dev_ok],1
     jmp pol_run_qwen35
 %else
 ; In place of gpu_probe

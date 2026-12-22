@@ -141,6 +141,14 @@ engine_fail:
 engine_gpu_submit:                      ; this one waits as well
     call GPU_SUBMIT
     jmp engine_gpu_wait.check
+engine_gpu_submit_async:
+    call pol_q35_submit_async
+    test rax,rax
+    jnz engine_fail.ret
+    jmp engine_fail
+engine_gpu_wait_fence:
+    call pol_q35_wait_fence
+    jmp engine_gpu_wait.check
 %endif
 engine_gpu_copy:
     call GPU_COPY

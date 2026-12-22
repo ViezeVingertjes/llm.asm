@@ -105,7 +105,7 @@ net_udp_tx_buf:     resb 2048
 net_icmp_buf:       resb 2048
 net_tcp_seg_buf:    resb 2048
 http_msgs:          resb 64 * 24
-http_msg_text_buf:  resb 16384
+http_msg_text_buf:  resb 65536          ; HTTP_MSG_TEXT_CAP
 http_gen_buf:       resb 32768
 http_resp_buf:      resb 65536
 http_token:         resb 33             ; 32 hex digits + NUL, empty on entropy failure

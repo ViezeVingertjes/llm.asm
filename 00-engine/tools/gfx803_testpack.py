@@ -18,10 +18,14 @@ place in VRAM (input only); bits 4-5: compare as 0 f32, 1 f16, 2 u32.
 A float matches when |gpu - ref| / (|ref| + 1) <= tol.
 """
 import math
+import os
 import random
 import re
 import struct
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import iq_grids  # noqa: E402
 
 NONE = 0xFFFFFFFF
 VRAM = 1
@@ -87,12 +91,16 @@ class Pack:
             deq.append(row)
         return bytes(raw), deq
 
-    def case(self, name, kernel, grid, args, bufs, tol=1e-4):
-        """args: [(offset, fmt, value)]; bufs: [dict(init=, expect=, arg=, arg2=, flags=, size=)]"""
+    def case(self, name, kernel, grid, args, bufs, tol=1e-4, lds=None):
+        """args: [(offset, fmt, value)]; bufs: [dict(init=, expect=, arg=, arg2=, flags=, size=)];
+        lds: LDS bytes when the launch sizes it (default: the kernel's)"""
         ka = bytearray(256)
         for off, fmt, val in args:
             struct.pack_into("<" + fmt, ka, off, val)
-        self.cases.append((name, self.k[kernel], grid, tol, bytes(ka), bufs))
+        k = dict(self.k[kernel])
+        if lds is not None:
+            k["_LDS"] = lds
+        self.cases.append((name, k, grid, tol, bytes(ka), bufs))
 
     def write(self, path):
         hdr = 16
@@ -165,6 +173,46 @@ def t_gemv_denorm(p):
            [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0x24, "I", 0)],
            [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
             dict(expect=pf(gemv_ref(w, x)), arg=0x10)])
+
+
+def t_q8_sk(p, m, k, nb, flags):
+    raw, w = p.q8_rows(m, k)
+    x, y0 = p.u(nb * k), p.u(nb * m)
+    exp = []
+    for b in range(nb):
+        dots = gemv_ref(w, x[b * k:(b + 1) * k])
+        exp += [dots[r] + (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
+    n = (m + 1) // 2
+    p.case(f"k_gemv_q8_sk M={m} K={k}", "k_gemv_q8_sk", (n, nb),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0x24, "I", flags),
+            (0x2c, "I", n)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(init=pf(y0), expect=pf(exp), arg=0x10)], tol=2e-4, lds=k * 4 + 32)
+
+
+def t_q8_r2k8(p, m, k):
+    raw, w = p.q8_rows(m, k)
+    x = p.u(k)
+    p.case(f"k_gemv_q8_r2k8 M={m} K={k}", "k_gemv_q8_r2k8", (m // 2, 1),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 32 * 34), (0x24, "I", 0)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(expect=pf(gemv_ref(w, x)), arg=0x10)], tol=2e-4)
+
+
+def t_kq_s(p, kind, m, k, nb, flags):
+    """k_gemv_<kind>_s: grid y = tokens"""
+    raw, w = kq_rows(p, kind, m, k)
+    x, y0, sc = p.u(nb * k), p.u(nb * m), p.u(nb, -3, 3)
+    exp = []
+    for b in range(nb):
+        dots = gemv_ref(w, x[b * k:(b + 1) * k])
+        exp += [dots[r] * (sigmoid(sc[b]) if flags & 2 else 1.0) +
+                (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
+    name = f"k_gemv_{kind}_s"
+    p.case(f"{name} M={m} K={k} T={nb} f={flags}", name, ((m + 3) // 4, nb),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(init=pf(y0), expect=pf(exp), arg=0x10), dict(init=pf(sc), arg=0x30)], tol=2e-4)
 
 
 def t_gemv_multi(p):
@@ -469,6 +517,375 @@ def t_attn_merge(p, nhead):
             dict(expect=pf(out), arg=0x20)])
 
 
+IQ_TYPES = {"iq2s": (82, iq_grids.deq_iq2_s), "iq3xxs": (98, iq_grids.deq_iq3_xxs),
+            "iq3s": (110, iq_grids.deq_iq3_s), "iq4xs": (136, iq_grids.deq_iq4_xs)}
+
+
+def iq_rows(p, kind, rows, k):
+    """Random i-quant matrix (any byte pattern is a valid block): (bytes, rows)."""
+    bs, deq = IQ_TYPES[kind]
+    raw, out = bytearray(), []
+    for _ in range(rows):
+        row = []
+        for _ in range(k // 256):
+            d = f16(p.rng.choice((-1, 1)) * p.rng.uniform(1e-4, 6e-4))
+            blk = struct.pack("<e", d) + bytes(p.rng.randrange(256) for _ in range(bs - 2))
+            raw += blk
+            row += deq(blk)
+        out.append(row)
+    return bytes(raw), out
+
+
+def t_expert_gu(p, kind, k=1024):
+    n, ne, cnt, nb = 12, 5, 3, 2
+    rg, wg = iq_rows(p, kind, ne * n, k)
+    ru, wu = iq_rows(p, kind, ne * n, k)
+    ids = [4, 0, 2, 1, 3, 4]
+    x = p.u(nb * k)
+    exp = []
+    for b in range(nb):
+        xb = x[b * k:(b + 1) * k]
+        for z in range(cnt):
+            e = ids[b * cnt + z]
+            for r in range(n):
+                g = sum(a * c for a, c in zip(wg[e * n + r], xb))
+                u = sum(a * c for a, c in zip(wu[e * n + r], xb))
+                exp.append(silu(g) * u)
+    bs = IQ_TYPES[kind][0]
+    p.case(f"k_moe_expert_gu_{kind} K={k}", f"k_moe_expert_gate_up_swiglu_{kind}", ((n + 15) // 16, nb, cnt),
+           [(0x20, "Q", k), (0x28, "Q", k // 256 * bs), (0x30, "Q", n), (0x38, "Q", cnt)],
+           [dict(init=rg, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(expect=pf(exp), arg=0x10), dict(init=pu(ids), arg=0x18),
+            dict(init=ru, arg=0x50, flags=VRAM)], tol=2e-4)
+
+
+def t_expert_gemv(p, kind, k=1024):
+    """k_gemv_<iq>: one expert matrix per slot (gate / up of different types)."""
+    n, ne, cnt, nb = 12, 5, 3, 2
+    rw, w = iq_rows(p, kind, ne * n, k)
+    ids = [4, 0, 2, 1, 3, 4]
+    x = p.u(nb * k)
+    exp = []
+    for b in range(nb):
+        xb = x[b * k:(b + 1) * k]
+        for z in range(cnt):
+            e = ids[b * cnt + z]
+            exp += [sum(a * c for a, c in zip(w[e * n + r], xb)) for r in range(n)]
+    bs = IQ_TYPES[kind][0]
+    p.case(f"k_gemv_{kind} K={k}", f"k_gemv_{kind}", ((n + 15) // 16, nb, cnt),
+           [(0x20, "Q", k), (0x28, "Q", k // 256 * bs), (0x30, "Q", n), (0x38, "Q", cnt)],
+           [dict(init=rw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(expect=pf(exp), arg=0x10), dict(init=pu(ids), arg=0x18)], tol=2e-4)
+
+
+def t_expert_down(p, kind, k=512, cnt=3):
+    n, ne, nb = 20, 9, 2
+    raw, w = iq_rows(p, kind, ne * n, k)
+    ids = [(5 * i + 3) % ne for i in range(nb * cnt)]
+    prob = p.u(nb * cnt, 0.05, 0.6)
+    x = p.u(nb * cnt * k)
+    exp = []
+    for b in range(nb):
+        for r in range(n):
+            acc = 0.0
+            for z in range(cnt):
+                sl = b * cnt + z
+                e = ids[sl]
+                acc += prob[sl] * sum(a * c for a, c in zip(w[e * n + r], x[sl * k:(sl + 1) * k]))
+            exp.append(acc)
+    bs = IQ_TYPES[kind][0]
+    p.case(f"k_moe_expert_down_{kind} K={k} c={cnt}", f"k_moe_expert_down_accum_{kind}", ((n + 15) // 16, nb),
+           [(0x20, "Q", k), (0x28, "Q", k // 256 * bs), (0x30, "Q", n), (0x38, "Q", cnt)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(init=pf([7.0] * (nb * n)), expect=pf(exp), arg=0x10), dict(init=pu(ids), arg=0x18),
+            dict(init=pf(prob), arg=0x50)], tol=2e-4)
+
+
+def t_router_topk(p):
+    ne, k, nb, scale = 256, 8, 2, 2.5
+    logits = p.u(nb * ne, -4, 4)
+    logits[0 * ne + 200] = logits[0 * ne + 7] = 9.0      # tie: 7 first
+    logits[1 * ne + 255] = 8.5
+    ids, probs = [], []
+    for b in range(nb):
+        row = logits[b * ne:(b + 1) * ne]
+        order = sorted(range(ne), key=lambda i: (-row[i], i))[:k]
+        ps = [math.exp(row[i] - row[order[0]]) for i in order]
+        ids += order
+        probs += [v * scale / sum(ps) for v in ps]
+    p.case("k_moe_router_topk_256", "k_moe_router_topk_256", (nb, 1),
+           [(0x18, "I", ne), (0x1c, "I", k), (0x20, "f", scale)],
+           [dict(init=pf(logits), arg=0x0), dict(expect=pu(ids), arg=0x8, flags=CMP_U32),
+            dict(expect=pf(probs), arg=0x10)], tol=1e-5)
+
+
+def _scale_min_k4(j, q):
+    if j < 4:
+        return q[j] & 63, q[j + 4] & 63
+    return (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4)
+
+
+def deq_q4_k(b):
+    d, dmin = struct.unpack_from("<ee", b, 0)
+    sc, qs, out = b[4:16], b[16:144], []
+    for i in range(4):
+        s1, m1 = _scale_min_k4(2 * i, sc)
+        s2, m2 = _scale_min_k4(2 * i + 1, sc)
+        out += [d * s1 * (qs[32 * i + l] & 15) - dmin * m1 for l in range(32)]
+        out += [d * s2 * (qs[32 * i + l] >> 4) - dmin * m2 for l in range(32)]
+    return out
+
+
+def deq_q5_k(b):
+    d, dmin = struct.unpack_from("<ee", b, 0)
+    sc, qh, qs, out = b[4:16], b[16:48], b[48:176], []
+    for i in range(4):
+        s1, m1 = _scale_min_k4(2 * i, sc)
+        s2, m2 = _scale_min_k4(2 * i + 1, sc)
+        out += [d * s1 * ((qs[32 * i + l] & 15) + 16 * ((qh[l] >> (2 * i)) & 1)) - dmin * m1
+                for l in range(32)]
+        out += [d * s2 * ((qs[32 * i + l] >> 4) + 16 * ((qh[l] >> (2 * i + 1)) & 1)) - dmin * m2
+                for l in range(32)]
+    return out
+
+
+def deq_q6_k(b):
+    ql, qh = b[0:128], b[128:192]
+    sc = struct.unpack_from("<16b", b, 192)
+    d = struct.unpack_from("<e", b, 208)[0]
+    out = [0.0] * 256
+    for n in range(2):
+        for l in range(32):
+            is_ = 8 * n + l // 16
+            q1 = ((ql[64 * n + l] & 15) | (((qh[32 * n + l] >> 0) & 3) << 4)) - 32
+            q2 = ((ql[64 * n + l + 32] & 15) | (((qh[32 * n + l] >> 2) & 3) << 4)) - 32
+            q3 = ((ql[64 * n + l] >> 4) | (((qh[32 * n + l] >> 4) & 3) << 4)) - 32
+            q4 = ((ql[64 * n + l + 32] >> 4) | (((qh[32 * n + l] >> 6) & 3) << 4)) - 32
+            out[128 * n + l] = d * sc[is_] * q1
+            out[128 * n + l + 32] = d * sc[is_ + 2] * q2
+            out[128 * n + l + 64] = d * sc[is_ + 4] * q3
+            out[128 * n + l + 96] = d * sc[is_ + 6] * q4
+    return out
+
+
+def deq_bf16(b):
+    return [struct.unpack("<f", b"\x00\x00" + b[i:i + 2])[0] for i in range(0, len(b), 2)]
+
+
+def kq_block(p, kind):
+    r = p.rng
+    if kind == "bf16":
+        vals = [r.uniform(-0.05, 0.05) for _ in range(256)]
+        return b"".join(struct.pack("<f", v)[2:] for v in vals)
+    if kind == "q6k":
+        return bytes(r.randrange(256) for _ in range(192)) +             struct.pack("<16b", *[r.randint(-64, 63) for _ in range(16)]) +             struct.pack("<e", f16(r.uniform(1e-4, 4e-4)))
+    hd = struct.pack("<ee", f16(r.uniform(1e-4, 5e-4)), f16(r.uniform(1e-4, 5e-4)))
+    return hd + bytes(r.randrange(256) for _ in range({"q4k": 140, "q5k": 172}[kind]))
+
+
+KQ = {"q4k": (144, deq_q4_k), "q5k": (176, deq_q5_k), "q6k": (210, deq_q6_k), "bf16": (512, deq_bf16)}
+
+
+def kq_rows(p, kind, rows, k):
+    raw, out = bytearray(), []
+    for _ in range(rows):
+        row = []
+        for _ in range(k // 256):
+            blk = kq_block(p, kind)
+            raw += blk
+            row += KQ[kind][1](blk)
+        out.append(row)
+    return bytes(raw), out
+
+
+def kq_shift(kind, k, base):
+    """log2 rows per workgroup row group (launch_ex .kq16)"""
+    return base + (3 if k == 256 else 2 if k == 512 and kind != "q6k" else 0)
+
+
+def t_kq_1w(p, kind, m, k, nb, flags, g=1):
+    raw, w = kq_rows(p, kind, m, k)
+    x, y0, sc = p.u(nb * k), p.u(nb * m), p.u(nb, -3, 3)
+    exp = []
+    for b in range(nb):
+        dots = gemv_ref(w, x[b * k:(b + 1) * k])
+        exp += [dots[r] * (sigmoid(sc[b]) if flags & 2 else 1.0) +
+                (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
+    groups = (m + (1 << kq_shift(kind, k, 3)) - 1) >> kq_shift(kind, k, 3)
+    p.case(f"k_gemv_{kind}_1w f={flags} G={g}", f"k_gemv_{kind}_1w", ((groups + g - 1) // g, nb),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags),
+            (0x28, "I", g), (0x2c, "I", (groups + g - 1) // g)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(init=pf(y0), expect=pf(exp), arg=0x10), dict(init=pf(sc), arg=0x30)],
+           tol=2e-4, lds=k * 4)
+
+
+def t_kq_bt(p, kind, m, k, nt, flags, n=None):
+    raw, w = kq_rows(p, kind, m, k)
+    x, y0, sc = p.u(nt * k), p.u(nt * m), p.u(nt, -3, 3)
+    exp = []
+    for b in range(nt):
+        dots = gemv_ref(w, x[b * k:(b + 1) * k])
+        exp += [dots[r] * (sigmoid(sc[b]) if flags & 2 else 1.0) +
+                (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
+    n = n or (m + (1 << kq_shift(kind, k, 4)) - 1) >> kq_shift(kind, k, 4)
+    p.case(f"k_gemv_{kind}_bt T={nt} f={flags} N={n}", f"k_gemv_{kind}_bt", (n, (nt + 3) // 4),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags),
+            (0x2c, "I", n), (0xf8, "I", nt)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(init=pf(y0), expect=pf(exp), arg=0x10), dict(init=pf(sc), arg=0x30)], tol=2e-4,
+           lds=k * 16 if kind == "q6k" else k * 35 // 2)
+
+
+def t_kq_gen(p, kind, m, k, nb):
+    raw, w = kq_rows(p, kind, m, k)
+    x = p.u(nb * k)
+    exp = []
+    for b in range(nb):
+        exp += gemv_ref(w, x[b * k:(b + 1) * k])
+    p.case(f"k_gemv_{kind}", f"k_gemv_{kind}", (m, nb),
+           [(0x20, "Q", k), (0x28, "Q", k // 256 * KQ[kind][0]), (0x30, "Q", m), (0x38, "Q", 1)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(init=pf(x), arg=0x8),
+            dict(expect=pf(exp), arg=0x10)], tol=2e-4)
+
+
+def t_vec_gate(p, name, n, nb):
+    bs = n if name == "k_swiglu" else 3
+    a, bv = p.u(nb * n, -2, 2), p.u(nb * bs, -3, 3)
+    exp = []
+    for t in range(nb):
+        for i in range(n):
+            g = bv[t * bs + i] if name == "k_swiglu" else bv[t * bs]
+            exp.append(a[t * n + i] * (silu(g) if name == "k_swiglu" else sigmoid(g)))
+    p.case(name, name, ((n + 31) // 32, nb), [(0x18, "I", n), (0x20, "I", bs)],
+           [dict(init=pf(a), arg=0x0), dict(init=pf(bv), arg=0x8), dict(expect=pf(exp), arg=0x10)])
+
+
+def t_rms_sigmoid(p):
+    hv, t, eps = 3, 2, 1e-6
+    vw = hv * 128
+    x, w, z = p.u(t * vw, -2, 2), p.u(128, 0.5, 1.5), p.u(t * vw, -3, 3)
+    out = []
+    for b in range(t):
+        for h in range(hv):
+            seg = x[b * vw + h * 128:b * vw + h * 128 + 128]
+            r = 1.0 / math.sqrt(sum(v * v for v in seg) / 128 + eps)
+            out += [seg[i] * r * w[i] * sigmoid(z[b * vw + h * 128 + i]) for i in range(128)]
+    p.case("k_rmsnorm_sigmoid_heads", "k_rmsnorm_sigmoid_heads", (hv, t),
+           [(0x20, "I", vw), (0x24, "f", eps)],
+           [dict(init=pf(x), arg=0x0), dict(init=pf(w), arg=0x8),
+            dict(init=pf(z), arg=0x10), dict(expect=pf(out), arg=0x18)])
+
+
+def t_hc(p):
+    dim, nb, eps = 300, 2, 1e-6
+    src = p.u(nb * dim)
+    p.case("k_hc_broadcast", "k_hc_broadcast", ((dim + 255) // 256, nb), [(0x10, "I", dim)],
+           [dict(init=pf(src), arg=0x0),
+            dict(expect=pf([src[b * dim + d] for b in range(nb) for _ in range(4) for d in range(dim)]),
+                 arg=0x8)])
+    d4 = 520
+    x, w = p.u(nb * 4 * d4, -2, 2), p.u(4 * d4, 0.5, 1.5)
+    out = []
+    for b in range(nb):
+        for c in range(4):
+            seg = x[(b * 4 + c) * d4:(b * 4 + c + 1) * d4]
+            r = 1.0 / math.sqrt(sum(v * v for v in seg) / d4 + eps)
+            out += [seg[i] * r * w[c * d4 + i] for i in range(d4)]
+    p.case("k_hc_norm4", "k_hc_norm4", (4, nb), [(0x18, "I", d4), (0x1c, "f", eps), (0x20, "f", 1.0 / d4)],
+           [dict(init=pf(x), arg=0x0), dict(init=pf(w), arg=0x8), dict(expect=pf(out), arg=0x10)])
+    cnt = 600
+    lo = p.u(cnt, -6, 6)
+    p.case("k_hc_down_silu", "k_hc_down_silu", ((cnt + 255) // 256, 1), [(0x8, "I", cnt), (0xc, "f", 0.25)],
+           [dict(init=pf(lo), expect=pf([silu(v * 0.25) for v in lo]), arg=0x0)])
+    xn, gr = p.u(nb * 4 * dim, -2, 2), p.u(nb * 4 * dim, -3, 3)
+    out = [0.25 * sum(xn[(b * 4 + c) * dim + d] * sigmoid(gr[(b * 4 + c) * dim + d]) for c in range(4))
+           for b in range(nb) for d in range(dim)]
+    p.case("k_hc_gate_mean", "k_hc_gate_mean", ((dim + 255) // 256, nb), [(0x18, "I", dim)],
+           [dict(init=pf(xn), arg=0x0), dict(init=pf(gr), arg=0x8), dict(expect=pf(out), arg=0x10)])
+    R, bo, inj = p.u(nb * 4 * dim, -2, 2), p.u(nb * dim, -2, 2), p.u(nb * 4, -4, 4)
+    out = [R[(b * 4 + c) * dim + d] + bo[b * dim + d] * 2 * sigmoid(inj[b * 4 + c] * 0.25)
+           for b in range(nb) for c in range(4) for d in range(dim)]
+    p.case("k_hc_write", "k_hc_write", ((dim + 255) // 256, nb), [(0x18, "I", dim)],
+           [dict(init=pf(R), expect=pf(out), arg=0x0), dict(init=pf(bo), arg=0x8), dict(init=pf(inj), arg=0x10)])
+
+
+def t_hc2048(p):
+    """The dim-2048 paths: k_hc_norm4's register path and k_hc_write_norm4."""
+    d4, nb, eps = 2048, 2, 1e-6
+
+    def norm(xs, w):
+        out = []
+        for b in range(nb):
+            for c in range(4):
+                seg = xs[(b * 4 + c) * d4:(b * 4 + c + 1) * d4]
+                r = 1.0 / math.sqrt(sum(v * v for v in seg) / d4 + eps)
+                out += [seg[i] * r * w[c * d4 + i] for i in range(d4)]
+        return out
+    x, w = p.u(nb * 4 * d4, -2, 2), p.u(4 * d4, 0.5, 1.5)
+    p.case("k_hc_norm4 d=2048", "k_hc_norm4", (4, nb), [(0x18, "I", d4), (0x1c, "f", eps), (0x20, "f", 1.0 / d4)],
+           [dict(init=pf(x), arg=0x0), dict(init=pf(w), arg=0x8), dict(expect=pf(norm(x, w)), arg=0x10)])
+    R, bo, inj = p.u(nb * 4 * d4, -2, 2), p.u(nb * d4, -2, 2), p.u(nb * 4, -4, 4)
+    w = p.u(4 * d4, 0.5, 1.5)
+    R2 = [R[(b * 4 + c) * d4 + d] + bo[b * d4 + d] * 2 * sigmoid(inj[b * 4 + c] * 0.25)
+          for b in range(nb) for c in range(4) for d in range(d4)]
+    p.case("k_hc_write_norm4", "k_hc_write_norm4", (4, nb),
+           [(0x28, "I", d4), (0x2c, "f", eps), (0x30, "f", 1.0 / d4)],
+           [dict(init=pf(R), expect=pf(R2), arg=0x0), dict(init=pf(bo), arg=0x8), dict(init=pf(inj), arg=0x10),
+            dict(init=pf(w), arg=0x18), dict(expect=pf(norm(R2, w)), arg=0x20)])
+
+
+def t_ple(p):
+    dim, nb = 520, 2
+    key, qry, val = p.u(nb * 4 * dim, -1, 1), p.u(nb * 4 * dim, -1, 1), p.u(nb * dim, -2, 2)
+    isd = 1.0 / math.sqrt(dim)
+    out = []
+    for b in range(nb):
+        for c in range(4):
+            sv = sum(key[(b * 4 + c) * dim + d] * qry[(b * 4 + c) * dim + d] for d in range(dim)) * isd
+            g = sigmoid(math.copysign(math.sqrt(max(abs(sv), 1e-6)), sv))
+            out += [val[b * dim + d] * g for d in range(dim)]
+    p.case("k_ple_gate_bcast", "k_ple_gate_bcast", (4, nb), [(0x20, "I", dim), (0x24, "f", isd)],
+           [dict(init=pf(key), arg=0x0), dict(init=pf(qry), arg=0x8), dict(init=pf(val), arg=0x10),
+            dict(expect=pf(out), arg=0x18)])
+    hd, nt = 300, 3
+    R, gated, norm = p.u(nt * hd, -2, 2), p.u(nt * hd, -2, 2), p.u(nt * hd, -2, 2)
+    hist, kw = p.u(hd * 9, -2, 2), [f16(v) for v in p.u(hd * 4, -1, 1)]
+    Rout, hout = list(R), []
+    for ch in range(hd):
+        h = hist[ch * 9:ch * 9 + 9]
+        w = kw[ch * 4:ch * 4 + 4]
+        for b in range(nt):
+            h9 = norm[b * hd + ch]
+            conv = w[0] * h[0] + w[1] * h[3] + w[2] * h[6] + w[3] * h9
+            Rout[b * hd + ch] = R[b * hd + ch] + gated[b * hd + ch] + silu(conv)
+            h = h[1:] + [h9]
+        hout += h
+    p.case("k_ple_conv_add", "k_ple_conv_add", ((hd + 255) // 256, 1), [(0x28, "I", hd), (0x2c, "I", nt)],
+           [dict(init=pf(R), expect=pf(Rout), arg=0x0), dict(init=pf(gated), arg=0x8),
+            dict(init=pf(norm), arg=0x10), dict(init=pf(hist), expect=pf(hout), arg=0x18),
+            dict(init=ph(kw), arg=0x20)])
+
+
+def t_misc_q4(p):
+    n = 2000
+    src = p.u(n)
+    p.case("k_vram_copy_128", "k_vram_copy_128", ((n + 1023) // 1024, 1), [(0x10, "I", n)],
+           [dict(init=pf([0.0] * n), expect=pf(src), arg=0x0), dict(init=pf(src), arg=0x8)])
+    k, vocab, ids = 320, 9, [5, 2]
+    raw, rows = bytearray(), []
+    for _ in range(vocab):
+        row = []
+        for _ in range(k // 32):
+            blk = struct.pack("<e", f16(p.rng.uniform(-0.02, 0.02))) + bytes(p.rng.randrange(256) for _ in range(16))
+            raw += blk
+            row += iq_grids.deq_iq4_nl(blk)
+        rows.append(row)
+    p.case("k_embed_iq4nl", "k_embed_iq4nl", (1, len(ids)), [(0x20, "Q", k), (0x28, "Q", k // 32 * 18)],
+           [dict(init=bytes(raw), arg=0x0, flags=VRAM), dict(expect=pf([v for t in ids for v in rows[t]]), arg=0x10),
+            dict(init=pu(ids), arg=0x18)])
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
@@ -476,6 +893,12 @@ def main():
     t_embed(p)
     t_gemv_single(p)
     t_gemv_multi(p)
+    if "k_gemv_q8_sk" in p.k:
+        t_q8_sk(p, 4, 8192, 1, 0)
+        t_q8_sk(p, 7, 2048, 2, 1)
+        t_q8_sk(p, 33, 4096, 1, 1)
+        t_q8_sk(p, 20, 8192, 1, 0)
+        t_q8_sk(p, 9, 8192, 2, 1)
     t_swiglu(p)
     t_gemv_bt(p, 3, 3)
     t_gemv_bt(p, 11, 0)
@@ -496,6 +919,88 @@ def main():
     t_gemv_denorm(p)                    # after the cases above: they keep their RNG draws
     t_attn_stripes(p, 4, 2, 500)
     t_attn_merge(p, 3)
+    if "k_moe_router_topk_256" in p.k:
+        t_router_topk(p)
+        t_expert_gu(p, "iq2s")
+        t_expert_gu(p, "iq3xxs")
+        t_expert_gu(p, "iq2s", 2048)
+        t_expert_gu(p, "iq3xxs", 2048)
+        t_expert_down(p, "iq3xxs")
+        t_expert_down(p, "iq3s")
+        t_expert_down(p, "iq3xxs", 512, 8)
+        t_expert_down(p, "iq3s", 512, 8)
+    if "k_gemv_q4k_1w" in p.k:
+        t_kq_1w(p, "q4k", 13, 512, 2, 1)
+        t_kq_1w(p, "q5k", 10, 768, 1, 0)
+        t_kq_1w(p, "q6k", 9, 512, 2, 1)
+        t_kq_1w(p, "q6k", 5, 256, 1, 0)
+        t_kq_1w(p, "q5k", 37, 512, 1, 1)
+        t_kq_1w(p, "q5k", 70, 512, 2, 0, g=2)
+        t_kq_1w(p, "q4k", 50, 256, 1, 1, g=3)
+        t_kq_1w(p, "q6k", 70, 512, 1, 0, g=2)
+        t_kq_1w(p, "q5k", 19, 2304, 1, 1, g=2)
+        t_kq_1w(p, "q4k", 9, 2048, 2, 0)
+        t_kq_1w(p, "q6k", 19, 2304, 1, 1, g=2)
+        t_kq_1w(p, "q6k", 11, 768, 2, 0)
+        t_kq_1w(p, "q6k", 100, 256, 2, 1)
+        t_kq_1w(p, "q6k", 13, 4096, 2, 1)
+        t_kq_1w(p, "q6k", 6, 8192, 1, 0, g=2)
+        t_kq_1w(p, "q6k", 200, 256, 1, 0, g=2)
+        t_kq_1w(p, "q5k", 40, 512, 2, 3)
+        t_kq_1w(p, "q6k", 70, 256, 2, 2)
+        t_kq_1w(p, "q4k", 100, 512, 2, 1)
+        t_kq_1w(p, "q5k", 75, 256, 1, 3)
+        t_kq_1w(p, "q5k", 140, 512, 1, 0, g=2)
+        if "k_gemv_q4k_bt" in p.k:
+            t_kq_bt(p, "q4k", 13, 512, 6, 1)
+            t_kq_bt(p, "q5k", 21, 2048, 4, 0)
+            t_kq_bt(p, "q4k", 9, 3584, 3, 0)
+            t_kq_bt(p, "q6k", 40, 4096, 5, 1)
+            t_kq_bt(p, "q5k", 30, 256, 9, 1)
+            t_kq_bt(p, "q4k", 50, 2048, 5, 1, n=2)
+            t_kq_bt(p, "q5k", 70, 512, 8, 0, n=3)
+            t_kq_bt(p, "q6k", 21, 2048, 6, 1)
+            t_kq_bt(p, "q6k", 300, 256, 5, 0)
+            t_kq_bt(p, "q6k", 50, 768, 7, 1, n=2)
+            t_kq_bt(p, "q6k", 70, 256, 3, 0, n=1)
+            t_kq_bt(p, "q5k", 40, 512, 6, 3)
+            t_kq_bt(p, "q4k", 20, 1024, 5, 2, n=1)
+            t_kq_bt(p, "q6k", 130, 256, 7, 3)
+            t_kq_bt(p, "q5k", 150, 512, 7, 3)
+            t_kq_bt(p, "q4k", 140, 256, 5, 1)
+            t_kq_bt(p, "q5k", 300, 512, 6, 2, n=2)
+        t_kq_gen(p, "q5k", 7, 512, 2)
+        t_kq_gen(p, "q4k", 5, 256, 1)
+        t_kq_gen(p, "q6k", 6, 512, 1)
+        t_kq_gen(p, "bf16", 6, 768, 2)
+        t_vec_gate(p, "k_swiglu", 70, 2)
+        t_vec_gate(p, "k_shared_gate", 45, 2)
+    if "k_hc_norm4" in p.k:
+        t_rms_sigmoid(p)
+        t_hc(p)
+        t_ple(p)
+        t_misc_q4(p)
+    if "k_moe_router_topk_256" in p.k:          # after the others: their data stays as before
+        t_expert_gu(p, "iq3s")
+        t_expert_gu(p, "iq3s", 2048)
+        t_expert_gu(p, "iq4xs")
+        t_expert_gu(p, "iq4xs", 2048)
+        t_expert_down(p, "iq2s")
+        t_expert_down(p, "iq2s", 512, 8)
+        t_expert_down(p, "iq4xs")
+        t_expert_down(p, "iq4xs", 512, 8)
+        for kind in ("iq2s", "iq3s", "iq4xs"):
+            t_expert_gemv(p, kind, 2048)
+    if "k_hc_write_norm4" in p.k:               # last: the data of the others stays as before
+        t_hc2048(p)
+    if "k_gemv_q4k_s" in p.k:
+        t_kq_s(p, "q4k", 37, 1024, 2, 3)
+        t_kq_s(p, "q4k", 70, 2048, 1, 0)
+        t_kq_s(p, "q5k", 9, 4096, 1, 1)
+        t_kq_s(p, "q5k", 38, 512, 2, 3)
+    if "k_gemv_q8_r2k8" in p.k:
+        t_q8_r2k8(p, 98, 8192)
+        t_q8_r2k8(p, 66, 4096)
     size = p.write(sys.argv[2])
     print(f"{sys.argv[2]}: {size} bytes, {len(p.cases)} cases")
 

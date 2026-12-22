@@ -23,17 +23,35 @@ extern k_gemv_q8_1w_bt,k_gemv_q8_swiglu_1w_bt,k_gemm_q8_g8
 %define G8_POOL_BYTES   (G8_IB_OFF + G8_MAXOPS * G8_OP_DW * 4)
 %define G8_LAUNCH_THREADS_X 27          ; polaris_hal.inc POL_LAUNCH_*
 %define G8_LAUNCH_GRID_X    35
+; With two or more cards the LM head is split between the last card and card 0
+; (host_multi_gfx803.asm); -DG8_NO_LMSPLIT keeps it whole on the last card
+%ifndef G8_NO_LMSPLIT
+%define G8_LMSPLIT
+%endif
 
 section .rodata
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 g8_bad_qwen4: db 'gfx803: Qwen4 static graph pools are not ported yet',10,0
+bad_disk: db 'model read from disk failed',10,0
+g8_m_alloc: db 'gfx803: allocation failed on card ',0
+g8_m_abytes: db ' bytes ',0
+g8_m_flags: db ' flags ',0
 g8_bad_kernel: db 'gfx803: kernel not ported: ',0
-g8_bad_submit: db 'gfx803: GPU submit timed out',10,0
+g8_bad_submit: db 'gfx803: GPU submit timed out',0
+%ifdef G8_TRACE
+g8_t_fwd: db 10,'F',0
+g8_t_run: db ' R',0
+g8_t_ops: db '/',0
+g8_t_back: db 'r',0
+g8_t_tok: db ' T',0
+g8_t_ple: db ' P',0
+%endif
 g8_nl: db 10,0
 g8_p_hdr: db 10,'gfx803 /prof: decode graph one dispatch per submit (us, barrier IB subtracted)',10,0
 g8_p_none: db '/prof: no decode graph yet (send a prompt first)',10,0
 g8_p_ops: db '  ops=',0
 g8_p_us: db '  us=',0
+g8_p_maxs: db '  longest=',0
 g8_p_sep: db '  ',0
 g8_p_base: db 'barrier-only submit us(min)=',0
 g8_p_whole: db 'whole graph in one submit us=',0
@@ -52,9 +70,22 @@ section .data
 g8_profb_t: dd 15                       ; /profb tokens (15, 64 or 256)
 g8_gemm_min: dd 64                      ; tokens from which Q8 GEMVs become GEMMs (/gemm)
 g8_max_batch: dd CHUNK                  ; prefill tokens per batched graph (/pfone: 1)
+%ifndef G8_KBT_TMIN
+%define G8_KBT_TMIN 4
+%endif
+%ifndef G8_KBT_N
+%define G8_KBT_N 72
+%endif
+%ifndef G8_Q4_BATCH
+%define G8_Q4_BATCH 32
+%endif
+g8_q4_batch: dd G8_Q4_BATCH             ; the same for Qwen4
+g8_indep: db 0                         ; next GEMV independent of the previous (launch_ex)
 g8_prof_dyn: db 0                       ; flush_graph times op by op (/profb)
 g8_no_stripes: db 0                     ; /stripes: 1 = vector attention past 1024
 section .bss
+g8_prev_kid: resd 1                    ; launch_ex: kernel of the previous op
+g8_lds_ovr: resd 1                     ; launch_ex: LDS bytes for the next dispatch (0: the table's)
 ctrl: resq 1
 qmd_pool: resq 1
 dec_pool: resq 1
@@ -74,6 +105,7 @@ g8_op_kidx: resd G8_MAXOPS            ; g803_ktab index of each pending op
 g8_dec_kidx: resd G8_MAXOPS           ; same, for the baked decode graph
 g8_p_ticks: resq 64
 g8_p_cnt: resq 64
+g8_p_max: resq 64
 g8_p_base_ticks: resd 1
 program: resq 1
 stage: resq 1
@@ -90,13 +122,32 @@ target_pool: resq 1
 
 section .text
 device_init:
+    push rbx
     call gpu_init
     test rax,rax
     js fail_gpu
+    call g8_plan
     mov edi,1048576
     mov esi,1|2|8
     call alloc_checked
-    mov [ctrl],rax
+    mov [ctrl],rax                  ; sysmem: one for all cards
+    cmp dword [g8_ndev],1
+    jbe .one
+    mov rdi,[dim]
+    cmp byte [is_qwen4],0
+    je .bounce
+    mov rdi,[hc_dim]                ; Qwen4: the four HC streams
+.bounce:
+    imul rdi,CHUNK*4
+    mov esi,2
+    call alloc_checked
+    mov [g8_bounce],rax             ; hidden state between cards
+.one:
+    mov ebx,[g8_ndev]
+.dev:                               ; last card first: ends on card 0
+    dec ebx
+    mov edi,ebx
+    call g8_dev_switch
     mov edi,G8_POOL_BYTES
     mov esi,2|8|16
     call alloc_checked
@@ -105,6 +156,17 @@ device_init:
     mov esi,2|8|16
     call alloc_checked
     mov [dec_pool],rax
+%ifdef G8_LMSPLIT
+    test ebx,ebx
+    jnz .no_hd
+    cmp dword [g8_lm_mh],0
+    je .no_hd
+    mov edi,G8_POOL_BYTES
+    mov esi,2|8|16
+    call alloc_checked
+    mov [g8_hd_pool],rax                ; card 0's half of the LM head
+.no_hd:
+%endif
     mov edi,sass_end
     sub edi,sass_begin
     add edi,4096
@@ -121,19 +183,100 @@ device_init:
     mov esi,2|16
     call alloc_checked
     mov [stage],rax
-    mov rdi,[data_bytes]
+    cmp dword [g8_ndev],1
+    ja .packed
+    ; one card: the whole GGUF data; tensor.offset + [weights] addresses it
+    mov rdi,[g8_w_hi]
+    sub rdi,[g8_w_lo]
     xor esi,esi
     call alloc_checked
-    mov [weights],rax
     mov r12,rax
+    sub rax,[g8_w_lo]
+    mov [weights],rax
+    mov rdi,r12
+    mov rsi,[g8_w_lo]
+    mov rdx,[g8_w_hi]
+    sub rdx,rsi
+    call g8_load_weights
+    jmp .w_done
+.packed:
+    ; several cards: this card's tensors back to back, each record's offset
+    ; becomes its VRAM address ([weights] = 0)
+    mov rdi,[g8_w_bytes+rbx*8]
+    xor esi,esi
+    call alloc_checked
+    mov r12,rax
+    mov qword [weights],0
+    xor r13d,r13d
+.t:
+    cmp r13d,[g8_tl_n]
+    jae .w_done
+    cmp [g8_tl_dev+r13],bl
+    jne .t_next
+    mov r14,[g8_tl+r13*8]
+    mov rdi,r12
+    mov rsi,[r14+tensor.offset]
+    mov rdx,[r14+tensor.bytes]
+    call g8_load_weights
+    mov [r14+tensor.offset],r12
+    mov rax,[r14+tensor.bytes]
+    add rax,255
+    and rax,-256
+    add r12,rax
+.t_next:
+    inc r13d
+    jmp .t
+.w_done:
+    test ebx,ebx
+    jnz .dev
+    pop rbx
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov dword [k_block_x],32
+    mov qword [pending],0
+    mov byte [dec_ready],0
+    mov byte [dec_linked],0
+    mov rax,[qmd_pool]
+    mov [target_pool],rax
+    ret
+
+; g8_load_weights(rdi = VRAM VA, rsi = offset in the GGUF data, rdx = bytes):
+; 16 MiB at a time through [stage], from RAM or, with ENV_DISK_READ, from disk
+g8_load_weights:
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12,rdi
+    mov r14,rdx
+    ; r13 = the first byte: its address when the GGUF is in RAM, its file
+    ; offset when the loader reads it from disk
     mov r13,[data_base]
-    mov r14,[data_bytes]
+    mov rax,[bm_env_ptr]
+    cmp qword [rax+ENV_DISK_READ],0
+    je .in_ram
+    sub r13,[file_base]
+.in_ram:
+    add r13,rsi
 .upload:
+    test r14,r14
+    jz .done
     mov r15d,16<<20
     cmp r14,r15
     cmovb r15,r14
-    mov rdi,[stage]
     mov rsi,r13
+    mov rax,[bm_env_ptr]
+    mov rcx,[rax+ENV_DISK_READ]
+    test rcx,rcx
+    jz .copy
+    mov rdi,[rax+ENV_DISK_BUF]
+    mov rdx,r15
+    call rcx
+    test rax,rax
+    jz fail_disk
+    mov rsi,rax
+.copy:
+    mov rdi,[stage]
     mov rdx,r15
     call stream_to_gpu
     mov rdi,r12
@@ -145,15 +288,12 @@ device_init:
     add r12,r15
     add r13,r15
     sub r14,r15
-    jnz .upload
-    mov dword [grid_y],1
-    mov dword [grid_z],1
-    mov dword [k_block_x],32
-    mov qword [pending],0
-    mov byte [dec_ready],0
-    mov byte [dec_linked],0
-    mov rax,[qmd_pool]
-    mov [target_pool],rax
+    jmp .upload
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
     ret
 
 ; Copy to a CPU-visible GPU mapping (write-combined).
@@ -181,20 +321,56 @@ stream_to_gpu:
     sfence
     ret
 alloc_checked:
+    mov [g8_alloc_req],rdi
+    mov [g8_alloc_req+8],rsi
     call gpu_alloc
     test rax,rax
-    jz fail_gpu
+    jz .oom
     ret
+.oom:
+    lea rdi,[g8_m_alloc]                ; which allocation: card, bytes, flags
+    call sys_write_str
+    mov edi,[g8_cur_dev]
+    call sys_print_u64
+    lea rdi,[g8_m_abytes]
+    call sys_write_str
+    mov rdi,[g8_alloc_req]
+    call sys_print_u64
+    lea rdi,[g8_m_flags]
+    call sys_write_str
+    mov rdi,[g8_alloc_req+8]
+    call sys_print_u64
+    lea rdi,[newline]
+    call sys_write_str
+    jmp fail_gpu
 fail_gpu:
     lea rdi,[bad_gpu]
+    jmp fatal
+fail_disk:
+    lea rdi,[bad_disk]
     jmp fatal
 
 ; Qwen4 (host_qwen4.asm) bakes and replays static graph pools; not ported to
 ; gfx803 yet.
 bake_static_pool:
 run_static_pool:
+%ifdef G8_STUB_SCAN
+    lea rdi,[g8_scan_pool]
+    call sys_write_str
+    xor eax,eax
+    ret
+%else
     lea rdi,[g8_bad_qwen4]
     jmp fatal
+%endif
+%ifdef G8_STUB_SCAN
+G8_SCAN_MAX equ 256
+g8_scan_msg: db 'stub-scan: unported ',0
+g8_scan_pool: db 'stub-scan: static pool skipped',10,0
+section .bss
+g8_scan_seen: resb G8_SCAN_MAX / 8
+section .text
+%endif
 
 ; Legacy 32-thread launch wrapper: same as launch_ex here (the gfx803 table
 ; gives the block size).
@@ -224,6 +400,35 @@ launch_ex:
     cmp edi,k_gemv_q8_swiglu_1w
     je .gemm_swiglu
 .bt_sel:
+    ; Q4_K / Q5_K / Q6_K: 4 tokens per workgroup row (x of 4 tokens in LDS)
+    mov eax,k_gemv_q4k_bt
+    cmp edi,k_gemv_q4k_1w
+    je .kbt
+    mov eax,k_gemv_q5k_bt
+    cmp edi,k_gemv_q5k_1w
+    je .kbt
+    mov eax,k_gemv_q6k_bt
+    cmp edi,k_gemv_q6k_1w
+    jne .bt_q8
+.kbt:
+    mov ecx,3584                    ; Q4_K/Q5_K: 4 tokens of x skewed + block sums
+    cmp edi,k_gemv_q6k_1w
+    jne .kbt_k
+    mov ecx,4096                    ; Q6_K: not skewed
+.kbt_k:
+    cmp [args+0x1c],ecx
+    ja .not_bt
+    cmp dword [grid_y],G8_KBT_TMIN  ; a 4-token group costs ~3.7 1w ops:
+    jb .not_bt                      ; fewer tokens go one by one
+    mov edi,eax
+    mov eax,[grid_y]
+    mov [args+0xf8],eax
+    add eax,3
+    shr eax,2
+    mov [grid_y],eax
+    call launch_ex
+    jmp .gy_reset
+.bt_q8:
     mov eax,k_gemv_q8_1w_bt
     cmp edi,k_gemv_q8_1w
     je .bt
@@ -267,6 +472,230 @@ launch_ex:
     pop rbx
     ret
 .not_bt:
+    ; the i-quant expert kernels take 16 rows per workgroup (4 per wave)
+    cmp edi,k_moe_expert_gate_up_swiglu_iq2s
+    je .ex4
+    cmp edi,k_moe_expert_gate_up_swiglu_iq3xxs
+    je .ex4
+    cmp edi,k_moe_expert_down_accum_iq3xxs
+    je .ex4
+    cmp edi,k_moe_expert_down_accum_iq3s
+    je .ex4
+    cmp edi,k_moe_expert_gate_up_swiglu_iq3s
+    je .ex4
+    cmp edi,k_moe_expert_down_accum_iq2s
+    je .ex4
+    cmp edi,k_moe_expert_gate_up_swiglu_iq4xs
+    je .ex4
+    cmp edi,k_moe_expert_down_accum_iq4xs
+    je .ex4
+    cmp edi,k_gemv_iq2s
+    je .ex4
+    cmp edi,k_gemv_iq3s
+    je .ex4
+    cmp edi,k_gemv_iq4xs
+    jne .ex_done
+.ex4:
+    add r12d,15
+    shr r12d,4
+.ex_done:
+    ; decode Q8 GEMVs with few rows (M <= 64) and long K: k_gemv_q8_sk
+    ; splits K over the workgroup, one row per workgroup
+    cmp edi,k_gemv_q8_1w
+    jne .sk_done
+    cmp dword [grid_y],1
+    ja .sk_done
+    test dword [args+0x24],~1
+    jnz .sk_done
+    cmp dword [args+0x18],64
+    ja .sk_done
+    mov eax,[args+0x1c]
+    cmp eax,2048
+    je .sk
+    cmp eax,4096
+    je .sk
+    cmp eax,8192
+    jne .sk_done
+.sk:
+    mov edi,k_gemv_q8_sk
+    mov eax,[args+0x18]             ; N = M workgroups
+    mov r12d,eax
+    mov [args+0x2c],eax
+    mov eax,[args+0x1c]
+    lea eax,[rax*4+32]
+    mov [g8_lds_ovr],eax            ; x and the 4 half-wave sums
+.sk_done:
+    ; tall-K Q8 GEMVs with few rows (64 < M <= 1024, K % 4096 == 0, batch 1,
+    ; no flags): k_gemv_q8_r2k8, two rows per group with K split 8 ways
+    cmp edi,k_gemv_q8_1w
+    jne .r2_done
+    cmp dword [grid_y],1
+    ja .r2_done
+    cmp dword [args+0x24],0
+    jne .r2_done
+    mov eax,[args+0x18]
+    cmp eax,64
+    jbe .r2_done
+    cmp eax,1024
+    ja .r2_done
+    test eax,1
+    jnz .r2_done
+    test dword [args+0x1c],4095
+    jnz .r2_done
+    shr eax,1
+    mov r12d,eax
+    mov edi,k_gemv_q8_r2k8
+.r2_done:
+%ifdef G8_SHAPES                    ; kernel id, M and K of the 1w GEMVs
+    cmp edi,k_gemv_q4k_1w
+    je .shp
+    cmp edi,k_gemv_q5k_1w
+    je .shp
+    cmp edi,k_gemv_q6k_1w
+    je .shp
+    cmp edi,k_gemv_q4k_bt
+    je .shp
+    cmp edi,k_gemv_q5k_bt
+    je .shp
+    cmp edi,k_gemv_q6k_bt
+    je .shp
+    cmp edi,k_gemv_q8_1w
+    jne .shp_done
+.shp:
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push rax
+    mov edi,edi
+    call sys_print_u64              ; kernel, ' ops=' M, ' us=' K
+    lea rdi,[g8_p_ops]
+    call sys_write_str
+    mov edi,[args+0x18]
+    call sys_print_u64
+    lea rdi,[g8_p_us]
+    call sys_write_str
+    mov edi,[args+0x1c]
+    call sys_print_u64
+    lea rdi,[g8_p_maxs]
+    call sys_write_str
+    mov edi,[args+0x24]             ; ' longest=' flags (Q8: total M at 0x44)
+    call sys_print_u64
+    lea rdi,[g8_p_maxs]
+    call sys_write_str
+    mov edi,[args+0x44]
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    pop rax
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+.shp_done:
+%endif
+%ifndef G8_NO_K4S
+    ; Q4_K / Q5_K GEMVs with K % 512 == 0: k_gemv_q4k_s / k_gemv_q5k_s
+    ; (tools/gen_kqs.py: one row per half-wave, x straight from memory,
+    ; 4 rows per group): the decode Q4_K GEMVs ~10% faster than 1w
+    mov eax,k_gemv_q4k_s
+    cmp edi,k_gemv_q4k_1w
+    je .k4s
+    mov eax,k_gemv_q5k_s
+    cmp edi,k_gemv_q5k_1w
+    jne .k4s_done
+.k4s:
+    test dword [args+0x1c],511
+    jnz .k4s_done
+    mov edi,eax
+    mov eax,[args+0x18]
+    add eax,3
+    shr eax,2
+    mov r12d,eax
+    jmp .kq_done
+.k4s_done:
+%endif
+    ; the K-quant 1w GEMVs (tools/gen_k45w.py)
+    cmp edi,k_gemv_q4k_1w
+    je .kq16
+    cmp edi,k_gemv_q5k_1w
+    je .kq16
+    cmp edi,k_gemv_q6k_1w
+    je .kq16
+    cmp edi,k_gemv_q4k_bt
+    je .kq16
+    cmp edi,k_gemv_q5k_bt
+    je .kq16
+    cmp edi,k_gemv_q6k_bt
+    jne .kq_done
+.kq16:
+    ; x goes to LDS (K floats); workgroup w takes the row groups
+    ; w, w + N, w + 2N.. (N = min(groups, 3888)), so the workgroups
+    ; running at once read neighbouring rows
+    mov eax,[args+0x1c]
+    cmp eax,16384
+    ja bad_shape
+    shl eax,2
+    cmp edi,k_gemv_q4k_bt
+    je .kq_x4
+    cmp edi,k_gemv_q5k_bt
+    je .kq_x4
+    cmp edi,k_gemv_q6k_bt
+    jne .kq_x1
+    shl eax,2                       ; Q6_K: x of 4 tokens
+    jmp .kq_x1
+.kq_x4:
+    mov eax,[args+0x1c]
+    imul eax,eax,35
+    shr eax,1                       ; x of 4 tokens, skewed (17 K) + block sums (K / 2)
+.kq_x1:
+    mov [g8_lds_ovr],eax
+    ; rows per group 2^cl: 8 (16 batched: 256 threads); with K = 256 a
+    ; row takes 4 lanes (x8), with K = 512 (Q4_K / Q5_K) 8 lanes (x4)
+    mov ecx,3
+    cmp edi,k_gemv_q4k_bt
+    je .kq_b
+    cmp edi,k_gemv_q5k_bt
+    je .kq_b
+    cmp edi,k_gemv_q6k_bt
+    jne .kq_k
+.kq_b:
+    mov ecx,4
+.kq_k:
+    cmp dword [args+0x1c],256
+    jne .kq_k512
+    add ecx,3
+    jmp .kq_g
+.kq_k512:
+    cmp dword [args+0x1c],512
+    jne .kq_g
+    cmp edi,k_gemv_q6k_1w
+    je .kq_g
+    cmp edi,k_gemv_q6k_bt
+    je .kq_g
+    add ecx,2
+.kq_g:
+    mov eax,1
+    shl eax,cl
+    dec eax
+    add eax,[args+0x18]
+    shr eax,cl
+.kq_n:
+    mov ecx,3888
+    cmp edi,k_gemv_q4k_bt
+    je .kq_nbt
+    cmp edi,k_gemv_q5k_bt
+    je .kq_nbt
+    cmp edi,k_gemv_q6k_bt
+    jne .kq_ncap
+.kq_nbt:
+    mov ecx,G8_KBT_N                ; batched: few workgroups, x copied once each
+.kq_ncap:
+    cmp eax,ecx
+    cmova eax,ecx
+    mov r12d,eax
+    mov [args+0x2c],eax             ; N
+.kq_done:
     cmp edi,sass_end
     jae .unported
     mov ebx,[pending]
@@ -290,6 +719,37 @@ launch_ex:
     sub rax,g803_ktab
     shr eax,4
     mov [g8_op_kidx+rbx*4],eax
+    ; decode: a GEMV flagged independent of the previous GEMV (no y of one
+    ; is the x or y of the other, checked on the pointers) drops the barrier
+    ; between the two: the previous op's barrier becomes a NOP, and the
+    ; barrier after this op still waits for both (CS_PARTIAL_FLUSH)
+    cmp byte [g8_indep],0
+    je .dep
+    mov byte [g8_indep],0
+    cmp qword [batch],1
+    jne .dep
+    test ebx,ebx
+    jz .dep
+    mov eax,edi
+    call g8_is_gemv
+    jne .dep
+    mov eax,[g8_prev_kid]
+    call g8_is_gemv
+    jne .dep
+    lea ecx,[rbx-1]
+    shl ecx,8
+    mov rax,[g8_karg_host+rcx+0x10]  ; previous y
+    cmp rax,[args+0x08]
+    je .dep
+    cmp rax,[args+0x10]
+    je .dep
+    mov rax,[g8_karg_host+rcx+0x08]  ; previous x
+    cmp rax,[args+0x10]
+    je .dep
+    imul ecx,ebx,G8_OP_DW*4
+    mov dword [g8_ib_host+rcx-G8_OP_DW*4+39*4],0xC0071000 ; PACKET3(NOP, 7)
+.dep:
+    mov [g8_prev_kid],edi
     ; kernarg slot
     mov r14d,ebx
     shl r14,8
@@ -307,6 +767,12 @@ launch_ex:
     add rcx,r14
     mov r8d,[r13+4]
     mov r9d,[r13+8]
+    mov eax,[g8_lds_ovr]
+    test eax,eax
+    jz .lds_tab
+    mov r9d,eax                     ; LDS sized by the launch
+    mov dword [g8_lds_ovr],0
+.lds_tab:
     push rdi
     call gpu_fill_launch
     pop rdi
@@ -348,12 +814,35 @@ launch_ex:
     dec ebx
     jmp .skip
 .named:
+%ifdef G8_STUB_SCAN
+    ; list every unported kernel the graph uses, once, and skip it
+    mov eax,edi
+    sub eax,sass_end
+    cmp eax,G8_SCAN_MAX
+    jae .scan_print
+    bts dword [g8_scan_seen],eax
+    jc .scan_skip
+.scan_print:
+    lea rdi,[g8_scan_msg]
+    call sys_write_str
+    mov rdi,r12
+    call sys_write_str
+    lea rdi,[g8_nl]
+    call sys_write_str
+.scan_skip:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+%else
     lea rdi,[g8_bad_kernel]
     call sys_write_str
     mov rdi,r12
     call sys_write_str
     lea rdi,[g8_nl]
     jmp fatal
+%endif
 
 ; One k_gemm_q8_g8 dispatch for the 1w kargs in [args], T at [args+0xf8]
 g8_gemm:
@@ -365,6 +854,34 @@ g8_gemm:
     shr esi,6
     mov edi,k_gemm_q8_g8
     jmp launch_ex
+
+; ZF = 1 if kernel EAX may run beside a neighbouring GEMV (launch_ex)
+g8_is_gemv:
+    cmp eax,k_gemv_q8_1w
+    je .y
+    cmp eax,k_gemv_q8_sk
+    je .y
+    cmp eax,k_gemv_q8_r2k8
+    je .y
+    cmp eax,k_gemv_q4k_1w
+    je .y
+    cmp eax,k_gemv_q4k_s
+    je .y
+    cmp eax,k_gemv_q5k_s
+    je .y
+    cmp eax,k_gemv_q5k_1w
+    je .y
+    cmp eax,k_gemv_q6k_1w
+    je .y
+    cmp eax,k_gemv_f32_4w
+    je .y
+    cmp eax,k_gemv_q8_swiglu_1w
+    je .y
+    cmp eax,k_moe_expert_down_accum_iq2s
+    je .y
+    cmp eax,k_moe_expert_down_accum_iq4xs
+.y:
+    ret
 
 gpu_fill_launch:
     mov rax,[bm_env_ptr]
@@ -388,17 +905,90 @@ g8_upload:
 
 ; Submit the IB of pool RDI with ESI ops and wait.
 g8_run:
+    mov [g8_run_ops],esi
+%ifdef G8_TRACE
+    push rdi
+    push rsi
+    lea rdi,[g8_t_run]
+    mov esi,[g8_cur_dev]
+    call g8_trace
+    lea rdi,[g8_t_ops]
+    mov esi,[g8_run_ops]
+    call g8_trace
+    pop rsi
+    pop rdi
+%endif
+    mov [g8_run_pool],rdi
+%ifdef G8_PEROP
+    ; determinism check: one op per submit, each waited on
+    push rbx
+    push r12
+    lea r12,[rdi+G8_IB_OFF]
+    mov ebx,esi
+    mov eax,1
+    test ebx,ebx
+    jz .perop_out
+.perop:
+    mov rdi,r12
+    mov esi,G8_OP_DW
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT]
+    test eax,eax
+    jz .perop_out
+    add r12,G8_OP_DW*4
+    dec ebx
+    jnz .perop
+    mov eax,1
+.perop_out:
+    pop r12
+    pop rbx
+%else
     mov rax,rdi
     lea rdi,[rax+G8_IB_OFF]
     imul esi,esi,G8_OP_DW
     mov rax,[bm_env_ptr]
     call [rax+ENV_GPU_SUBMIT]
+%endif
+%ifdef G8_TRACE
+    push rax
+    lea rdi,[g8_t_back]
+    xor esi,esi
+    call g8_trace
+    pop rax
+%endif
     test eax,eax
     jz .tmo
     inc qword [sequence]
     ret
 .tmo:
     lea rdi,[g8_bad_submit]
+    call sys_write_str
+    lea rdi,[g8_m_card]
+    call sys_write_str
+    mov edi,[g8_cur_dev]
+    call sys_print_u64
+    lea rdi,[g8_m_ops]
+    call sys_write_str
+    mov edi,[g8_run_ops]
+    call sys_print_u64
+    lea rdi,[g8_m_pos]
+    call sys_write_str
+    mov rdi,[position]
+    call sys_print_u64
+    lea rdi,[g8_m_batch]
+    call sys_write_str
+    mov rdi,[batch]
+    call sys_print_u64
+    lea rdi,[g8_m_pool]
+    call sys_write_str
+    mov rax,[g8_run_pool]
+    xor edi,edi
+    cmp rax,[qmd_pool]
+    je .pool_kind
+    inc edi
+.pool_kind:
+    call sys_print_u64
+    lea rdi,[g8_nl]
     jmp fatal
 
 ; Submit the dynamic graph built in the host buffers into [qmd_pool].
@@ -425,6 +1015,8 @@ flush_graph:
 
 ; Upload the persistent decode graph (dec_fwd_cnt forward ops, then the head).
 bake_decode_pool:
+    mov eax,[g8_cur_dev]
+    mov [g8_last_dev],eax
     mov rax,[pending]
     mov [dec_tot_cnt],rax
     lea rdi,[g8_dec_kidx]
@@ -441,6 +1033,7 @@ bake_decode_pool:
 ; EDI = 1: forward + head + argmax, 0: forward only.
 run_decode_pool:
     push r12
+    push rbx
     mov r12d,edi
     cmp qword [position],1024
     setae al
@@ -448,6 +1041,36 @@ run_decode_pool:
     je .ready
     call build_decode_graph
 .ready:
+    ; one segment per card (host_multi_gfx803.asm), the last one with the head
+    xor ebx,ebx
+.seg:
+    cmp ebx,[g8_nseg]
+    jae .last
+    mov edi,[g8_seg_dev+rbx*4]
+    call .enter
+    mov rdi,[dec_pool]
+    mov esi,[g8_seg_cnt+rbx*4]
+    call g8_run
+    inc ebx
+    jmp .seg
+.last:
+    mov edi,[g8_last_dev]
+    call .enter
+%ifdef G8_LMSPLIT
+    ; the LM head on both cards (host_multi_gfx803.asm)
+    test r12d,r12d
+    jz .whole
+    cmp dword [g8_hd_end],0
+    je .whole
+    mov rdi,[dec_pool]
+    mov esi,[g8_hd_pre]
+    call g8_run
+    call g8_head_split
+    pop rbx
+    pop r12
+    ret
+.whole:
+%endif
     mov esi,[dec_fwd_cnt]
     test r12d,r12d
     jz .go
@@ -455,8 +1078,21 @@ run_decode_pool:
 .go:
     mov rdi,[dec_pool]
     call g8_run
+%ifdef G8_PROBE
+    test r12d,r12d
+    jz .np
+    call g8_probe_head
+.np:
+%endif
+    pop rbx
     pop r12
     ret
+; first segment: the token starts on its card; later ones: the hidden state
+; follows
+.enter:
+    test ebx,ebx
+    jnz g8_hop
+    jmp g8_dev_switch
 
 ; ----------------------------------------------------------------------------
 ; Profiling, timed with the ACPI PM timer (3.579545 MHz). Each op is submitted
@@ -495,7 +1131,7 @@ g8_prof_begin:
     push r15
     lea rdi,[g8_p_ticks]
     xor eax,eax
-    mov ecx,128
+    mov ecx,192                     ; ticks, counts, longest op
     rep stosq
     mov r15d,0xffffff
     mov ebx,32
@@ -547,8 +1183,34 @@ g8_prof_ops:
     xor eax,eax
 .pos:
     mov ecx,[r15+rbx*4]
+%ifdef G8_SHAPES
+    cmp rax,18                      ; ops over ~5 us: ' ops=' kernel ' us=' us
+    jb .short
+    push rax
+    push rcx
+    push rax
+    lea rdi,[g8_p_ops]
+    call sys_write_str
+    mov edi,[rsp+8]
+    call sys_print_u64
+    lea rdi,[g8_p_us]
+    call sys_write_str
+    pop rdi
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    pop rcx
+    pop rax
+.short:
+%endif
     add [g8_p_ticks+rcx*8],rax
     inc qword [g8_p_cnt+rcx*8]
+    cmp rax,[g8_p_max+rcx*8]
+    jbe .not_max
+    mov [g8_p_max+rcx*8],rax
+.not_max:
     inc ebx
     jmp .op
 .done:
@@ -583,6 +1245,12 @@ g8_prof_report:
     call sys_write_str
     mov rdi,[g8_p_ticks+rbx*8]
     add r15,rdi
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_p_maxs]
+    call sys_write_str
+    mov rdi,[g8_p_max+rbx*8]
     call g8_ticks_us
     mov rdi,rax
     call sys_print_u64
@@ -658,6 +1326,70 @@ g8_profile:
     pop r13
     ret
 
+%ifdef G8_PROF_AUTO
+; Several cards: time each earlier segment of the decode graph whole on its
+; card, then g8_profile (op by op) on the last card's segment (+ head).
+g8_profile_auto:
+    push rbx
+    push r12
+    push r13
+    push r14
+    lea rdi,[g8_pa_hdr]
+    call sys_write_str
+    xor ebx,ebx
+.seg:
+    cmp ebx,[g8_nseg]
+    jae .last
+    mov edi,[g8_seg_dev+rbx*4]
+    call g8_dev_switch
+    call g8_pm_now
+    mov r14d,eax
+    mov rdi,[dec_pool]
+    add rdi,G8_IB_OFF
+    mov esi,[g8_seg_cnt+rbx*4]
+    imul esi,esi,G8_OP_DW
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_GPU_SUBMIT]
+    G8_PM_SINCE
+    mov r13d,eax
+    lea rdi,[g8_pa_seg]
+    call sys_write_str
+    mov edi,ebx
+    call sys_print_u64
+    lea rdi,[g8_m_card]
+    call sys_write_str
+    mov edi,[g8_seg_dev+rbx*4]
+    call sys_print_u64
+    lea rdi,[g8_m_ops]
+    call sys_write_str
+    mov edi,[g8_seg_cnt+rbx*4]
+    call sys_print_u64
+    lea rdi,[g8_p_us]
+    call sys_write_str
+    mov edi,r13d
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+    inc ebx
+    jmp .seg
+.last:
+    mov edi,[g8_last_dev]
+    call g8_dev_switch
+    lea rdi,[g8_pa_last]
+    call sys_write_str
+    call g8_profile
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+g8_pa_hdr: db 10,'gfx803 auto profile, decode graph per card segment',10,0
+g8_pa_seg: db 'segment ',0
+g8_pa_last: db 'last segment (last card, + head), op by op:',0
+%endif
+
 ; /profb: one prefill chunk of [g8_profb_t] tokens, op by op
 g8_profile_batch:
     cmp byte [dec_ready],0
@@ -688,3 +1420,5 @@ g8_profile_batch:
 .full:
     lea rdi,[g8_p_full]
     jmp sys_write_str
+
+%include "host_multi_gfx803.asm"

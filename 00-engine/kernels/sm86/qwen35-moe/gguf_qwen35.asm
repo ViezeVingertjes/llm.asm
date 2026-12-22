@@ -37,7 +37,7 @@ align 4
 ; Each pair describes elements and bytes per GGML block (types 0..30).
 packing: dw 1,4, 1,2, 32,18, 32,20, 0,0, 0,0, 32,22, 32,24, 32,34, 32,36
          dw 256,84, 256,110, 256,144, 256,176, 256,210
-         dw 0,0, 0,0, 0,0, 0,0, 0,0, 32,18, 0,0, 0,0, 256,136
+         dw 0,0, 0,0, 0,0, 256,98, 0,0, 32,18, 256,110, 256,82, 256,136
          dw 0,0, 0,0, 0,0, 0,0, 0,0, 0,0, 1,2
 key_alignment: db 'general.alignment',0
 key_arch: db 'general.architecture',0

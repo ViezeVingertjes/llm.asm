@@ -18,7 +18,11 @@ default rel
 ; sized). The SM86 prefill kernels give run-to-run different (wrong) results when
 ; one forward call holds more than 128 rows, which corrupted the KV cache for
 ; long inputs such as the ~1K-token system prompt after /clear.
+%ifdef GPU_GFX803
+%define BM_PREFILL_STEP CHUNK   ; gfx803: forward splits it (G8_Q4_BATCH), pipelined
+%else
 %define BM_PREFILL_STEP 128
+%endif
 %define BAREMETAL_BRIDGE 1
 %include "p20_flags.inc"
 %include "nvrm_consts.inc"
@@ -33,6 +37,13 @@ DECLARE_TYPES k_gemv
 DECLARE_TYPES k_embed
 DECLARE_TYPES k_moe_expert_gate_up_swiglu
 DECLARE_TYPES k_moe_expert_down_accum
+%ifdef GPU_GFX803
+; Qwen4 UD-IQ2_S: the i-quants (types 18, 20, 21, 22 of TABLE in host_graph.asm)
+extern k_gemv_iq3xxs,k_gemv_iq4nl,k_gemv_iq3s,k_gemv_iq2s
+extern k_embed_iq3xxs,k_embed_iq4nl,k_embed_iq3s,k_embed_iq2s
+extern k_moe_expert_gate_up_swiglu_iq3xxs,k_moe_expert_gate_up_swiglu_iq4nl,k_moe_expert_gate_up_swiglu_iq3s,k_moe_expert_gate_up_swiglu_iq2s
+extern k_moe_expert_down_accum_iq3xxs,k_moe_expert_down_accum_iq4nl,k_moe_expert_down_accum_iq3s,k_moe_expert_down_accum_iq2s
+%endif
 extern k_argmax_tiles,k_argmax_token,k_l2_128,k_norm,k_add,k_swiglu,k_attn_gate,k_shared_gate,k_conv4,k_delta128
 extern k_moe_router_topk_sm86,k_rope,k_attn128,k_attn256
 extern k_embed_q8_fast,k_gemv_q8_1w,k_gemv_q8_4w,k_gemv_q8_swiglu_1w,k_gemv_q8_swiglu_4w
@@ -55,12 +66,15 @@ extern k_attn_gate_256_stripes,k_attn_merge_stripes
 extern k_moe_bucket_512,k_moe_grouped_q4k_hmma,k_moe_grouped_q5k_gu_hmma,k_moe_grouped_iq4xs_hmma,k_moe_grouped_q5k_hmma,k_moe_grouped_q4k_down_hmma,k_moe_scatter_add
 extern k_moe_bucket_p1_cnt,k_moe_bucket_p2_scan,k_moe_bucket_p3_scatter
 extern k_delta_gates_precompute,k_delta128_prefill,k_attn_gate_256_prefill
-extern k_hc_broadcast,k_hc_norm4,k_hc_down_silu,k_hc_gate_mean,k_hc_write
+extern k_hc_broadcast,k_hc_norm4,k_hc_down_silu,k_hc_gate_mean,k_hc_write,k_hc_write_norm4,k_gemv_q8_r2k8
 extern k_ple_gate_bcast,k_ple_conv_add,k_moe_gate_up_swiglu_iq4xs,k_mtp_eh_combine,k_rmsnorm_sigmoid_heads
-extern k_gemv_q5k_1w,k_mtp_pack_eh,k_vram_copy_128
+extern k_gemv_q5k_1w,k_gemv_q4k_s,k_gemv_q5k_s,k_mtp_pack_eh,k_vram_copy_128
 extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gemv_q6k_b2
 %ifndef NO_DELTA_WY
 extern k_delta_gates_log_precompute,k_delta_chunk_prep,k_delta_chunk_state
+%endif
+%ifdef GPU_GFX803
+extern k_gemv_q8_sk,k_gemv_q4k_bt,k_gemv_q5k_bt,k_gemv_q6k_bt
 %endif
 
 ; Bare-metal environment table passed by BOOTX64.EFI in RDI
@@ -94,7 +108,11 @@ extern k_delta_gates_log_precompute,k_delta_chunk_prep,k_delta_chunk_state
 %define ENV_OS_RUN          216
 %define ENV_PLE_BASE        224
 %define ENV_PLE_SIZE        232
-%define ENV_FATAL           240
+; 240.. gfx803 (Polaris) only: ENV_GPU_SELECT 240, ENV_GPU_COUNT 248 and
+; ENV_VRAM_FREE_DEV 272, ENV_PLE_READ 280 are in kernels/gfx803/host_multi_gfx803.asm
+%define ENV_DISK_READ       256     ; (buf, file offset, bytes) -> data in buf; 0: GGUF in RAM
+%define ENV_DISK_BUF        264     ; 16 MiB + 8 KiB host buffer for ENV_DISK_READ
+%define ENV_FATAL           376
 
 ; Shared HUD metrics struct offsets (matches ui/tui_hud.inc)
 %define HM_CTX_POS          0
@@ -211,6 +229,10 @@ bm_qwen35_entry:
     call graph_init
     call bm_extract_gguf_meta
 
+%ifdef GPU_GFX803
+    call g8_ctx_size                    ; per card: its weights and its KV
+    jmp .ctx_sized
+%endif
     ; Auto-size max_seq (64K -> 32K -> 16K -> 8K -> 4K -> 2K) to exact free VRAM!
     mov rax,[bm_env_ptr]
     mov rbx,[rax+ENV_VRAM_FREE]
@@ -257,6 +279,7 @@ bm_qwen35_entry:
     imul rax,rcx
     shl rax,1                           ; FP16 KV bytes per K or V buffer
     mov [kv_bytes],rax
+.ctx_sized:
 
     call tokenizer_init
     ; Optional non-fatal lookup of native <tool_response> / </tool_response> special IDs
@@ -306,6 +329,15 @@ bm_qwen35_entry:
     setnz dl
     mov [rbx+HM_IS_35B],edx
     mov rax,[data_bytes]
+%ifdef GPU_GFX803
+    xor eax,eax                     ; what the cards hold, not the whole file
+    xor ecx,ecx                     ; (PLE table, MTP stay off the cards)
+.wts_dev:
+    add rax,[g8_w_bytes+rcx*8]
+    inc ecx
+    cmp ecx,[g8_ndev]
+    jb .wts_dev
+%endif
     shr rax,20
     mov [rbx+HM_WTS_MB],rax
     mov [bm_wts_mb],rax
@@ -598,6 +630,20 @@ bm_llm_prefill:
     pop rbx
     ret
 
+; eax = a token id from the head: one outside the vocabulary (NaN logits,
+; bad weights) stops the engine instead of reaching the detokenizer
+bm_tok_check:
+    mov ecx,eax
+    cmp rcx,[vocab]
+    jae .bad
+    ret
+.bad:
+    lea rdi,[bm_m_badtok]
+    jmp fatal
+section .data
+bm_m_badtok: db 'engine: the head chose a token outside the vocabulary (NaN logits?)',10,0
+section .text
+
 ; eax=tok_id bm_llm_greedy_head(void)
 bm_llm_greedy_head:
     push rbx
@@ -616,6 +662,16 @@ bm_llm_greedy_head:
 .greedy:
     call greedy_head
 .out:
+    call bm_tok_check
+%ifdef G8_TRACE
+    push rax
+    push rax
+    lea rdi,[g8_t_tok]
+    mov esi,eax
+    call g8_trace
+    pop rax
+    pop rax
+%endif
     pop r15
     pop r14
     pop r13
@@ -625,6 +681,19 @@ bm_llm_greedy_head:
     ret
 
 ; eax=tok_id bm_llm_decode_step(edi=tok_id)
+%ifdef G8_PROF_AUTO
+section .data
+g8_pa_n: dd 0
+g8_ple_t0: dd 0
+g8_step_t0: dd 0
+g8_ple_ticks: dq 0
+g8_ple_nm: dd 0
+g8_ple_nc: dd 0
+g8_m_nc: db ' multi ok/calls=',0
+g8_m_step: db 10,'decode step us=',0
+g8_m_ple: db ' PLE disk us=',0
+section .text
+%endif
 bm_llm_decode_step:
     push rbx
     push rbp
@@ -637,12 +706,68 @@ bm_llm_decode_step:
     mov edx,1
     call bm_hist_put
     mov edi,[bm_last_tok]
+%ifdef G8_PROF_AUTO
+    mov qword [g8_ple_ticks],0
+    push rdi
+    call g8_pm_now
+    mov [g8_step_t0],eax
+    pop rdi
+%endif
     call decode_step_and_head
     test dword [temperature],0x7fffffff
     jz .picked
     call sample_logits                  ; decode_step_and_head left the logits in [logits]
     call bm_json_advance
 .picked:
+    call bm_tok_check
+%ifdef G8_DET
+    call g8_det_hash
+%endif
+%ifdef G8_PROF_AUTO
+    push rax
+    push rax
+    call g8_pm_now
+    sub eax,[g8_step_t0]
+    and eax,0xffffff
+    mov ebx,eax
+    cmp dword [g8_pa_n],4
+    jb .no_st
+    cmp dword [g8_pa_n],7
+    jae .no_st
+    lea rdi,[g8_m_step]
+    call sys_write_str
+    mov edi,ebx
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_m_ple]
+    call sys_write_str
+    mov rdi,[g8_ple_ticks]
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_m_nc]
+    call sys_write_str
+    mov edi,[g8_ple_nm]
+    call sys_print_u64
+    mov edi,[g8_ple_nc]
+    call sys_print_u64
+.no_st:
+    pop rax
+    pop rax
+    inc dword [g8_pa_n]
+    cmp dword [g8_pa_n],10          ; once, at the 10th decoded token
+    jne .no_prof
+    push rax
+    push rax
+    call g8_profile_auto
+%ifdef G8_PROFB_AUTO
+    call g8_profile_batch           ; then one prefill chunk (the state is lost)
+%endif
+    pop rax
+    pop rax
+.no_prof:
+%endif
     push rax
     mov rcx,[bm_env_ptr]
     mov rcx,[rcx+ENV_HUD_METRICS]
@@ -656,6 +781,54 @@ bm_llm_decode_step:
     pop rbp
     pop rbx
     ret
+
+%ifdef G8_DET
+; Determinism check: print " <token>:<FNV-1a of the logits>" per decoded
+; token (eax = token, kept). Two runs of the same prompt from /clear, or the
+; baked graph against G8_PEROP (one op per submit), must print the same.
+section .data
+g8_det_sp: db ' ',0
+g8_det_col: db ':',0
+section .text
+g8_det_hash:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rax
+    mov rdi,[stage]
+    mov rsi,[logits]
+    mov rdx,[vocab]
+    shl rdx,2
+    call gpu_dma_copy
+    mov rsi,[stage]
+    mov rcx,[vocab]
+    shl rcx,2
+    mov ebx,0x811c9dc5
+.h: movzx eax,byte [rsi]
+    xor ebx,eax
+    imul ebx,ebx,0x01000193
+    inc rsi
+    dec rcx
+    jnz .h
+    lea rdi,[g8_det_sp]
+    call sys_write_str
+    pop rdi
+    call sys_print_u64
+    lea rdi,[g8_det_col]
+    call sys_write_str
+    mov edi,ebx
+    call sys_print_u64
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+%endif
 
 ; void bm_llm_commit_last(edi=tok_id)
 bm_llm_commit_last:
@@ -897,6 +1070,20 @@ bm_prefill_ids:
     add [bm_chunk_in],rax
     jmp .lp
 .done:
+%ifdef G8_PF_LOG                        ; ' ops=' prompt tokens ' us=' prefill time
+    lea rdi,[g8_p_ops]
+    call sys_write_str
+    mov rdi,[bm_pf_tok]
+    call sys_print_u64
+    lea rdi,[g8_p_us]
+    call sys_write_str
+    mov rdi,[bm_pf_ticks]
+    call g8_ticks_us
+    mov rdi,rax
+    call sys_print_u64
+    lea rdi,[g8_nl]
+    call sys_write_str
+%endif
     ret
 
 ; ============================================================================
@@ -1004,6 +1191,37 @@ sys_write_all:
     pop r12
     pop rbx
     ret
+
+%if %isdef(G8_TRACE) || %isdef(G8_PLE_CHECK)
+; g8_trace: print the string at rdi, then rsi as a decimal number; keeps
+; every register and the flags (progress trace for hangs, -DG8_TRACE)
+g8_trace:
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rsi
+    call sys_write_str
+    pop rdi
+    call sys_print_u64
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    ret
+%endif
 
 sys_write_str:
     push rdi

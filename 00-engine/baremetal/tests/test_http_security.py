@@ -111,7 +111,7 @@ class HttpSecurity(unittest.TestCase):
                 self.exchange(request(CHAT, HOST, AUTH, b"Content-Length: " + length), 413)
         # With a fixed-width field, changing the value preserves the header size.
         head = request(CHAT, HOST, AUTH, CT, b"Content-Length: 00000")
-        room = 24576 - len(head)
+        room = 98304 - len(head)
         for delta, status in ((-1, 200), (0, 200), (1, 413)):
             n = room + delta
             wire = head.replace(b"00000", str(n).encode())
@@ -379,13 +379,13 @@ class HttpSecurity(unittest.TestCase):
             (1, "thanks")])
 
     def test_tool_text_that_does_not_fit_is_refused(self):
-        user = {"role": "user", "content": "x" * 9000}
-        big = [{"type": "function", "function": {"name": "f", "description": "d" * 9000}}]
+        user = {"role": "user", "content": "x" * 36000}
+        big = [{"type": "function", "function": {"name": "f", "description": "d" * 36000}}]
         for payload in ({"messages": [user], "tools": big},
                         {"messages": [user, {"role": "assistant", "tool_calls": [
-                            {"function": {"name": "f", "arguments": "a" * 9000}}]}]},
-                        {"messages": [{"role": "user", "content": "x" * 16368}]},
-                        {"messages": [{"role": "user", "content": [{"type": "text", "text": "x" * 16368}]}]}):
+                            {"function": {"name": "f", "arguments": "a" * 36000}}]}]},
+                        {"messages": [{"role": "user", "content": "x" * 65520}]},
+                        {"messages": [{"role": "user", "content": [{"type": "text", "text": "x" * 65520}]}]}):
             reply = self.post(payload, 400, "x-msgs")
             self.assertIn("do not fit", json.loads(reply)["error"]["message"])
 

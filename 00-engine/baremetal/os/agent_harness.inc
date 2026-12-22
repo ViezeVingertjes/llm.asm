@@ -10,7 +10,7 @@
 
 %define AGENT_MAX_TOOL_STEPS    10
 %define AGENT_CTX_TAIL          2       ; a cut-off reply still adds its last token and </think>
-%define AGENT_TOK_CAP           16384   ; 16384 * 4 = 64 KiB token buffer
+%define AGENT_TOK_CAP           65536   ; 65536 * 4 = 256 KiB token buffer (a 64 KiB prompt)
 %define AGENT_TC_BUF_CAP        32768   ; 32 KiB raw <tool_call> payload
 %define AGENT_RESP_CAP          16384   ; 16 KiB tool JSON response
 %define AGENT_CODE_CAP          16384   ; 16 KiB decoded code/html argument
@@ -979,6 +979,10 @@ agent_exec_tool:
     call http_buf_u64
     lea rsi,[k_io_vu]
     call http_buf_puts
+%ifdef GPU_TARGET_POLARIS
+    mov r12d,[pol_vram_total_mib]       ; every card (pol_telemetry_all)
+    mov r13d,[pol_vram_used_mib]
+%else
     mov r12,[m1_usable_fb]
     shr r12,20
     mov rax,[m2_vram_limit]
@@ -989,6 +993,7 @@ agent_exec_tool:
     jns .io_vuok
     xor r13d,r13d
 .io_vuok:
+%endif
     mov rax,r13
     call http_buf_u64
     lea rsi,[k_io_vt]
