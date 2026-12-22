@@ -359,7 +359,11 @@ entry:
 %ifndef QWEN35_ENGINE
     call net_stack_init
 %endif
+%ifdef GPU_SIM
+    call sim_probe
+%else
     call gpu_probe
+%endif
     cmp byte [net_up],0
     jne .enter_shell
     call net_stack_init
@@ -637,6 +641,9 @@ check_model:
 %include "os/wm_split.inc"
 %include "os/agent_harness.inc"
 %include "drivers/nvidia_ga10x/ga10x_qwen35.inc"
+%ifdef GPU_SIM
+%include "tests/sim_gpu.inc"
+%endif
 %else
 %include "drivers/nvidia_ga10x/ga10x_m3.inc"
 %endif
@@ -652,11 +659,15 @@ data_page:
 align 8,db 0
 manifest:
 %ifndef GPU_TARGET_POLARIS
+%ifndef GPU_SIM
 %include "build/manifest.inc"
+%endif
 %endif
 %include "data.inc"
 %ifndef GPU_TARGET_POLARIS
+%ifndef GPU_SIM
 %include "build/ga102_blobs.inc"
+%endif
 %endif
 align 512, db 0
 data_end:

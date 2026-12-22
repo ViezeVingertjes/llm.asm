@@ -1,0 +1,116 @@
+; ============================================================================
+; sim_gpu.inc - A stand-in GPU for running the real Qwen engine in QEMU
+;
+; Never part of a hardware image: only built with -DGPU_SIM (make engine-test).
+; It replaces the GPU bring-up and the five functions through which the engine
+; reaches the GPU (bm_env). GPU memory is RAM, a copy is a copy, and waiting for
+; a launch completes it after SIM_LAUNCH_MS. Everything else is the code of the
+; NVIDIA image: boot, model load, tokenizer, graph building, chat, HTTP.
+;
+; No shader runs, so all logits are zero and the generated tokens mean nothing.
+; ============================================================================
+
+%define SIM_LAUNCH_MS 2
+%define SIM_VRAM_PAGES 0x20000          ; 512 MiB
+
+; Before ExitBootServices
+sim_reserve:
+    xor edi,edi                         ; AllocateAnyPages
+    mov esi,2                           ; EfiLoaderData
+    mov edx,SIM_VRAM_PAGES
+    lea rcx,[m2_vram_cur]
+    boot_call 40
+    checked
+    mov rax,[m2_vram_cur]
+    add rax,SIM_VRAM_PAGES*4096
+    mov [m2_vram_limit],rax
+    ret
+
+; In place of gpu_probe
+sim_probe:
+    say k_sim_gpu
+    jmp ga102_run_qwen35
+
+; rbx = bm_env: replace the functions that touch the GPU
+sim_env:
+    lea rax,[sim_alloc]
+    mov [rbx+16],rax
+    lea rax,[sim_copy]
+    mov [rbx+24],rax
+    lea rax,[sim_submit]
+    mov [rbx+32],rax
+    lea rax,[sim_wait]
+    mov [rbx+40],rax
+    ret
+
+; rdi = bytes, esi = flags (2: CPU-visible) -> rax = zeroed memory, or 0
+sim_alloc:
+    lea r8,[m2_vram_cur]
+    mov rdx,[m2_vram_limit]
+    test esi,2
+    jz .pool
+    lea r8,[bm_sys_cur]
+    mov rdx,[bm_sys_end]
+.pool:
+    lea rcx,[rdi+4095]
+    and rcx,-4096
+    mov rdi,[r8]
+    lea rax,[rdi+rcx]
+    cmp rax,rdx
+    ja .oom
+    mov [r8],rax
+    mov rdx,rdi
+    xor eax,eax
+    rep stosb
+    mov rax,rdx
+    ret
+.oom:
+    xor eax,eax
+    ret
+
+; rdi = destination, rsi = source, rdx = bytes
+sim_copy:
+    mov rcx,rdx
+    rep movsb
+    mov eax,1
+    ret
+
+sim_submit:
+    ret
+
+; rdi = semaphore, rsi = value the launch would write
+sim_wait:
+    call net_now_ms
+    lea r8,[rax+SIM_LAUNCH_MS]
+.busy:
+    pause
+    call net_now_ms
+    cmp rax,r8
+    jb .busy
+    mov [rdi],rsi
+    mov eax,1
+    ret
+
+k_sim_gpu: db `GPU: SIMULATED, no shader runs, output is meaningless\r\n`,0
+
+; What build/ga102_blobs.inc defines, so that the NVIDIA bring-up assembles
+; without NVIDIA's firmware. It is never called.
+ga102_booter_load_img:
+ga102_booter_load_sigs:
+ga102_gsp_rm_boot_img:
+BOOTER_LOAD_CODE_OFF equ 0
+BOOTER_LOAD_DATA_OFF equ 0
+BOOTER_LOAD_DMEM_SIZE equ 0
+BOOTER_LOAD_ENG_MASK equ 0
+BOOTER_LOAD_IMEM_SIZE equ 0
+BOOTER_LOAD_NUM_SIGS equ 0
+BOOTER_LOAD_PATCH_LOC equ 0
+BOOTER_LOAD_SIG_DMEM equ 0
+BOOTER_LOAD_SIG_SIZE equ 0
+BOOTER_LOAD_SIZE equ 0
+BOOTER_LOAD_UCODE_ID equ 0
+GSPRM_BOOT_APP_VER equ 0
+GSPRM_BOOT_CODE_OFF equ 0
+GSPRM_BOOT_DATA_OFF equ 0
+GSPRM_BOOT_MANIFEST_OFF equ 0
+GSPRM_BOOT_SIZE equ 0

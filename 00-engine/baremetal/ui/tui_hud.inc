@@ -811,10 +811,17 @@ tui_probe_hw_info:
     lea rdi,[hud_tps_hist]
     mov ecx,32
     rep stosb
-    call tui_query_pstate
-    call tui_query_temp
+    call tui_query_hw
     pop rcx
     pop rbx
+    ret
+
+tui_query_hw:
+    cmp qword [gpu_bar0],0              ; no GPU to ask
+    je .ret
+    call tui_query_pstate
+    jmp tui_query_temp
+.ret:
     ret
 
 tui_query_temp:
@@ -1828,8 +1835,7 @@ tui_hud_refresh:
     call tui_push_gpu_sample
     test ebx,1
     jz .no_ps
-    call tui_query_pstate
-    call tui_query_temp
+    call tui_query_hw
 .no_ps:
     test ebx,2
     jz .no_tps

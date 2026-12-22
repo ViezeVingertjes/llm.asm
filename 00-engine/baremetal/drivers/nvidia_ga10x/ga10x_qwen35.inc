@@ -154,6 +154,9 @@ q35_pick_model:
     jmp puts
 
 load_qwen35_payloads:
+%ifdef GPU_SIM
+    call sim_reserve
+%else
     ; 1. Load GSP.DAT (manifest entry #1) into payloads[1] using existing load_file
     lea r12,[manifest]
     ; Skip entry #0 (MODEL.DAT)
@@ -166,6 +169,7 @@ load_qwen35_payloads:
     and r12,-8
     lea r13,[payloads+16]
     call load_file
+%endif
 
     ; Close FAT volume handle
     mov rdi,[volume]
@@ -782,6 +786,9 @@ ga102_run_qwen35:
     mov [rbx+32],rax
     lea rax,[m2_wait_u64]
     mov [rbx+40],rax
+%ifdef GPU_SIM
+    call sim_env
+%endif
     lea rax,[m2_fill_qmd_base]
     mov [rbx+48],rax
     lea rax,[emit]
