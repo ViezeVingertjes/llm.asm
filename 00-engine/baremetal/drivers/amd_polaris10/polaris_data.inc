@@ -211,6 +211,7 @@ k_pol_m3b_pack: db `M3b test pack missing or bad`,0
 k_pol_m3b_pass: db `*** M3b PASS: gfx803 Qwen3.5 decode kernels match the Python reference ***`,0
 k_pol_q35_path: dw __utf16__('\EFI\llmasm\QWEN35.GGUF'),0
 k_pol_q35_loading: db 'Loading \EFI\llmasm\QWEN35.GGUF: ',0
+k_pol_q35_ple: db 'The packed model has a PLE shard: not supported here, use the disk map',13,10,0
 k_pol_q35_missing: db 'No \EFI\llmasm\QWEN35.GGUF on the boot volume: the qwen35 engine will not start',13,10,0
 k_pol_q35_overlap: db 'GGUF or sysmem pool overlaps the engine arena VA 0x400000-0x2400000: engine skipped',13,10,0
 k_pol_disk_path: dw __utf16__('\EFI\llmasm\QWEN35.MAP'),0

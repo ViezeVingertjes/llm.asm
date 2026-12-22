@@ -39,6 +39,18 @@ pol_q35_load_payloads:
     mov qword [pol_ple_map],0
     call pol_disk_load_map              ; a model too big for RAM: on disk
     jnc .map
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    call pol_q35_load_packed            ; packed onto the raw medium (any size)
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    jnc .loaded
     mov rdi,[volume]
     lea rsi,[file_handle]
     lea rdx,[k_pol_q35_path]
@@ -61,28 +73,15 @@ pol_q35_load_payloads:
     cmp rax,GGUF_MIN_HDR                ; magic, version and the two counts
     jb fail
     say k_pol_q35_loading
-    mov rax,[q35_gguf_size]
-    shr rax,20
-    call print_dec
-    say k_q35_mib
-    mov rdx,[q35_gguf_size]
-    add rdx,4095
-    shr rdx,12
-    xor edi,edi
-    mov esi,2
-    lea rcx,[q35_gguf_pa]
-    boot_call 40
-    checked
-    ; VA 0x400000..0x2400000 becomes the engine arena: the GGUF and the
-    ; sysmem pool are used identity-mapped and must not sit there.
-    mov rdi,[q35_gguf_pa]
-    mov rsi,[q35_gguf_size]
-    call pol_q35_clear_of_arena
+    call pol_q35_gguf_ram
     jc .overlap
     mov rdi,[q35_gguf_pa]
     mov rsi,[q35_gguf_size]
     call pol_q35_read_file
+.loaded:
     mov rax,[q35_gguf_pa]
+    test rax,rax
+    jz .overlap
     cmp dword [rax],0x46554747          ; "GGUF"
     jne fail
     say k_q35_loaded
@@ -96,6 +95,59 @@ pol_q35_load_payloads:
 .overlap:
     mov qword [q35_gguf_pa],0
     say k_pol_q35_overlap
+    ret
+
+; pol_q35_gguf_ram: print [q35_gguf_size] and allocate that much RAM, up to a
+; 64 KiB boundary -> [q35_gguf_pa]; CF set when it is where the engine arena
+; goes (VA 0x400000..0x2400000): the GGUF is used identity-mapped
+pol_q35_gguf_ram:
+    mov rax,[q35_gguf_size]
+    shr rax,20
+    call print_dec
+    say k_q35_mib
+    mov rdx,[q35_gguf_size]
+    add rdx,65535
+    shr rdx,12
+    xor edi,edi
+    mov esi,2
+    lea rcx,[q35_gguf_pa]
+    boot_call 40
+    checked
+    mov rdi,[q35_gguf_pa]
+    mov rsi,[q35_gguf_size]
+    jmp pol_q35_clear_of_arena
+
+; pol_q35_load_packed -> CF clear: the medium has a packed model, now in RAM
+; ([q35_gguf_pa] = 0: there was no room for it). Clobbers rbx, r12-r15.
+pol_q35_load_packed:
+    call q35_find_media
+    test rcx,rcx
+    jz .none
+    mov rax,[rcx]
+    mov [q35_gguf_size],rax
+    mov rax,[rcx+8]
+    mov [q35_gguf_off],rax
+    cmp qword [rcx+16],0
+    jne .ple
+    say k_q35_loading
+    call pol_q35_gguf_ram
+    jc .overlap
+    mov r15,[q35_gguf_pa]
+    mov rbx,[q35_gguf_size]
+    mov rdx,[q35_gguf_off]
+    call q35_stream_region
+    call nl
+    clc
+    ret
+.ple:
+    say k_pol_q35_ple                   ; only the disk map (polaris_disk.inc) serves one
+    jmp halt
+.overlap:
+    mov qword [q35_gguf_pa],0
+    clc
+    ret
+.none:
+    stc
     ret
 
 ; pol_q35_read_file(rdi = destination, rsi = bytes): read [file_handle] in

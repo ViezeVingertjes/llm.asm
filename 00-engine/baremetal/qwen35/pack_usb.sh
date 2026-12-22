@@ -6,7 +6,7 @@ set -euo pipefail
 #   - Partition 2 (104 MiB..end): ASMLGGUF superblock (4 KiB) + GGUF + optional PLE GGUF,
 #     then any further models (--add), each a GGUF + optional PLE GGUF
 #
-# Superblock (little-endian), read by drivers/nvidia_ga10x/ga10x_qwen35.inc:
+# Superblock (little-endian), read by drivers/q35_media.inc:
 #   0    "ASMLGGUF", then the first model: gguf_size, gguf_off, ple_size, ple_off (u64 each)
 #   64   "ASMLMENU", u32 count                       (absent on single-model media made before)
 #   128  count entries of 128 bytes: gguf_size, gguf_off, ple_size, ple_off, name[96] (NUL-terminated)
@@ -16,7 +16,7 @@ set -euo pipefail
 #   sudo dd if=llm-asm-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
 
 usage() {
-    echo "Usage: $0 <model.gguf> <out.img> [BOOTX64_QWEN35.EFI] [GSP.DAT] [ple.gguf]" >&2
+    echo "Usage: $0 <model.gguf> <out.img> [BOOTX64_QWEN35.EFI] [GSP.DAT|none] [ple.gguf]" >&2
     echo "          [--name <menu name>] [--add <model.gguf> <ple.gguf or ''> <menu name>]..." >&2
     exit 1
 }
@@ -60,7 +60,7 @@ if [[ ! -f "$EFI_BIN" ]]; then
     echo "Missing EFI binary: $EFI_BIN" >&2
     exit 1
 fi
-if [[ ! -f "$GSP_BIN" ]]; then
+if [[ "$GSP_BIN" != none && ! -f "$GSP_BIN" ]]; then   # none: AMD needs no firmware file
     echo "Missing GSP firmware: $GSP_BIN" >&2
     exit 1
 fi
@@ -78,7 +78,7 @@ truncate -s "${ESP_SIZE_MIB}M" "$ESP_IMG"
 mkfs.fat -F 32 -n QWEN35EFI "$ESP_IMG" >/dev/null
 mmd -i "$ESP_IMG" ::/EFI ::/EFI/BOOT
 mcopy -i "$ESP_IMG" "$EFI_BIN" ::/EFI/BOOT/BOOTX64.EFI
-mcopy -i "$ESP_IMG" "$GSP_BIN" ::/GSP.DAT
+[[ "$GSP_BIN" == none ]] || mcopy -i "$ESP_IMG" "$GSP_BIN" ::/GSP.DAT
 
 SUPER_OFF=$((104 * 1024 * 1024))
 # Lay the models out back to back, every file on a 4 KiB boundary.

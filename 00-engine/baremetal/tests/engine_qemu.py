@@ -1,6 +1,6 @@
 """Run the real Qwen engine in QEMU on a simulated GPU (tests/sim_gpu.inc).
 
-usage: engine_qemu.py BUILD_DIR GGUF LOG [--scenario NAME] [--tcg]
+usage: engine_qemu.py BUILD_DIR GGUF LOG [--scenario NAME] [--esp-model] [--tcg]
 
 BUILD_DIR holds engine-sim*.EFI, the Qwen image built with -DGPU_SIM, and GGUF is
 a tiny model from mk_synth_qwen35.py. No shader runs: this checks everything
@@ -178,6 +178,8 @@ ap.add_argument("build")
 ap.add_argument("gguf")
 ap.add_argument("log")
 ap.add_argument("--scenario", choices=SCENARIOS)
+ap.add_argument("--esp-model", action="store_true",
+                help="scenario single: no packed model, but a file on the boot volume (Polaris)")
 ap.add_argument("--tcg", action="store_true", help="do not use KVM")
 a = ap.parse_args()
 kvm = not a.tcg and kvm_usable()
@@ -187,9 +189,8 @@ def run(name, disk, work):
     image, cpus, check = SCENARIOS[name]
     guest = boot(name, os.path.join(a.build, f"engine-sim{image}.EFI"), os.path.join(work, name), kvm,
                  cpus=cpus, memory="4G", http=True,
-                 files={"EFI/llmasm/QWEN35.GGUF": a.gguf},      # where the Polaris image looks
-                 devices=[
-                     "-drive", f"if=none,id=model,format=raw,file={disk}", "-device", "virtio-blk-pci,drive=model"])
+                 **({"files": {"EFI/llmasm/QWEN35.GGUF": a.gguf}} if a.esp_model and name == "single" else {"devices": [
+                     "-drive", f"if=none,id=model,format=raw,file={disk}", "-device", "virtio-blk-pci,drive=model"]}))
     try:
         guest.wait_for(b"Online", 60)
         reply_done(guest, guest.log.index(b"Online"))

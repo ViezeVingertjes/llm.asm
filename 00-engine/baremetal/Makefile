@@ -60,6 +60,7 @@ QWEN35_DEPS := $(wildcard ../kernels/gfx803/host_*.asm ../kernels/sm86/qwen35-mo
 # engine-test: gfx803 has no expert kernels, so a dense model
 SIM_GGUF := build/synth-qwen35-dense.gguf
 SIM_BLOBS := $(TARGET_BLOBS)
+SIM_ARGS := --esp-model
 
 # BOOTX64.EFI: the bring-up image (POST, DPM, test pack) without the engine
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(TARGET_BLOBS) build/nasm.flags
@@ -115,7 +116,7 @@ qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_
 		$(QWEN35_DEPS) build/nasm.flags
 	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR) TARGET_DEFINES="$(TARGET_DEFINES)"
 
-QWEN35_EFI_DEPS := loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/nasm.flags
+QWEN35_EFI_DEPS := loader.asm $(wildcard *.inc ui/*.inc drivers/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/nasm.flags
 
 build/BOOTX64_QWEN35.EFI: $(QWEN35_EFI_DEPS) $(TARGET_BLOBS)
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
@@ -125,7 +126,7 @@ qwen35-efi: build/BOOTX64_QWEN35.EFI
 .PHONY: engine-test
 # The Qwen image on a simulated GPU in QEMU: no GPU or model file needed.
 engine-test: $(addprefix build/engine-sim,.EFI -slow.EFI -crash.EFI -hang.EFI) $(SIM_GGUF)
-	python3 tests/engine_qemu.py build $(lastword $^) build/engine-sim.log
+	python3 tests/engine_qemu.py build $(lastword $^) build/engine-sim.log $(SIM_ARGS)
 
 build/synth-qwen35-dense.gguf: tests/mk_synth_qwen35.py
 	python3 $< $@ --dense
@@ -142,7 +143,7 @@ iso: build/BOOTX64_QWEN35.EFI
 
 usb-img: build/BOOTX64_QWEN35.EFI
 	@if [ -z "$(GGUF)" ]; then echo "Usage: make usb-img GGUF=/path/to/model.gguf [PLE_GGUF=/path/to/ple.gguf] [TARGET=nvidia-ga10x] [USB_OUT=out-usb.img]"; exit 1; fi
-	bash qwen35/pack_usb.sh "$(GGUF)" "$(USB_OUT)" build/BOOTX64_QWEN35.EFI build/GSP.DAT "$(PLE_GGUF)"
+	bash qwen35/pack_usb.sh "$(GGUF)" "$(USB_OUT)" build/BOOTX64_QWEN35.EFI $(if $(filter amd-%,$(TARGET)),none,build/GSP.DAT) "$(PLE_GGUF)"
 
 # TARGET_DEFINES selects the target's GSP signature section in radix3.asm; the chip stamp
 # rebuilds these objects when TARGET switches between GA102 and AD102.

@@ -136,6 +136,9 @@ entry:
     boot_call 320
     checked
 %ifdef QWEN35_ENGINE
+%ifndef GOP_MIN_H
+%define GOP_MIN_H 800                   ; -DGOP_MIN_H=1024: try a taller mode in QEMU
+%endif
     ; Split-pane Zero-App OS needs >= 1280x800; real AMI UEFI often boots in
     ; 1024x768 or 800x600. Pick the smallest GOP mode >= 1280x800 with valid FB.
     mov r12,[protocol]                  ; EFI_GRAPHICS_OUTPUT_PROTOCOL*
@@ -174,7 +177,7 @@ entry:
     ja .gop_next
     cmp eax,1280
     jb .gop_next
-    cmp ecx,800
+    cmp ecx,GOP_MIN_H
     jb .gop_next
     imul rax,rcx                        ; area = W * H
     cmp rax,r15
@@ -635,6 +638,7 @@ check_model:
 %ifdef GPU_TARGET_POLARIS
 %include "drivers/amd_polaris10/polaris_m2.inc"
 %ifdef QWEN35_ENGINE
+%include "drivers/q35_media.inc"
 %include "drivers/amd_polaris10/polaris_qwen35.inc"
 %include "drivers/amd_polaris10/polaris_disk.inc"
 %include "ui/tui_hud.inc"
@@ -660,6 +664,7 @@ check_model:
 %include "os/wm_split.inc"
 %include "os/agent_harness.inc"
 %include "os/engine_cpu.inc"
+%include "drivers/q35_media.inc"
 %include "drivers/nvidia_ga10x/ga10x_qwen35.inc"
 %ifdef GPU_SIM
 %include "tests/sim_gpu.inc"
