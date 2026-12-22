@@ -534,6 +534,8 @@ k_os_temp_1:       db ' (sampling; /temp 0 = greedy)',10,0
 k_os_temp_greedy:  db ' (greedy: always the most likely token; may loop)',10,0
 k_os_temp_usage:   db 'Usage: /temp 0..2  (e.g. /temp 0.6; 0 = greedy)',10,0
 k_os_stopped:      db ' [stopped]',0
+k_os_dead:         db 10,'[the engine has stopped: /reboot starts it again]',0
+k_engine_gpu:      db 'GPU does not answer',13,10,0
 k_os_dot:          db '.',0
 align 4
 k_os_f1000:        dd 1000.0

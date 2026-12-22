@@ -62,12 +62,13 @@
 
 ; ----------------------------------------------------------------------------
 ; Thin HAL dispatch wrappers (all SysV ABI, 100% PIC-safe via llm_ops_table)
+; Those that wait for the GPU go through engine_run (os/engine_cpu.inc).
 ; ----------------------------------------------------------------------------
 llm_hal_reset:
     mov rax,[llm_ops_table+LLM_OPS_RESET]
     test rax,rax
     jz .ret
-    jmp rax
+    jmp engine_run
 .ret:
     ret
 
@@ -75,7 +76,7 @@ llm_hal_encode:
     mov rax,[llm_ops_table+LLM_OPS_ENCODE]
     test rax,rax
     jz .zero
-    jmp rax
+    jmp engine_run_here
 .zero:
     xor eax,eax
     ret
@@ -84,7 +85,7 @@ llm_hal_decode_piece:
     mov rax,[llm_ops_table+LLM_OPS_DECODE_PIECE]
     test rax,rax
     jz .zero
-    jmp rax
+    jmp engine_run_here
 .zero:
     xor eax,eax
     xor edx,edx
@@ -94,7 +95,7 @@ llm_hal_prefill:
     mov rax,[llm_ops_table+LLM_OPS_PREFILL]
     test rax,rax
     jz .ret
-    jmp rax
+    jmp engine_run
 .ret:
     ret
 
@@ -126,7 +127,7 @@ llm_hal_greedy_head:
     mov rax,[llm_ops_table+LLM_OPS_GREEDY_HEAD]
     test rax,rax
     jz .zero
-    jmp rax
+    jmp engine_run
 .zero:
     xor eax,eax
     ret
@@ -135,7 +136,7 @@ llm_hal_decode_step:
     mov rax,[llm_ops_table+LLM_OPS_DECODE_STEP]
     test rax,rax
     jz .zero
-    jmp rax
+    jmp engine_run
 .zero:
     xor eax,eax
     ret
@@ -144,7 +145,7 @@ llm_hal_commit_last:
     mov rax,[llm_ops_table+LLM_OPS_COMMIT_LAST]
     test rax,rax
     jz .ret
-    jmp rax
+    jmp engine_run
 .ret:
     ret
 

@@ -640,6 +640,7 @@ check_model:
 %include "os/app_fs.inc"
 %include "os/wm_split.inc"
 %include "os/agent_harness.inc"
+%include "os/engine_cpu.inc"
 %include "drivers/nvidia_ga10x/ga10x_qwen35.inc"
 %ifdef GPU_SIM
 %include "tests/sim_gpu.inc"

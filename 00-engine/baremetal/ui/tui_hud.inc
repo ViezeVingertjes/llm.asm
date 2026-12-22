@@ -819,6 +819,8 @@ tui_probe_hw_info:
 tui_query_hw:
     cmp qword [gpu_bar0],0              ; no GPU to ask
     je .ret
+    cmp byte [engine_dead],0            ; it may not answer either
+    jne .ret
     call tui_query_pstate
     jmp tui_query_temp
 .ret:

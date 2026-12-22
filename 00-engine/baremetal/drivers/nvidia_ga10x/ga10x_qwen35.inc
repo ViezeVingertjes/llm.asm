@@ -780,11 +780,11 @@ ga102_run_qwen35:
     mov [rbx+8],rax
     lea rax,[bm_gpu_alloc]
     mov [rbx+16],rax
-    lea rax,[m2_dma_copy]
+    lea rax,[engine_gpu_copy]
     mov [rbx+24],rax
     lea rax,[m2_submit_comp]
     mov [rbx+32],rax
-    lea rax,[m2_wait_u64]
+    lea rax,[engine_gpu_wait]
     mov [rbx+40],rax
 %ifdef GPU_SIM
     call sim_env
@@ -824,7 +824,7 @@ ga102_run_qwen35:
     mov [rbx+168],rax                   ; ENV_NET_REGISTER
     lea rax,[net_print_status]
     mov [rbx+176],rax                   ; ENV_NET_INFO
-    lea rax,[net_poll_rx_only]
+    lea rax,[engine_poll]
     mov [rbx+184],rax                   ; ENV_NET_POLL_RX
     lea rax,[net_arp_announce]
     mov [rbx+192],rax                   ; ENV_NET_ANNOUNCE
@@ -838,6 +838,9 @@ ga102_run_qwen35:
     mov [rbx+224],rax                   ; ENV_PLE_BASE (0 if no PLE shard)
     mov rax,[q35_ple_size]
     mov [rbx+232],rax                   ; ENV_PLE_SIZE
+    lea rax,[engine_fail]
+    mov [rbx+240],rax                   ; ENV_FATAL
+    call engine_init
 
     ; Jump into Qwen3.5 bare-metal engine at VA 0x400000!
     mov rdi,rbx

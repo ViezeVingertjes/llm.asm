@@ -13,7 +13,7 @@ net_rx_cur_len:     resd 1
 net_up:             resb 1
 net_pci_flags:      resb 1              ; NET_PCI_FLAGS of the selected NIC
 net_dhcp_ok:        resb 1
-net_in_infer:       resb 1
+net_in_infer:       resb 1              ; an engine call is running beside the network
 dhcp_state:         resb 1
 dhcp_bcast:         resb 1
 reserve_align 8
@@ -39,6 +39,7 @@ net_rx_pkts:        resq 1
 net_tx_pkts:        resq 1
 http_req_count:     resq 1
 http_gen_fn:        resq 1
+http_chat_tcb:      resq 1              ; connection a reply is generated for, or 0
 http_model_name:    resq 1
 http_req_max_tokens: resq 1
 http_req_msg_count: resq 1

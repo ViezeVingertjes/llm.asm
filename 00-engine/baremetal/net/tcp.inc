@@ -212,8 +212,11 @@ tcp_alloc_conn:
     lea rax,[net_tcp_conns]
     mov ecx,TCP_MAX_CONNS
 .lp1:
+    cmp rax,[http_chat_tcb]             ; a reply for its last client is still running
+    je .nxt1
     cmp byte [rax+TCB_STATE],TCP_CLOSED
     je .ret_ok
+.nxt1:
     add rax,TCP_TCB_SIZE
     dec ecx
     jnz .lp1
@@ -229,6 +232,8 @@ tcp_alloc_conn:
 .lp2:
     cmp byte [rbx+TCB_STATE],TCP_CLOSE_WAIT
     jb .nxt2
+    cmp rbx,[http_chat_tcb]
+    je .nxt2
     mov eax,r12d
     sub eax,[rbx+TCB_LAST_MS]
     test r13,r13
@@ -797,6 +802,8 @@ tcp_send:
     jmp .lp
 
 .wait_room:
+    cmp byte [net_in_infer],0
+    jne .abort                          ; a short answer finds no room: give up on it
     ; Window or TX buffer full -> poll for ACKs and retransmit if timed out!
     call net_poll_rx_only
     cmp byte [rbx+TCB_STATE],TCP_CLOSED
@@ -854,6 +861,9 @@ tcp_flush_and_close:
 
     ; Wait for tx_unacked == 0
 .wait_ack:
+    cmp byte [net_in_infer],0
+    jne .send_fin                       ; do not hold up a reply: net_tcp_tick
+                                        ; retransmits and cleans up
     cmp byte [rbx+TCB_STATE],TCP_CLOSED
     je .done
     cmp dword [rbx+TCB_TX_UNACKED],0
@@ -898,6 +908,8 @@ tcp_flush_and_close:
     mov byte [rbx+TCB_STATE],TCP_LAST_ACK
 
 .brief_poll:
+    cmp byte [net_in_infer],0
+    jne .done
     ; Give peer ~20 ms to complete clean FIN-ACK handshake right away
     call net_now_ms
     mov r12,rax
@@ -962,7 +974,7 @@ net_tcp_tick:
     cmp eax,TCP_FIN_WAIT_1
     jb .chk_idle
     cmp ecx,3000                        ; 3s closing timeout
-    jae .evict
+    jae .rst_evict                      ; our FIN may be lost: tell the peer
     jmp .nxt
 .chk_idle:
     ; Evict empty idle ESTABLISHED sockets (browser speculative preconnects) after 10s
@@ -974,6 +986,8 @@ net_tcp_tick:
     jb .nxt
     jmp .rst_evict
 .chk_idle30:
+    cmp rbx,[http_chat_tcb]             ; the client waits for us, not we for it
+    je .nxt
     cmp ecx,30000                       ; 30s active idle slot eviction
     jb .nxt
 .rst_evict:
@@ -998,7 +1012,8 @@ net_tcp_tick:
 
 ; ----------------------------------------------------------------------------
 ; net_tcp_dispatch_http() - Finds ESTABLISHED/CLOSE_WAIT slots with RX data
-; and hands them to http_try_handle(rdi=tcb). Never called while net_in_infer!=0!
+; and hands them to http_try_handle(rdi=tcb), which leaves chats waiting while
+; net_in_infer is set.
 ; ----------------------------------------------------------------------------
 net_tcp_dispatch_http:
     push rbx

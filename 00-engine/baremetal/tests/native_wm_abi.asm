@@ -14,6 +14,8 @@ global _start
 %include "os/chat_families.inc"
 
 section .text
+engine_run:
+engine_run_here: jmp rax
 %include "os/theme.inc"
 %include "os/tiny_c.inc"
 %include "os/app_fs.inc"

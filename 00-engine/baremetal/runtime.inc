@@ -77,7 +77,10 @@ exception:
     push rsi
     push rbx
     mov bl,[draw_enabled]
+    call on_started_cpu
+    jc .report                          ; draws nothing anyway
     mov byte [draw_enabled],0
+.report:
     field k_vector,[rsp+48]
     field k_rip,[rsp+64]
     field k_cs,[rsp+72]
@@ -87,9 +90,9 @@ exception:
     call hex
     field k_error,[rsp+56]
     call nl
-    mov [draw_enabled],bl               ; the other CPUs may go on
     cmp qword [rsp+48],3
     jne halt
+    mov [draw_enabled],bl
     pop rbx
     pop rsi
     pop rdi
@@ -141,6 +144,10 @@ setup_cpu:
     vpxor xmm0,xmm0,xmm0
     vzeroupper
 .sse_only:
+    fninit                              ; firmware may leave other CPUs with
+    push 0x1f80                         ; exceptions unmasked
+    ldmxcsr [rsp]
+    pop rax
     ret
 
 ; Index 0 = WB, 3 = UC, 4 = WC. Runs on the boot CPU and clears global TLBs;

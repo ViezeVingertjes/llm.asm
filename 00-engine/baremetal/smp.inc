@@ -70,16 +70,28 @@ CPU_DEAD        equ 4                   ; did not start in time, or crashed
 %%done:
 %endmacro
 
+; -> CF = 1 on a started CPU, 0 on the boot CPU. Preserves all registers.
+on_started_cpu:
+    push rax
+    push rcx
+    mov rax,rsp                         ; its stacks are in its CPU_AREA
+    sub rax,[cpu_areas]
+    imul ecx,[cpu_count],CPU_AREA
+    cmp rax,rcx
+    pop rcx
+    pop rax
+    ret
+
 ; Mark this CPU dead if it is a started one, so nobody waits for it. Called on
 ; the way to a final halt: clobbers registers.
 cpu_dead:
-    cmp dword [cpu_count],0
-    je .ret
-    this_apic_id
-    find_cpu
-    test r8,r8
-    jz .ret
-    mov dword [r8+CPU_STATE],CPU_DEAD
+    call on_started_cpu
+    jnc .ret
+    mov rax,rsp
+    sub rax,[cpu_areas]
+    and rax,-CPU_AREA
+    add rax,[cpu_areas]
+    mov dword [rax+CPU_STATE],CPU_DEAD
 .ret:
     ret
 
@@ -143,6 +155,7 @@ smp_prepare:
     add r12,rbx                         ; end of the table
     add rbx,44
     this_apic_id
+    mov [boot_cpu_id],eax
     mov r9d,eax
 .entry:
     lea rax,[rbx+8]
@@ -459,6 +472,9 @@ ap_start:
     call [r12+CPU_JOB]
     mov [r12+CPU_ARG],rax
     mov dword [r12+CPU_STATE],CPU_READY
+    mov edx,[boot_cpu_id]
+    mov eax,ICR_FIXED|VEC_WAKE          ; it may sleep until this job is done
+    call send_ipi
     jmp .idle
 
 ; The `cpus` command: every CPU at once computes a sum that depends on its own

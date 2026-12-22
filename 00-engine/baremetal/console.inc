@@ -110,6 +110,8 @@ emit:
 .chk_draw:
     cmp byte [draw_enabled],0
     je .ret
+    call on_started_cpu                 ; the display belongs to the boot CPU
+    jc .ret
     push rax
     push rcx
     push rdx

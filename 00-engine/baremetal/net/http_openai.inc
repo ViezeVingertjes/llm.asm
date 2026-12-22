@@ -38,7 +38,7 @@
 %define HSTAT_PROMPT_TOKS   0
 %define HSTAT_COMP_TOKS     8
 %define HSTAT_TPS10         16
-%define HSTAT_FINISH        24          ; 0="stop", 1="length", 2="abort", 4="tool_calls"
+%define HSTAT_FINISH        24          ; 0="stop", 1="length", 2="abort", 4="tool_calls", 5=engine failed
 
 ; ----------------------------------------------------------------------------
 ; http_register_engine(rdi = bm_http_generate_fn_ptr)
@@ -2936,6 +2936,8 @@ http_handle_chat:
     ; Check inference engine callback is registered
     cmp qword [http_gen_fn],0
     jne .have_eng
+.no_engine:
+    mov qword [http_chat_tcb],0
     mov rdi,rbx
     lea rsi,[k_http_503]
     lea rdx,[k_ct_json]
@@ -2969,7 +2971,7 @@ http_handle_chat:
     jmp .done
 
 .json_ok:
-    mov byte [net_in_infer],1
+    mov [http_chat_tcb],rbx
     mov dword [http_utf8_len],0
     mov dword [http_gen_len],0
 
@@ -3012,6 +3014,8 @@ http_handle_chat:
     mov rdi,r12
     lea rsi,[http_gen_stats]
     call [http_gen_fn]
+    cmp qword [http_gen_stats+HSTAT_FINISH],5
+    je .fin_infer                       ; close without [DONE]: the reply is not complete
     call http_tc_settle
     mov rdi,rbx
     call http_stop_finish
@@ -3110,6 +3114,8 @@ http_handle_chat:
     mov rdi,r12
     lea rsi,[http_gen_stats]
     call [http_gen_fn]
+    cmp qword [http_gen_stats+HSTAT_FINISH],5
+    je .no_engine
     call http_tc_settle
     mov rdi,rbx
     call http_stop_finish
@@ -3182,7 +3188,7 @@ http_handle_chat:
     call http_log_chat_done
 
 .fin_infer:
-    mov byte [net_in_infer],0
+    mov qword [http_chat_tcb],0
     jmp .done
 ; rax = the callback for this reply; with "stop" sequences the filter goes in front
 .use_cb:
@@ -3707,6 +3713,8 @@ http_try_handle:
     jmp .finish_conn
 
 .chk_shot:
+    cmp byte [net_in_infer],0
+    jne .wait                           ; the rest can be large: not during a reply
 %ifdef HTTP_HAS_FB
     ; GET /screenshot (what is on the screen, chat included: token required)
     mov rdi,[rsp+16]
@@ -3830,6 +3838,8 @@ http_try_handle:
     call tcp_send
     jmp .wait
 .body_ready:
+    cmp byte [net_in_infer],0
+    jne .hold                           ; one reply at a time
     or byte [rbx+TCB_FLAGS],TCB_F_HTTP_DONE
     mov rsi,r12
     add rsi,[rsp+40]                    ; body_ptr
@@ -3878,6 +3888,11 @@ http_try_handle:
     mov eax,1
     jmp .out
 
+.hold:
+    cmp byte [rbx+TCB_STATE],TCP_ESTABLISHED
+    jne .wait                           ; may have given up: let it time out
+    call net_now_ms
+    mov [rbx+TCB_LAST_MS],eax           ; the client waits for us: no idle timeout
 .wait:
     xor eax,eax
 .out:

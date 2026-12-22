@@ -1,0 +1,177 @@
+; ============================================================================
+; engine_cpu.inc - Run the engine on a CPU of its own, and survive its failure
+;
+; The engine calls that wait for the GPU (reset, prefill, greedy_head,
+; decode_step, commit_last) run as a job on a second CPU. Meanwhile the boot CPU
+; serves the network, HTTP requests other than chats, the keyboard and the
+; screen, and sleeps in between. It still makes every engine call, one at a
+; time, so the engine's state needs no locks. With a single CPU, or when no
+; other one started, the calls run on the boot CPU.
+;
+; When the engine fails, only the engine ends: chats get HTTP 503, and all else
+; goes on. A fatal error it reports or a GPU that no longer answers unwinds to
+; engine_run; a crash stops the engine's CPU (on a single CPU: everything).
+; ============================================================================
+
+; Choose the engine's CPU: the first one that is ready
+engine_init:
+    mov qword [engine_area],0
+    mov qword [engine_rsp],0
+    mov byte [engine_dead],0
+    mov byte [engine_stop],0
+    mov rax,[cpu_areas]
+    mov ecx,[cpu_count]
+.next:
+    sub ecx,1
+    jb .ret
+    cmp dword [rax+CPU_STATE],CPU_READY
+    je .found
+    add rax,CPU_AREA
+    jmp .next
+.found:
+    mov [engine_area],rax
+.ret:
+    ret
+
+; rax = engine function, rdi and rsi = its arguments -> rax = its result, or 0
+; with engine_dead set
+engine_run:
+    mov [engine_fn],rax
+    mov [engine_args],rdi
+    mov [engine_args+8],rsi
+    mov rdi,[engine_area]
+    test rdi,rdi
+    jnz .remote
+    call engine_job
+    jmp .check
+.remote:
+    mov byte [net_in_infer],1           ; new chats wait
+    lea rsi,[engine_job]
+    call cpu_run
+.serve:
+    call engine_serve
+    mov rdi,[engine_area]
+    cmp dword [rdi+CPU_STATE],CPU_BUSY
+    jne .done
+    call cpu_idle                       ; the end of the job wakes this CPU
+    jmp .serve
+.done:
+    mov byte [net_in_infer],0
+    call cpu_wait
+    jc .dead
+.check:
+    cmp byte [engine_dead],0
+    jne .dead
+    ret
+.dead:
+    ; Its state and the GPU's are unknown: only a reboot brings the engine back.
+    ; Without these pointers, chats are refused and engine calls do nothing.
+    mov byte [engine_dead],1
+    mov qword [engine_area],0
+    mov qword [http_gen_fn],0
+    lea rdi,[llm_ops_table]
+    mov ecx,LLM_OPS_TABLE_SIZE/8
+    xor eax,eax
+    xor edx,edx
+    rep stosq
+    ret
+
+; As engine_run, for the short calls that do not use the GPU: always on this CPU.
+; Passes rdx and rcx on, and returns the function's rdx.
+engine_run_here:
+    mov [engine_fn],rax
+    mov [engine_args],rdi
+    mov [engine_args+8],rsi
+    call engine_job
+    jmp engine_run.check
+
+; Make the call, on whichever CPU runs the engine
+engine_job:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp,8
+    mov [engine_rsp],rsp
+    mov rdi,[engine_args]
+    mov rsi,[engine_args+8]
+    call [engine_fn]
+.return:
+    mov qword [engine_rsp],0
+    add rsp,8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; The engine cannot continue: abandon its call. Outside of one, while the engine
+; is still starting, this returns eax = 0.
+engine_fail:
+    xor eax,eax
+    mov rcx,[engine_rsp]
+    test rcx,rcx
+    jz .ret
+    mov rsp,rcx
+    mov byte [engine_dead],1
+    jmp engine_job.return
+.ret:
+    ret
+
+; Wait for the GPU or copy with it, see m2_wait_u64 and m2_dma_copy. The engine
+; ignores the results and would go on with whatever is in memory, so a timeout
+; ends it here.
+%ifdef GPU_SIM
+%define GPU_WAIT sim_wait
+%define GPU_COPY sim_copy
+%else
+%define GPU_WAIT m2_wait_u64
+%define GPU_COPY m2_dma_copy
+%endif
+engine_gpu_copy:
+    call GPU_COPY
+    jmp engine_gpu_wait.check
+engine_gpu_wait:
+    call GPU_WAIT
+.check:
+    test eax,eax
+    jnz engine_fail.ret
+    say k_engine_gpu
+    jmp engine_fail
+
+; The engine calls this between two chunks of a prompt -> eax = 1 to skip the rest
+engine_poll:
+    call on_started_cpu
+    jc .stop
+    call net_poll_rx_only
+.stop:
+    xor eax,eax
+    cmp qword [q35_hud_metrics+HM_CTX_POS],0
+    jne .ret                            ; half a message would stay in the conversation
+    mov al,[engine_stop]
+.ret:
+    ret
+
+; One round of everything else, on the boot CPU while the engine works. Sets
+; engine_stop, for the rest of the reply, once nobody wants it any more.
+engine_serve:
+    call net_poll
+    cmp dword [q35_hud_metrics+HM_INFERRING],0
+    je .ret                             ; no reply to stop: leave the keys for the prompt
+    call wm_bg_pump
+    mov rdi,[http_chat_tcb]
+    test rdi,rdi
+    jnz .http
+    mov al,[ag_stop_req]                ; Esc
+    or [engine_stop],al
+.ret:
+    ret
+.http:
+    cmp byte [rdi+TCB_STATE],TCP_CLOSED ; not CLOSE_WAIT: that client may still read
+    jne .ret
+    mov byte [engine_stop],1
+    ret

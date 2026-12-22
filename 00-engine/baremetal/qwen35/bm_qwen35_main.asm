@@ -94,6 +94,7 @@ extern k_delta_gates_log_precompute,k_delta_chunk_prep,k_delta_chunk_state
 %define ENV_OS_RUN          216
 %define ENV_PLE_BASE        224
 %define ENV_PLE_SIZE        232
+%define ENV_FATAL           240
 
 ; Shared HUD metrics struct offsets (matches ui/tui_hud.inc)
 %define HM_CTX_POS          0
@@ -867,6 +868,8 @@ bm_prefill_ids:
     call forward
     mov rax,[bm_env_ptr]
     call [rax+ENV_NET_POLL_RX]
+    test eax,eax                        ; nobody waits for the reply any more
+    jnz .done
     mov rax,[bm_chunk_sz]
     sub [bm_chunk_rem],rax
     shl rax,2
@@ -1036,6 +1039,8 @@ fatal:
     call sys_write_str
     lea rdi,[newline]
     call sys_write_str
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_FATAL]                ; returns only while the engine is starting
     jmp bm_return
 success:
     jmp bm_return

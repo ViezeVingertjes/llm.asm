@@ -1728,6 +1728,7 @@ agent_run_steps:
     ; [rsp+32] = step_gen_cnt (u64)
     ; [rsp+40] = is_http (u32)
     ; [rsp+48] = timed_dec_toks (u64: full llm_hal_decode_step count only)
+    ; [rsp+56] = context position before the prefill
 
     mov [rsp+0],rdi
     mov [rsp+8],rsi
@@ -1735,10 +1736,10 @@ agent_run_steps:
     mov [ag_out_ctx],rcx
     mov [ag_step_tools],r8b
     mov [rsp+40],r9d
-    mov [ag_step_http],r9b
 
     mov [ag_tot_prompt_toks],rdi
     mov byte [ag_stop_req],0
+    mov byte [engine_stop],0
     mov qword [ag_tot_comp_toks],0
     mov qword [ag_final_tps10],0
     mov qword [ag_finish_reason],0
@@ -1773,6 +1774,8 @@ agent_run_steps:
     mov qword [rsp+32],0
 
     ; 1. Prefill current agent_tok_ids[0..cur_prefill_cnt)
+    cmp byte [engine_dead],0
+    jne .engine_dead
     mov r12,[rsp+0]
     test r12,r12
     jz .fin_all
@@ -1785,9 +1788,15 @@ agent_run_steps:
     xor edi,edi
     call tui_hud_refresh
 
+    mov rax,[q35_hud_metrics+HM_CTX_POS]
+    mov [rsp+56],rax
     lea rdi,[agent_tok_ids]
     mov rsi,r12
     call llm_hal_prefill
+    cmp byte [engine_dead],0
+    jne .engine_dead
+    cmp byte [engine_stop],0
+    jne .prefill_stop
 
     mov dword [q35_hud_metrics+HM_INFERRING],2
     xor edi,edi
@@ -1797,6 +1806,8 @@ agent_run_steps:
     ;    so 0.7 ms greedy_head never spikes PEAK tok/s on 1-token turns!)
     call llm_hal_greedy_head
     mov r13d,eax
+    cmp byte [engine_dead],0
+    jne .engine_dead
 
     ; In TUI with thinking enabled, show live violet [THINK] header if model didn't immediately close </think>
     cmp dword [rsp+40],0
@@ -1934,6 +1945,8 @@ agent_run_steps:
     mov edi,r13d
     call llm_hal_decode_step
     mov r13d,eax
+    cmp byte [engine_dead],0
+    jne .engine_dead
     mov dx,[timer_port]
     test dx,dx
     jz .dec_lp
@@ -2156,6 +2169,24 @@ agent_run_steps:
     mov byte [agent_need_im_end],1
     jmp .fin_all
 
+.engine_dead:
+    mov qword [ag_finish_reason],5
+    cmp dword [rsp+40],0
+    jne .fin_all
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+    lea rdi,[k_os_dead]
+    jmp .stop_say
+
+.prefill_stop:
+    mov qword [ag_finish_reason],2
+    cmp dword [rsp+40],0
+    jne .fin_all                        ; the HTTP client has left
+    cmp qword [rsp+56],0
+    jne .user_stop
+    call llm_hal_reset                  ; not even the system prompt is complete
+    mov byte [agent_kv_started],0
+
 .user_stop:
     ; The reply so far stays in the KV cache (minus the token just shown);
     ; the next turn closes it with the end-of-turn marker like a normal stop.
@@ -2167,6 +2198,7 @@ agent_run_steps:
     mov edi,CTAG_MUTED
     call wm_chat_set_tag
     lea rdi,[k_os_stopped]
+.stop_say:
     call wm_chat_puts
     mov byte [ag_in_think],0
     mov edi,CTAG_TEXT
@@ -2254,6 +2286,7 @@ agent_run_tui_turn:
     ; If fresh KV -> emit System Prompt with native Qwen4 Reasoning effort line (+ OS tools when tools_en == 1)!
     cmp byte [agent_kv_started],0
     jne .cont_kv
+    call llm_hal_reset                  ; an HTTP chat may have left its conversation
     mov byte [agent_kv_started],1
     mov byte [agent_need_im_end],0
     ; Build system prompt in agent_tool_resp scratch buffer (16 KiB)

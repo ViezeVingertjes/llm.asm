@@ -724,10 +724,7 @@ net_poll:
     push r15
     call net_poll_rx_only
     call net_tcp_tick
-    cmp byte [net_in_infer],0
-    jne .done
     call net_tcp_dispatch_http
-.done:
     pop r15
     pop r14
     pop r13

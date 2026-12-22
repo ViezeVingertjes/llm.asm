@@ -42,6 +42,17 @@ masks: resd 4
 madt: resq 1
 ap_boot_page: resq 1
 cpu_areas: resq 1
+boot_cpu_id: resd 1
+resd 1
+%ifdef QWEN35_ENGINE
+engine_area: resq 1                     ; CPU_AREA of the engine's CPU, or 0
+engine_fn: resq 1
+engine_args: resq 2
+engine_rsp: resq 1                      ; stack to unwind to while a call runs, or 0
+engine_dead: resb 1
+engine_stop: resb 1
+resb 6
+%endif
 cpu_count: resd 1                       ; the boot CPU not included
 lapic_base: resq 1
 idle_ticks: resq 1
@@ -408,7 +419,7 @@ agent_effort:       resb 1
 ag_in_think:        resb 1
 ag_stop_req:        resb 1                ; Esc pressed during generation
 ag_coding_shown:    resb 1
-ag_step_http:       resb 1
+resb 1
 agent_http_tools:   resb 1
 agent_http_sampled: resb 1                ; this API request changed the sampler; restore after
 ag_tc_passthru:     resb 1                ; this API request's tool calls go back to the caller

@@ -739,6 +739,9 @@ app_fs_find_web:
     ret
 
 net_poll_rx_only:
+net_now_ms:
+    xor eax,eax
+    ret
 tcp_flush_and_close:
 nl:
 ui_set_fg:

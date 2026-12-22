@@ -11,6 +11,13 @@
 ; ============================================================================
 
 %define SIM_LAUNCH_MS 2
+; -DSIM_FAULT=...: what goes wrong once an HTTP request has been answered
+%ifndef SIM_FAULT
+%define SIM_FAULT 0
+%endif
+%define SIM_SLOW  1
+%define SIM_CRASH 2
+%define SIM_HANG  3
 %define SIM_VRAM_PAGES 0x20000          ; 512 MiB
 
 ; Before ExitBootServices
@@ -35,12 +42,8 @@ sim_probe:
 sim_env:
     lea rax,[sim_alloc]
     mov [rbx+16],rax
-    lea rax,[sim_copy]
-    mov [rbx+24],rax
     lea rax,[sim_submit]
     mov [rbx+32],rax
-    lea rax,[sim_wait]
-    mov [rbx+40],rax
     ret
 
 ; rdi = bytes, esi = flags (2: CPU-visible) -> rax = zeroed memory, or 0
@@ -70,9 +73,15 @@ sim_alloc:
 
 ; rdi = destination, rsi = source, rdx = bytes
 sim_copy:
+%if SIM_FAULT==SIM_HANG
+    xor eax,eax
+    cmp qword [http_req_count],0
+    jne .ret
+%endif
     mov rcx,rdx
     rep movsb
     mov eax,1
+.ret:
     ret
 
 sim_submit:
@@ -80,8 +89,22 @@ sim_submit:
 
 ; rdi = semaphore, rsi = value the launch would write
 sim_wait:
+    mov ecx,SIM_LAUNCH_MS
+%if SIM_FAULT
+    cmp qword [http_req_count],0        ; armed by the first HTTP request
+    je .healthy
+%if SIM_FAULT==SIM_SLOW
+    mov ecx,200
+%elif SIM_FAULT==SIM_CRASH
+    ud2
+%elif SIM_FAULT==SIM_HANG
+    xor eax,eax                         ; as after the 15 s timeout of m2_wait_u64
+    ret
+%endif
+.healthy:
+%endif
     call net_now_ms
-    lea r8,[rax+SIM_LAUNCH_MS]
+    lea r8,[rax+rcx]
 .busy:
     pause
     call net_now_ms

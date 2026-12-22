@@ -107,11 +107,14 @@ qwen35-efi: build/BOOTX64_QWEN35.EFI
 
 .PHONY: engine-test
 # The Qwen image on a simulated GPU in QEMU: no GPU, firmware or model file needed.
-engine-test: build/engine-sim.EFI build/m5sim/synth-qwen35-moe.gguf
-	python3 tests/engine_qemu.py $^ build/engine-sim.log
+engine-test: $(addprefix build/engine-sim,.EFI -slow.EFI -crash.EFI -hang.EFI) build/m5sim/synth-qwen35-moe.gguf
+	python3 tests/engine_qemu.py build $(lastword $^) build/engine-sim.log
 
-build/engine-sim.EFI: $(QWEN35_EFI_DEPS)
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DGPU_SIM -f bin $< -o $@
+build/engine-sim-slow.EFI: SIM_DEFINES := -DSIM_FAULT=1
+build/engine-sim-crash.EFI: SIM_DEFINES := -DSIM_FAULT=2
+build/engine-sim-hang.EFI: SIM_DEFINES := -DSIM_FAULT=3
+build/engine-sim%EFI: $(QWEN35_EFI_DEPS)
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DGPU_SIM $(SIM_DEFINES) -f bin $< -o $@
 
 iso: build/BOOTX64_QWEN35.EFI
 	@if [ -z "$(GGUF)" ]; then echo "Usage: make iso GGUF=/path/to/model.gguf [PLE_GGUF=/path/to/ple.gguf] [TARGET=nvidia-ga10x] [ISO_OUT=out.iso]"; exit 1; fi
