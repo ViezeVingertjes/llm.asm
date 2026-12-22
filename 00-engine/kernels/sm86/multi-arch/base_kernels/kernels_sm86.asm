@@ -1532,10 +1532,11 @@ k_swiglu_vec:
     S_PAD_256
 
 %include "matvec_128.inc"
-%include "kernels_prefill_sm86.asm"
+; from ../qwen35-moe; kernels_prefill_sm86.asm alone would be the one in ../dense
+%include "base_kernels/kernels_prefill_sm86.asm"
 %define KERNELS_Q4K_EMBEDDED 1
 %include "q4k/kernels_q4k_sm86.asm"
-%include "q4k/kernels_q4k_dp4a_sm86.asm"
+%include "base_kernels/kernels_q4k_dp4a_sm86.asm"
 
 align 256
 sass_kernels_end:
