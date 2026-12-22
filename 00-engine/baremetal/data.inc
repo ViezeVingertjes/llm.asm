@@ -355,7 +355,7 @@ k_tui_chat08:  db ` CHAT :: Qwen3.5-0.8B `,0
 k_chip_th_off: db ` 64K CTX | THINK:OFF `,0
 k_chip_th_on:  db ` 64K CTX | THINK:ON  `,0
 k_st_online:   db `GPU ONLINE`,0
-k_st_prefill:  db `PREFILLING`,0
+k_st_prefill:  db `PREFILL `,0
 k_st_decode:   db `INFERRING `,0
 k_hud_c1:      db ` GPU 0 :: `, GPU_CARD, ` `, GPU_CHIP, ` `,0
 k_hud_c2:      db ` GPU COMPUTE UTIL (NVTOP) `,0

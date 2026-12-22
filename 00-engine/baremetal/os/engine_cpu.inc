@@ -143,8 +143,10 @@ engine_gpu_wait:
     say k_engine_gpu
     jmp engine_fail
 
-; The engine calls this between two chunks of a prompt -> eax = 1 to skip the rest
+; The engine calls this between two chunks of a prompt, edi = tokens left
+; -> eax = 1 to skip the rest
 engine_poll:
+    mov [prompt_left],edi
     call on_started_cpu
     jc .stop
     call net_poll_rx_only
@@ -156,12 +158,26 @@ engine_poll:
 .ret:
     ret
 
+; Keep the panels moving during a reply, also while its prompt is read
+engine_show:
+    call net_now_ms
+    mov rcx,rax
+    sub rcx,[engine_shown_ms]
+    cmp rcx,250
+    jb .ret
+    mov [engine_shown_ms],rax
+    xor edi,edi
+    jmp tui_hud_refresh
+.ret:
+    ret
+
 ; One round of everything else, on the boot CPU while the engine works. Sets
 ; engine_stop, for the rest of the reply, once nobody wants it any more.
 engine_serve:
     call net_poll
     cmp dword [q35_hud_metrics+HM_INFERRING],0
     je .ret                             ; no reply to stop: leave the keys for the prompt
+    call engine_show
     call wm_bg_pump
     mov rdi,[http_chat_tcb]
     test rdi,rdi

@@ -1228,7 +1228,22 @@ wm_draw_topbar:
     cmp eax,1
     jne .st_d
     mov ebx,[os_theme+TH_ACCENT]
-    lea r13,[k_st_prefill]
+    lea rdi,[wm_str_buf]
+    lea r14,[wm_str_buf+127]
+    lea rsi,[k_st_prefill]
+    call http_buf_puts
+    mov eax,[prompt_tokens]
+    mov ecx,eax
+    sub eax,[prompt_left]
+    imul rax,rax,100
+    xor edx,edx
+    test ecx,ecx
+    jz .st_pct
+    div rcx
+.st_pct:
+    call http_buf_u64
+    mov word [rdi],'%'
+    lea r13,[wm_str_buf]
     jmp .st_go
 .st_d:
     cmp eax,2

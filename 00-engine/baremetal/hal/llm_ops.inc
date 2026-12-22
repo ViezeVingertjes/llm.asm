@@ -95,6 +95,8 @@ llm_hal_prefill:
     mov rax,[llm_ops_table+LLM_OPS_PREFILL]
     test rax,rax
     jz .ret
+    mov [prompt_tokens],esi
+    mov [prompt_left],esi
     jmp engine_run
 .ret:
     ret
