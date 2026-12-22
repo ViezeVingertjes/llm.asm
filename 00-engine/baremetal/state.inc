@@ -99,6 +99,7 @@ have_s5: resb 1
 reset_val: resb 1                       ; the FADT's reset register: write this
 reset_port: resw 1                      ; to this I/O port, 0: none
 draw_enabled: resb 1
+fb_stream: resb 1                       ; the CPU has MOVNTDQA
 fw_frame_count: resq 1
 fw_ranges: resq 6
 file_info: resb 512

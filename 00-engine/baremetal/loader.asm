@@ -248,6 +248,7 @@ entry:
     shl rax,2
     cmp rax,rcx
     ja fail
+    call fb_copy_init
 %ifdef GPU_TARGET_POLARIS
     ; Real boards rarely have COM1 wired: draw the log on the GOP from here on,
     ; so pre-ExitBootServices failures are visible too.
