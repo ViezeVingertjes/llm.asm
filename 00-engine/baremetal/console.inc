@@ -630,7 +630,6 @@ read_key_dual:
 .entry:
     push rbx
     push rdx
-    push r12
 .poll:
     ; 1. Check COM1 UART RX ready (only when UART hardware was detected)
     cmp byte [serial_present],0
@@ -864,25 +863,12 @@ read_key_dual:
 .idle_block:
     ; Poll bare-metal NIC in guest RAM (0 VMEXITs!) for ~4 ms before touching
     ; COM1/PS2 I/O ports so QEMU's main I/O thread (tap/e1000) never starves!
-    call net_now_ms
-    mov r12,rax
-.idle_net:
-    call net_poll
-    mov ecx,500
-.idle_p:
-    pause
-    dec ecx
-    jnz .idle_p
-    call net_now_ms
-    sub rax,r12
-    cmp rax,4
-    jb .idle_net
+    call net_idle_4ms
 %ifdef QWEN35_ENGINE
     call tui_hud_idle_tick
 %endif
     jmp .poll
 .done:
-    pop r12
     pop rdx
     pop rbx
     ret
@@ -1236,21 +1222,7 @@ shell:
     test al,al
     jnz .ready
     call mouse_tick                     ; cursor only: the shell has no use for clicks
-    push r12
-    call net_now_ms
-    mov r12,rax
-.sh_net:
-    call net_poll
-    mov ecx,500
-.sh_p:
-    pause
-    dec ecx
-    jnz .sh_p
-    call net_now_ms
-    sub rax,r12
-    cmp rax,4
-    jb .sh_net
-    pop r12
+    call net_idle_4ms
     jmp .read
 .ready:
     cmp al,13
@@ -1303,6 +1275,7 @@ shell:
     command c_selftest,guest_test
     command c_gpu,gpu_probe
     command c_net,net_print_status
+    command c_idle,idle_status
     command c_shutdown,poweroff
     command c_reboot,reboot
     say unknown

@@ -25,6 +25,8 @@
 ; so net_now_ms() runs with ZERO I/O port VMEXITs (never starves QEMU BQL!).
 ; ----------------------------------------------------------------------------
 net_calibrate_tsc:
+    cmp qword [net_tsc_per_ms],0
+    jne .ready                          ; keep the clock running across callers
     push rbx
     push rcx
     push rdx
@@ -110,6 +112,7 @@ net_calibrate_tsc:
     pop rdx
     pop rcx
     pop rbx
+.ready:
     ret
 
 ; ----------------------------------------------------------------------------

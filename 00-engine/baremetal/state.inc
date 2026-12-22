@@ -39,6 +39,14 @@ cursor_x: resd 1
 cursor_y: resd 1
 foreground: resd 1
 masks: resd 4
+lapic_base: resq 1
+idle_ticks: resq 1
+idle_stray: resq 1
+idle_sleeps: resq 1
+net_hold_until: resq 1
+lapic_x2: resq 1
+lapic_ticks_ms: resd 1
+idle_ready: resb 1
 timer_port: resw 1
 pm1a: resw 1
 pm1b: resw 1

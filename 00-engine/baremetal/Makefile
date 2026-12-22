@@ -50,6 +50,11 @@ build/gfx803_kernels.inc: build/gfx803_kernels.bin ;
 build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
 	python3 ../tools/gfx803_testpack.py build/gfx803_kernels.inc $@
 
+.PHONY: idle-test
+# Boots without a GPU: the idle prompt must sleep and still answer keys and HTTP.
+idle-test: build/BOOTX64.EFI
+	python3 tests/idle_qemu.py $< build/idle.log
+
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 else
