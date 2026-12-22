@@ -21,7 +21,6 @@ net_mac:            resb 8
 net_ip:             resd 1
 net_mask:           resd 1
 net_gw:             resd 1
-net_pm_last:        resd 1
 net_ip_id:          resw 1
 resw 1
 dhcp_xid:           resd 1
@@ -29,12 +28,9 @@ dhcp_offered_ip:    resd 1
 dhcp_server_ip:     resd 1
 dhcp_offered_mask:  resd 1
 dhcp_offered_gw:    resd 1
-resd 1
 net_pm_ticks:       resq 1
 net_tsc_base:       resq 1
 net_tsc_per_ms:     resq 1
-hud_idle_skip:      resd 1
-resd 1
 net_rx_pkts:        resq 1
 net_tx_pkts:        resq 1
 http_req_count:     resq 1

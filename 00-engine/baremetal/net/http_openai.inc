@@ -91,21 +91,6 @@ http_buf_puts:
     pop rsi
     ret
 
-http_buf_putn:
-    push rcx
-    push rsi
-    mov rcx,r14
-    sub rcx,rdi
-    jbe .done
-    cmp rdx,rcx
-    cmova rdx,rcx
-    mov rcx,rdx
-    rep movsb
-.done:
-    pop rsi
-    pop rcx
-    ret
-
 http_buf_u64:
     push rbx
     push rcx

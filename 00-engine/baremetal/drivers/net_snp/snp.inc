@@ -334,16 +334,6 @@ net_snp_reclaim:
     ret
 
 ; ----------------------------------------------------------------------------
-; net_get_mac(rdi = out_6bytes)
-; ----------------------------------------------------------------------------
-net_get_mac:
-    mov eax,[net_mac+0]
-    mov [rdi+0],eax
-    mov ax,[net_mac+4]
-    mov [rdi+4],ax
-    ret
-
-; ----------------------------------------------------------------------------
 ; net_link_status() -> eax = 1 link up / 0 down (1 when SNP cannot tell)
 ; GetStatus with a NULL TxBuf leaves recycled TX buffers for net_snp_reclaim.
 ; ----------------------------------------------------------------------------

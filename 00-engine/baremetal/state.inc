@@ -154,7 +154,6 @@ m1_hs_params: resb 64
 gsp_wpr_pack: resb 200
 gsp_sysinfo_in: resb 128
 gsp_sysinfo_buf: resb 960
-gsp_reg_tbl: resd 2
 gsp_zero8: resq 8
 gsp_tx_seq: resd 1
 gsp_rpc_seq: resd 1
@@ -215,8 +214,6 @@ m2_sem_seq:     resq 1
 m2_vram_base:   resq 1
 m2_vram_cur:    resq 1
 m2_vram_limit:  resq 1
-m2_low_va_cur:  resq 1
-m2_high_va_cur: resq 1
 reserve_align 4096
 m2_gmmu_arena:  resb 512*4096
 reserve_align 4096

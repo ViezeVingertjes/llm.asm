@@ -384,48 +384,6 @@ m2_map_pages_2m:
     ret
 
 ; ----------------------------------------------------------------------------
-; m2_or_leaf_4k(rdi=va, rsi=num_pages, rdx=or_bits) -> ORs flags (e.g. PRIV=0x20, RO=0x40)
-; into already-mapped 4 KiB PTEs in m2_gmmu_ctx. Preserves rbx,rbp,r12-r15.
-; ----------------------------------------------------------------------------
-m2_or_leaf_4k:
-    mov r8,rdi                          ; cur VA
-    mov r9,rsi                          ; count
-.pg:
-    test r9,r9
-    jz .done
-    mov r10,[m2_gmmu_ctx+0]             ; PD3
-    mov ecx,47
-.d:
-    mov rax,r8
-    shr rax,cl
-    and eax,511
-    mov rax,[r10+rax*8]
-    shr rax,8
-    shl rax,12
-    mov r10,rax                         ; identity-mapped sysmem
-    sub ecx,9
-    cmp ecx,20
-    jne .d
-    ; PD0 dual-PDE small-PT pointer is at +8
-    mov rax,r8
-    shr rax,21
-    and eax,255
-    shl eax,4
-    mov rax,[r10+rax+8]
-    shr rax,8
-    shl rax,12
-    mov r10,rax                         ; 4K PT page
-    mov rax,r8
-    shr rax,12
-    and eax,511
-    or [r10+rax*8],rdx
-    add r8,4096
-    dec r9
-    jmp .pg
-.done:
-    ret
-
-; ----------------------------------------------------------------------------
 ; m2_tlb_invalidate() -> direct GA102 BAR0 MMU TLB invalidation
 ; (NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB/UPPER_PDB/INVALIDATE @ 0xB830A0..B0)
 ; Required for IS_EXTERNALLY_OWNED VASpaces where RM's DMA_INVALIDATE_TLB is a no-op!
