@@ -609,6 +609,12 @@ e1000_rx_poll:
     sfence
     mov r11,[net_mmio]
     mov [r11+E1000_RDT],ebx             ; return descriptor ebx to hardware
+    ; KVM batches RDT writes until the guest reads an e1000 register. Read one
+    ; every half ring, or a guest that only receives stalls with the ring full.
+    test bl,NET_RX_DESC_CNT/2-1
+    jnz .returned
+    mov eax,[r11+E1000_STATUS]
+.returned:
     lea eax,[ebx+1]
     and eax,NET_RX_DESC_MASK
     mov [net_rx_cur],eax
