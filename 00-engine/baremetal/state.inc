@@ -444,7 +444,6 @@ agent_need_im_end:  resb 1
 ag_step_tools:      resb 1
 ag_tc_state:        resb 1
 ag_tc_found:        resb 1
-ag_one_ch:          resb 1
 agent_effort:       resb 1
 ag_in_think:        resb 1
 ag_stop_req:        resb 1                ; Esc pressed during generation
