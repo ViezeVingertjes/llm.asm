@@ -103,8 +103,8 @@ def run(scenario):
                 assert b"http://" not in guest.log, "the prompt waited for the network"
                 guest.type("hel")               # must survive the message
                 if scenario == "net":
-                    time.sleep(2)
-                    assert b"http://" not in guest.log, "an address without a link"
+                    # Without a link: the static address, and DHCP once there is one
+                    guest.wait_for(b"(STATIC)", 30)
                     guest.monitor("set_link n0 on").close()
                 address = b"(DHCP)" if scenario == "net" else b"(STATIC)"
                 guest.wait_for(address, 15)

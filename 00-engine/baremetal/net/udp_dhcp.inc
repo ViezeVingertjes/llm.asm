@@ -322,6 +322,10 @@ net_dhcp_rx:
     mov [dhcp_offered_mask],r8d
     mov [dhcp_offered_gw],r10d
     mov byte [dhcp_state],DHCP_STATE_REQUEST
+    ; Time for the answer, also if the offer lay in the ring while nothing polled
+    call net_now_ms
+    mov [dhcp_t_start],rax
+    mov [dhcp_t_sent],rax
     mov edi,3                           ; immediately send DHCPREQUEST!
     call net_dhcp_send_msg
     jmp .done
@@ -367,6 +371,7 @@ net_dhcp_start:
     mov dword [dhcp_server_ip],0
     mov dword [dhcp_offered_mask],NET_STATIC_MASK
     mov dword [dhcp_offered_gw],0
+    mov dword [net_ip],0                ; not the static one of an earlier try
     mov byte [dhcp_state],DHCP_STATE_DISCOVER
     mov byte [dhcp_bcast],0             ; start with standard unicast (0x0000), toggle on retry
     call net_now_ms

@@ -676,6 +676,7 @@ net_rx_dispatch:
 %define NET_BOOT_DONE       0
 %define NET_BOOT_LINK       1
 %define NET_BOOT_DHCP       2
+%define NET_BOOT_BLIND      3           ; DHCP too, in case the link is only reported down
 ; ----------------------------------------------------------------------------
 ; net_poll_rx_only() - Non-reentrant RX frame drain (ARP/ICMP/UDP/TCP state)
 ; Safe to invoke inside DHCP wait, ARP resolve, tcp_send, and token generation!
@@ -826,9 +827,13 @@ net_boot_tick:
     call net_link_status
     test eax,eax
     jnz .link_up
+    cmp byte [net_boot],NET_BOOT_BLIND
+    je .dhcp
     call net_now_ms
     cmp rax,[net_link_until]
     jb .ret
+    mov byte [net_boot],NET_BOOT_BLIND
+    jmp net_dhcp_start
 .link_up:
     mov byte [net_boot],NET_BOOT_DHCP
     jmp net_dhcp_start
@@ -836,8 +841,21 @@ net_boot_tick:
     call net_dhcp_tick
     test eax,eax
     jz .ret
-    mov byte [net_boot],NET_BOOT_DONE
     mov byte [net_news],1
+    cmp byte [net_dhcp_ok],0
+    jne .done
+    cmp byte [net_boot],NET_BOOT_BLIND
+    je .again
+    call net_link_status
+    test eax,eax
+    jnz .done
+.again:
+    ; The static address, but only for want of a link: ask again once there is one
+    mov qword [net_link_until],-1
+    mov byte [net_boot],NET_BOOT_LINK
+    ret
+.done:
+    mov byte [net_boot],NET_BOOT_DONE
 .ret:
     ret
 
@@ -851,9 +869,10 @@ net_stack_init:
 .wait:
     pause
     call net_poll_rx_only
-    cmp byte [net_boot],NET_BOOT_DONE
-    jne .wait
+    cmp byte [net_news],0
+    je .wait
     mov byte [net_news],0
+    mov byte [net_boot],NET_BOOT_DONE   ; these callers show the address once: keep it
     call net_print_status
     mov eax,1
 .ret:

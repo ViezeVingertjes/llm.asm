@@ -73,6 +73,8 @@ entry:
     bt ecx,31
     setc al
     mov [is_hypervisor],al
+    bt ecx,19                           ; SSE4.1
+    setc [fb_stream]
     pop rbx
     call serial_init
     ; On real hardware (or when COM1 is absent), mirror pre-EBS logs to UEFI ConOut.
@@ -248,7 +250,6 @@ entry:
     shl rax,2
     cmp rax,rcx
     ja fail
-    call fb_copy_init
 %ifdef GPU_TARGET_POLARIS
     ; Real boards rarely have COM1 wired: draw the log on the GOP from here on,
     ; so pre-ExitBootServices failures are visible too.

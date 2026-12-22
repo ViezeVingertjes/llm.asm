@@ -1635,7 +1635,6 @@ ag_stream_feed:
     cmp bl,[r14]
     jne .text
 
-.tag_push_zero:
     xor eax,eax
 .tag_push:
     lea rcx,[ag_tag_buf]

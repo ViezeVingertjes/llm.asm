@@ -275,16 +275,6 @@ fb_copy:
 .ret:
     ret
 
-; Use streaming loads when the CPU has them (SSE4.1)
-fb_copy_init:
-    push rbx
-    mov eax,1
-    cpuid
-    bt ecx,19
-    setc [fb_stream]
-    pop rbx
-    ret
-
 glyph:
     cmp byte [font_scale],2
     je .glyph_2x
@@ -926,26 +916,42 @@ read_key_dual:
     ; Poll bare-metal NIC in guest RAM (0 VMEXITs!) for ~4 ms before touching
     ; COM1/PS2 I/O ports so QEMU's main I/O thread (tap/e1000) never starves!
     call net_idle_4ms
+%ifdef QWEN35_ENGINE
     cmp byte [net_news],0
     je .no_news
     ; The network came up. The panels show the address; COM1 gets the full text.
     mov byte [net_news],0
-    push rax
     mov al,[draw_enabled]
-    mov byte [draw_enabled],0
     push rax
+    cmp byte [tui_active],0
+    je .tell
+    mov byte [draw_enabled],0
+.tell:
     call net_print_status
     pop rax
     mov [draw_enabled],al
-    pop rax
 .no_news:
-%ifdef QWEN35_ENGINE
     call tui_hud_idle_tick
+%else
+    xor eax,eax
+    cmp byte [net_news],al
+    jne .done                           ; no key: read_line_dual has something to print
 %endif
     jmp .poll
 .done:
     pop rdx
     pop rbx
+    ret
+
+; The network came up: say so, below the line of ebx characters at rdi that is
+; being typed. -> rdi = that line, NUL-terminated, to show again.
+net_tell_news:
+    push rdi
+    mov byte [rdi+rbx],0
+    mov byte [net_news],0
+    call nl
+    call net_print_status
+    pop rdi
     ret
 
 ; read_line_dual(rdi=buf, esi=max_len) -> rax=len (NUL-terminated)
@@ -957,6 +963,14 @@ read_line_dual:
     mov r13d,esi
     xor ebx,ebx
 .rd:
+%ifndef QWEN35_ENGINE
+    cmp byte [net_news],0
+    je .key
+    mov rdi,r12
+    call net_tell_news
+    call puts
+.key:
+%endif
     call read_key_dual
     cmp al,13
     je .enter
@@ -1298,12 +1312,8 @@ shell:
     call net_idle_4ms
     cmp byte [net_news],0
     je .read
-    ; The network came up: say so, then show the line typed so far again
-    mov byte [net_news],0
     lea rdi,[cmdline]
-    mov byte [rdi+rbx],0
-    call nl
-    call net_print_status
+    call net_tell_news
     say prompt
     say cmdline
     jmp .read

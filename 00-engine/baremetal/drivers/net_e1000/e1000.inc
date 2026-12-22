@@ -363,8 +363,8 @@ e1000_init:
 ;   - the MAC address from RAL0/RAH0 [e1000_mac.c:e1000_read_mac_addr_generic];
 ;     a zero or multicast/broadcast address fails the bring-up
 ;   - link: CTRL.SLU set, LRST / VME / PHY_RST clear
-;     [e1000_ich8lan.c:e1000_setup_copper_link_ich8lan], then up to 6 s for
-;     STATUS.LU (only logged if it times out: net_link_status reports it)
+;     [e1000_ich8lan.c:e1000_setup_copper_link_ich8lan]; net_boot_tick waits
+;     for STATUS.LU
 ; Not done: SMBus mode unforced in the PHY (CV_SMB_CTRL over MDIC) and the
 ; other PHY-side ULP clean-up of the no-ME branch, the MAC / PHY reset, and
 ; K1 / PLL / EEE configuration. -DE1000_PCH_DEBUG prints the registers.
@@ -517,17 +517,6 @@ e1000_pch_bringup:
     and eax,~(E1000_CTRL_LRST | E1000_CTRL_VME | E1000_CTRL_PHY_RST)
     or eax,E1000_CTRL_SLU
     mov [rbx+E1000_CTRL],eax
-    mov r12d,600
-.link:
-    test dword [rbx+E1000_STATUS],E1000_STATUS_LU
-    jnz .link_ok
-    mov edi,10
-    call e1000_delay_ms
-    dec r12d
-    jnz .link
-    lea rdi,[k_pch_nolink]
-    call puts
-.link_ok:
     PCH_DUMP
     mov eax,1
 .out:
@@ -546,7 +535,6 @@ k_pch_me:       db `I219: ULP off via ME\r\n`,0
 k_pch_me_tmo:   db `I219: ME did not clear ULP_CFG_DONE in 2.5 s, NIC not used\r\n`,0
 k_pch_lanphypc: db `I219: LANPHYPC toggled, SMBus released\r\n`,0
 k_pch_badmac:   db `I219: no valid MAC in RAL0/RAH0, NIC not used\r\n`,0
-k_pch_nolink:   db `I219: no link after 6 s\r\n`,0
 %ifdef E1000_PCH_DEBUG
 k_pch_ctrl:     db ` I219 CTRL=`,0
 k_pch_status:   db ` STATUS=`,0
