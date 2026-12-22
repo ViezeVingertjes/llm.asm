@@ -1678,6 +1678,44 @@ bake_bp_rmsnorm_f16:
     pop     rbx
     ret
 
+; The LM head (Q8_0 / Q4_K / Q6_K, tied or not) and the two argmax stages
+%macro BAKE_HEAD_ARGMAX 0
+    mov     eax, [rel out_stride]
+    mov     [rel arg_stride], eax
+    mov     dword [rel arg_add], 0
+    mov     eax, [rel out_qc]
+    mov     [rel arg_qc], eax
+    mov     rdi, [rsp + 168]
+    mov     rsi, [rbp + GMOD_VA_LOGITS]
+    mov     rdx, [rel output_va]
+    mov     rcx, [rbp + GMOD_VA_XB]
+    mov     r8d, [rbx + CTX_VOCAB_SIZE]
+    mov     r9d, [rbx + CTX_DIM]
+    call    bake_decode_matvec
+    inc     qword [rsp + 168]
+
+    ; --- GPU Argmax Stage 1: k_argmax_p1 (64 blocks x 256 threads, LDG.E.128) ---
+    mov     rdi, [rsp + 168]
+    lea     rsi, [rel k_argmax_p1]
+    mov     rdx, 64
+    mov     rcx, 256
+    mov     r8d, 32
+    mov     r9d, 0x400
+    call    alloc_qmd_slot
+    mov     rax, [rbp + GMOD_VA_LOGITS]
+    mov     [rdx + 0x160], rax
+    mov     rax,[argmax_scratch]
+    mov     [rdx + 0x168], rax
+    mov     eax, [rbx + CTX_VOCAB_SIZE]
+    mov     [rdx + 0x170], eax
+    inc     qword [rsp + 168]
+
+    ; --- GPU Argmax Stage 2: k_argmax_p2 (1 warp, zero BAR.SYNC -> state[+8]) ---
+    mov     rdi, [rsp + 168]
+    call    bake_selection_tail
+    inc     qword [rsp + 168]
+%endmacro
+
 ; ============================================================================
 ; int64 gpu_model_init(const char *asmbin_path, uint64 max_seq_override, uint32 gpu_idx)
 ; rdi = path, rsi = max_seq_override (0 = default 2048), edx = gpu_idx
@@ -3256,40 +3294,7 @@ gpu_model_init:
 .dec_lm_head:
 
     ; --- LM Head (native Q8_0 / Q4_K / Q6_K, tied or untied) ---
-    mov     eax, [rel out_stride]
-    mov     [rel arg_stride], eax
-    mov     dword [rel arg_add], 0
-    mov     eax, [rel out_qc]
-    mov     [rel arg_qc], eax
-    mov     rdi, [rsp + 168]
-    mov     rsi, [rbp + GMOD_VA_LOGITS]
-    mov     rdx, [rel output_va]
-    mov     rcx, [rbp + GMOD_VA_XB]
-    mov     r8d, [rbx + CTX_VOCAB_SIZE]
-    mov     r9d, [rbx + CTX_DIM]
-    call    bake_decode_matvec
-    inc     qword [rsp + 168]
-
-    ; --- GPU Argmax Stage 1: k_argmax_p1 (64 blocks x 256 threads, LDG.E.128) ---
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_argmax_p1]
-    mov     rdx, 64
-    mov     rcx, 256
-    mov     r8d, 32
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_LOGITS]
-    mov     [rdx + 0x160], rax
-    mov     rax,[argmax_scratch]
-    mov     [rdx + 0x168], rax
-    mov     eax, [rbx + CTX_VOCAB_SIZE]
-    mov     [rdx + 0x170], eax
-    inc     qword [rsp + 168]
-
-    ; --- GPU Argmax Stage 2: k_argmax_p2 (1 warp, zero BAR.SYNC -> state[+8]) ---
-    mov     rdi, [rsp + 168]
-    call    bake_selection_tail
-    inc     qword [rsp + 168]
+    BAKE_HEAD_ARGMAX
 
     mov     eax, [rsp + 168]
     mov     [rbp + GMOD_NUM_QMDS_DEC], eax
@@ -3938,38 +3943,7 @@ gpu_model_init:
 .bp_lm_head:
 
     ; LM head (native Q8_0 / Q4_K / Q6_K, tied or untied)
-    mov     eax, [rel out_stride]
-    mov     [rel arg_stride], eax
-    mov     dword [rel arg_add], 0
-    mov     eax, [rel out_qc]
-    mov     [rel arg_qc], eax
-    mov     rdi, [rsp + 168]
-    mov     rsi, [rbp + GMOD_VA_LOGITS]
-    mov     rdx, [rel output_va]
-    mov     rcx, [rbp + GMOD_VA_XB]
-    mov     r8d, [rbx + CTX_VOCAB_SIZE]
-    mov     r9d, [rbx + CTX_DIM]
-    call    bake_decode_matvec
-    inc     qword [rsp + 168]
-
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_argmax_p1]
-    mov     rdx, 64
-    mov     rcx, 256
-    mov     r8d, 32
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_LOGITS]
-    mov     [rdx + 0x160], rax
-    mov     rax,[argmax_scratch]
-    mov     [rdx + 0x168], rax
-    mov     eax, [rbx + CTX_VOCAB_SIZE]
-    mov     [rdx + 0x170], eax
-    inc     qword [rsp + 168]
-
-    mov     rdi, [rsp + 168]
-    call    bake_selection_tail
-    inc     qword [rsp + 168]
+    BAKE_HEAD_ARGMAX
 
     mov     eax, [rsp + 168]
     sub     eax,[bp_slot_base]

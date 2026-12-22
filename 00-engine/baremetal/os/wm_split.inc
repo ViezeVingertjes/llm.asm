@@ -163,15 +163,8 @@ wm_chat_nl:
     mov al,10
     jmp wm_chat_emit
 
-wm_chat_puts:
-    ; rdi = NUL-terminated string (converts '\n' -> '\r\n')
-    push rbx
-    mov rbx,rdi
-.lp:
-    movzx eax,byte [rbx]
-    inc rbx
-    test al,al
-    jz .done
+; Show character al of a chat text and continue at .lp; \n becomes \r\n
+%macro WM_CHAT_CHAR 0
     cmp al,10
     je .nl
     cmp al,13
@@ -196,6 +189,18 @@ wm_chat_puts:
 .ok:
     call wm_chat_emit
     jmp .lp
+%endmacro
+
+wm_chat_puts:
+    ; rdi = NUL-terminated string (converts '\n' -> '\r\n')
+    push rbx
+    mov rbx,rdi
+.lp:
+    movzx eax,byte [rbx]
+    inc rbx
+    test al,al
+    jz .done
+    WM_CHAT_CHAR
 .done:
     pop rbx
     ret
@@ -212,30 +217,7 @@ wm_chat_putn:
     movzx eax,byte [rbx]
     inc rbx
     dec r12
-    cmp al,10
-    je .nl
-    cmp al,13
-    je .lp
-    cmp al,9
-    je .tab
-    cmp al,32
-    jb .lp
-    cmp al,126
-    jbe .ok
-    call emit_serial_only
-    jmp .lp
-.tab:
-    mov al,' '
-    call wm_chat_emit
-    mov al,' '
-    call wm_chat_emit
-    jmp .lp
-.nl:
-    call wm_chat_nl
-    jmp .lp
-.ok:
-    call wm_chat_emit
-    jmp .lp
+    WM_CHAT_CHAR
 .done:
     pop r12
     pop rbx

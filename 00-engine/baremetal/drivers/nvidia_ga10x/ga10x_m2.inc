@@ -497,6 +497,31 @@ m2_wait_u64:
     pop r15
     ret
 
+; Release the 64-bit semaphore r9 with value r10, in the pushbuffer at r8 + rcx*4
+%macro M2_PB_RELEASE_SEM 0
+    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_SEM_ADDR_LO, 5)
+    inc ecx
+    mov [r8+rcx*4],r9d
+    inc ecx
+    mov rax,r9
+    shr rax,32
+    mov [r8+rcx*4],eax
+    inc ecx
+    mov [r8+rcx*4],r10d
+    inc ecx
+    mov rax,r10
+    shr rax,32
+    mov [r8+rcx*4],eax
+    inc ecx
+    mov dword [r8+rcx*4],M2_NVC56F_SEM_EXEC_REL64
+    inc ecx
+
+    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_NON_STALL_INTR, 1)
+    inc ecx
+    mov dword [r8+rcx*4],0
+    inc ecx
+%endmacro
+
 ; ----------------------------------------------------------------------------
 ; m2_dma_copy(rdi=dst_va, rsi=src_va, rdx=size_bytes) -> eax=1 ok
 ; Uses Ampere Copy Engine (0xC7B5) on COPY channel + waits for semaphore
@@ -540,27 +565,7 @@ m2_dma_copy:
     mov dword [r8+rcx*4],M2_NVC7B5_DMA_COPY_PITCH_NP
     inc ecx
 
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_SEM_ADDR_LO, 5)
-    inc ecx
-    mov [r8+rcx*4],r9d
-    inc ecx
-    mov rax,r9
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov [r8+rcx*4],r10d
-    inc ecx
-    mov rax,r10
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov dword [r8+rcx*4],M2_NVC56F_SEM_EXEC_REL64
-    inc ecx
-
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_NON_STALL_INTR, 1)
-    inc ecx
-    mov dword [r8+rcx*4],0
-    inc ecx
+    M2_PB_RELEASE_SEM
 
     mov rdi,M2_VA_PB
     mov rsi,rcx
@@ -1354,27 +1359,7 @@ ga102_run_m2:
     mov dword [r8+rcx*4],0xff
     inc ecx
 
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_SEM_ADDR_LO, 5)
-    inc ecx
-    mov [r8+rcx*4],r9d
-    inc ecx
-    mov rax,r9
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov [r8+rcx*4],r10d
-    inc ecx
-    mov rax,r10
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov dword [r8+rcx*4],M2_NVC56F_SEM_EXEC_REL64
-    inc ecx
-
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_NON_STALL_INTR, 1)
-    inc ecx
-    mov dword [r8+rcx*4],0
-    inc ecx
+    M2_PB_RELEASE_SEM
 
     mov rdi,M2_VA_PB
     mov rsi,rcx
@@ -1398,27 +1383,7 @@ ga102_run_m2:
     mov dword [r8+rcx*4],M2_AMPERE_DMA_COPY_B
     inc ecx
 
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_SEM_ADDR_LO, 5)
-    inc ecx
-    mov [r8+rcx*4],r9d
-    inc ecx
-    mov rax,r9
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov [r8+rcx*4],r10d
-    inc ecx
-    mov rax,r10
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov dword [r8+rcx*4],M2_NVC56F_SEM_EXEC_REL64
-    inc ecx
-
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_NON_STALL_INTR, 1)
-    inc ecx
-    mov dword [r8+rcx*4],0
-    inc ecx
+    M2_PB_RELEASE_SEM
 
     mov rdi,M2_VA_PB
     mov rsi,rcx
