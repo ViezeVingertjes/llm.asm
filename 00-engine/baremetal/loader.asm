@@ -346,6 +346,7 @@ entry:
 %endif
     mov byte [draw_enabled],1
     say console_ready
+    call idle_init
     call xhci_kbd_init
     cmp byte [xhci_active],0
     je .xhci_done
@@ -592,6 +593,7 @@ check_model:
 
 %include "discovery.inc"
 %include "runtime.inc"
+%include "idle.inc"
 %include "console.inc"
 %include "mouse.inc"
 %include "drivers/usb_xhci/xhci_kbd.inc"

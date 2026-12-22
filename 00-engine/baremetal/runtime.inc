@@ -51,7 +51,11 @@ vectors:
     push byte 0
 %endif
     push strict dword V
+%if V<32
     jmp near exception
+%else
+    jmp near interrupt
+%endif
     align 16, db 0x90
 %assign V V+1
 %endrep
@@ -367,6 +371,15 @@ build_tables:
     dec r14d
     jmp .device
 .framebuffer:
+    call lapic_detect
+    mov rdi,[lapic_base]
+    test rdi,rdi
+    jz .no_lapic
+    mov rsi,rdi
+    mov r8d,1
+    mov r9d,UC_BITS
+    call map_pages
+.no_lapic:
     ; Map MCFG ECAM base (16 MiB UC) so PCIe config access works post-ExitBootServices
     mov rsi,[mcfg]
     mov rdi,[rsi+44]

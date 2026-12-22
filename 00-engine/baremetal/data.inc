@@ -75,8 +75,14 @@ k_xk_nokbd: db ` - no keyboard\r\n`,0
 k_xk_hub:   db `hub`,0
 k_xk_nodma: db `USB: no DMA memory for xHCI\r\n`,0
 k_xk_noctl: db `USB: no xHCI controller found\r\n`,0
+k_idle_on: db `IDLE: local APIC timer ready, CPU sleeps at the prompt\r\n`,0
+k_idle_off: db `IDLE: no working local APIC timer, polling without sleep\r\n`,0
+k_idle_sleeps: db `sleeps=`,0
+k_idle_ticks: db ` ticks=`,0
+k_idle_stray: db ` stray=`,0
+k_idle_x2: db ` x2apic=`,0
 prompt: db `m0> `,0
-help_msg: db `help memmap pci acpi pat payload selftest gpu net reboot shutdown\r\n`,0
+help_msg: db `help memmap pci acpi pat payload selftest gpu net idle reboot shutdown\r\n`,0
 unknown: db `Unknown command\r\n`,0
 k_s5: db `ACPI S5 shutdown\r\n`,0
 no_s5: db `ACPI S5 unavailable\r\n`,0
@@ -88,6 +94,7 @@ c_pat: db `pat`,0
 c_payload: db `payload`,0
 c_selftest: db `selftest`,0
 c_gpu: db `gpu`,0
+c_idle: db `idle`,0
 c_reboot: db `reboot`,0
 c_shutdown: db `shutdown`,0
 k_no_gpu: db `GPU: no `, GPU_CHIP, ` (`, GPU_PCI_ID, `) found\r\n`,0
