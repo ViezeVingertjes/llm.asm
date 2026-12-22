@@ -43,7 +43,7 @@ $(BUILD)/sampling.o: $(GPU_SASS)/sampling.asm $(GPU_SASS)/nvrm_consts.inc $(SHAR
 $(BUILD)/sass.flags: FORCE | $(BUILD)
 	@echo '$(SASS_DEFINES)' | cmp -s - $@ || echo '$(SASS_DEFINES)' > $@
 
-$(BUILD)/nvrm.o: $(GPU_SASS)/nvrm.asm $(BUILD)/sass.flags $(GPU_SASS)/nvrm_consts.inc $(GPU_SASS)/qmd_v5_table.inc | $(BUILD)
+$(BUILD)/nvrm.o: $(GPU_SASS)/nvrm.asm $(BUILD)/sass.flags $(GPU_SASS)/nvrm_consts.inc $(GPU_SASS)/nvrm_print.inc $(GPU_SASS)/qmd_v5_table.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/kernels_sm86.o: $(GPU_SASS)/kernels_sm86.asm $(BUILD)/sass.flags $(GPU_SASS)/kernels_prefill_sm86.asm $(GPU_SASS)/sass_sm86.inc $(GPU_SASS)/matvec_128.inc | $(BUILD)
@@ -55,7 +55,7 @@ $(BUILD)/gguf_loader.o: $(GPU_SASS)/gguf_loader.asm $(GPU_SASS)/gguf_consts.inc 
 $(BUILD)/tokenizer_gguf.o: $(GPU_SASS)/tokenizer_gguf.asm $(GPU_SASS)/gguf_consts.inc $(GPU_SASS)/pretokenizer.inc $(GPU_SASS)/unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: $(GPU_SASS)/gpu_model.asm $(BUILD)/sass.flags $(GPU_SASS)/gguf_consts.inc $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gpu_model.o: $(GPU_SASS)/gpu_model.asm $(BUILD)/sass.flags $(GPU_SASS)/gguf_consts.inc $(GPU_SASS)/gmod_defs.inc $(GPU_SASS)/layer_state.inc $(GPU_SASS)/layer_info.inc $(GPU_SASS)/nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/pid1_gpu_os.o: pid1_gpu_os.asm $(BUILD)/sass.flags os_consts.inc $(GPU_SASS)/nvrm_consts.inc $(GPU_SASS)/gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)

@@ -45,7 +45,7 @@ all: $(BUILD)/asm-llm-gpu
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/nvrm.o: nvrm.asm $(BUILD)/sass.flags $(BUILD)/isa.flags nvrm_consts.inc qmd_v5_table.inc | $(BUILD)
+$(BUILD)/nvrm.o: nvrm.asm $(BUILD)/sass.flags $(BUILD)/isa.flags nvrm_consts.inc nvrm_print.inc qmd_v5_table.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/sampling.o: sampling.asm $(BUILD)/isa.flags | $(BUILD)
@@ -72,7 +72,7 @@ $(BUILD)/gguf_loader.o: gguf_loader.asm gguf_consts.inc $(SHARED)/constants.inc 
 $(BUILD)/tokenizer_gguf.o: tokenizer_gguf.asm pretokenizer.inc unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags $(BUILD)/isa.flags $(BUILD)/q4k.flags gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags $(BUILD)/isa.flags $(BUILD)/q4k.flags gguf_consts.inc gmod_defs.inc layer_state.inc layer_info.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(BUILD)/isa.flags prompt_file.inc chat_io.inc $(SHARED)/constants.inc | $(BUILD)

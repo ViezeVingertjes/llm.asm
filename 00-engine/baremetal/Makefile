@@ -141,7 +141,7 @@ $(NVPROBE)/nasm.flags: $(NVPROBE)/nasm.flags.force
 	@printf '%s\n' '$(NASMFLAGS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
-$(NVPROBE)/BOOTX64.EFI: tests/nvprobe.asm efi_header.inc $(NVPROBE)/nasm.flags
+$(NVPROBE)/BOOTX64.EFI: tests/nvprobe.asm efi_header.inc tests/probe_console.inc $(NVPROBE)/nasm.flags
 	mkdir -p $(NVPROBE)/optical
 	nasm -Werror $(NASMFLAGS) -f bin $< -o $@
 
@@ -210,7 +210,7 @@ $(NETPROBE)/nasm.flags: $(NETPROBE)/nasm.flags.force
 	@printf '%s\n' '$(NETPROBE_DEFS)' > $@.tmp
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
-$(NETPROBE)/BOOTX64.EFI: tests/netprobe.asm efi_header.inc $(NETPROBE)/nasm.flags
+$(NETPROBE)/BOOTX64.EFI: tests/netprobe.asm efi_header.inc tests/probe_console.inc $(NETPROBE)/nasm.flags
 	mkdir -p $(@D)
 	nasm -Werror $(NETPROBE_DEFS) -f bin $< -o $@
 
@@ -660,7 +660,7 @@ $(M5B)/kernels.o: $(M5_Q35)/kernels.asm $(wildcard $(M5_Q35)/kernels_*.asm $(M5_
 $(M5B)/k_externs.inc: $(M5B)/kernels.o
 	$(M3_NM) -g --defined-only $< | awk '{print "extern " $$3}' > $@
 
-$(M5B)/nvrm.o: $(M3_DENSE)/nvrm.asm $(M3_DENSE)/nvrm_consts.inc $(M3_DENSE)/qmd_v5_table.inc m3/bm_syscall.mac
+$(M5B)/nvrm.o: $(M3_DENSE)/nvrm.asm $(M3_DENSE)/nvrm_consts.inc $(M3_DENSE)/nvrm_print.inc $(M3_DENSE)/qmd_v5_table.inc m3/bm_syscall.mac
 	mkdir -p $(@D)
 	$(M5_NASM) -P m3/bm_syscall.mac $< -o $@
 

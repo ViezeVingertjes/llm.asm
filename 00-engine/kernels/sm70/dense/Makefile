@@ -28,7 +28,7 @@ all: $(BUILD)/asm-llm-gpu
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/nvrm.o: nvrm.asm nvrm_consts.inc | $(BUILD)
+$(BUILD)/nvrm.o: nvrm.asm nvrm_consts.inc $(BASE)/nvrm_print.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/sampling.o: $(BASE)/sampling.asm | $(BUILD)
@@ -44,7 +44,7 @@ $(BUILD)/gguf_loader.o: $(BASE)/gguf_loader.asm $(BASE)/gguf_consts.inc $(SHARED
 $(BUILD)/tokenizer_gguf.o: $(BASE)/tokenizer_gguf.asm $(BASE)/pretokenizer.inc $(BASE)/unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: gpu_model.asm $(BASE)/gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gpu_model.o: gpu_model.asm $(BASE)/gguf_consts.inc $(BASE)/gmod_defs.inc $(BASE)/layer_state.inc $(BASE)/layer_info.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/main.o: main.asm $(BASE)/chat_io.inc serve_abi.inc $(SHARED)/constants.inc | $(BUILD)
