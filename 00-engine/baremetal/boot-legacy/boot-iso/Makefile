@@ -61,7 +61,7 @@ $(BUILD)/gpu_model.o: $(GPU_SASS)/gpu_model.asm $(BUILD)/sass.flags $(GPU_SASS)/
 $(BUILD)/pid1_gpu_os.o: pid1_gpu_os.asm $(BUILD)/sass.flags os_consts.inc $(GPU_SASS)/nvrm_consts.inc $(GPU_SASS)/gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/strfmt.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/tokenizer.o: $(SHARED)/tokenizer.asm $(SHARED)/constants.inc | $(BUILD)

@@ -315,6 +315,7 @@ $(FAST_Q8_STAMP): | $(BUILD)
 $(CHAT_SESSIONS_STAMP): | $(BUILD)
 	rm -f $(BUILD)/.chat_sessions_* && touch $@
 
+$(BUILD)/syscalls.o $(OS_BUILD)/runtime.o: $(SHARED_DIR)/strfmt.inc
 $(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 

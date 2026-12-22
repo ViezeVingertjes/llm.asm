@@ -50,7 +50,7 @@ $(BUILD)/gpu_model.o: gpu_model.asm $(BASE)/gguf_consts.inc nvrm_consts.inc $(SH
 $(BUILD)/main.o: main.asm $(BASE)/chat_io.inc serve_abi.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/strfmt.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/tokenizer.o: $(SHARED)/tokenizer.asm $(SHARED)/constants.inc | $(BUILD)

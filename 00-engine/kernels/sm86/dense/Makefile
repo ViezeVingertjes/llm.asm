@@ -78,7 +78,7 @@ $(BUILD)/gpu_model.o: gpu_model.asm $(BUILD)/sass.flags $(BUILD)/isa.flags $(BUI
 $(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(BUILD)/isa.flags prompt_file.inc chat_io.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc $(BUILD)/isa.flags | $(BUILD)
+$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/strfmt.inc $(SHARED)/constants.inc $(BUILD)/isa.flags | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/tokenizer.o: $(SHARED)/tokenizer.asm $(SHARED)/constants.inc | $(BUILD)

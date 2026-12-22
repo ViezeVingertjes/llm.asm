@@ -36,7 +36,7 @@ $(BUILD)/pretok.o: $(SHARED)/pretok.asm $(SHARED)/unicode.inc | $(BUILD)
 	(cd $(SHARED) && nasm $(ASMFLAGS) -Werror -f elf64 -o $(CURDIR)/$@ pretok.asm)
 $(BUILD)/math.o: $(SHARED)/math.asm $(SHARED)/isa.inc | $(BUILD)
 	$(ASM) -o $@ $<
-$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/strfmt.inc $(SHARED)/constants.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/qwen35: $(OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^

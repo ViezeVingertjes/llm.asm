@@ -17,7 +17,7 @@ $(BUILD)/main.o: main.asm gguf.inc plan.inc tui.inc $(SHARED)/constants.inc | $(
 # Rebuild what SSE2 changes when it changes.
 $(BUILD)/isa.flags: FORCE | $(BUILD)
 	@echo 'SSE2=$(SSE2)' | cmp -s - $@ || echo 'SSE2=$(SSE2)' > $@
-$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc $(SHARED)/sse2_compat.inc $(BUILD)/isa.flags | $(BUILD)
+$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/strfmt.inc $(SHARED)/constants.inc $(SHARED)/sse2_compat.inc $(BUILD)/isa.flags | $(BUILD)
 	$(NASM) $(ASMFLAGS) -o $@ $<
 $(BUILD)/weight_layout.o: $(BASE)/gguf_loader.asm $(BASE)/gguf_consts.inc $(SHARED)/constants.inc $(SHARED)/sse2_compat.inc $(SHARED)/f16_sse2.inc $(BUILD)/isa.flags | $(BUILD)
 	$(NASM) $(ASMFLAGS) -o $@ $<
