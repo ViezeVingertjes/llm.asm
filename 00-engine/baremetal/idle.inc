@@ -276,6 +276,13 @@ cpu_spin:
 ; Sleeps between polls, except after a burst: at line rate a 1 ms nap costs most
 ; of the receive ring. Single frames (LAN broadcasts) wait for the next poll.
 net_idle_4ms:
+    cmp byte [net_up],0
+    jne .serve
+    cmp byte [idle_ready],0
+    je .serve
+    mov edi,4                           ; no network: one sleep will do
+    jmp cpu_idle_ms
+.serve:
     push rbx
     push r12
     call net_now_ms

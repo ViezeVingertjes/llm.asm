@@ -107,8 +107,10 @@ def run(scenario):
 
             status, _ = command(guest, "idle")
             values = dict((k, int(v, 16)) for k, v in re.findall(r"(\w+)=([0-9A-F]{16})", status))
-            # Naps of 1 ms over the 5 s at the prompt; far fewer means they run long
-            assert values["sleeps"] > 2000 if sleeps else values["sleeps"] == 0, status
+            # Naps of 1 ms, or 4 ms without a NIC, over the 5 s at the prompt; far fewer
+            # means they run long
+            least = 2000 if scenario in ("net", "lan") else 800
+            assert values["sleeps"] > least if sleeps else values["sleeps"] == 0, status
             assert values["ticks"] >= values["sleeps"] and values["stray"] == 0, status
             assert values["x2apic"] == (scenario == "x2apic"), status
             cpus, _ = command(guest, "cpus")
