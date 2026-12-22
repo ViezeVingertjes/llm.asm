@@ -810,6 +810,7 @@ net_print_status:
 ; ----------------------------------------------------------------------------
 ; net_stack_init() - Initializes NIC, ARP/TCP tables, acquires DHCP/static IP
 ; ----------------------------------------------------------------------------
+%define NET_LINK_WAIT_MS    15000
 net_stack_init:
     push rbx
     push r12
@@ -850,6 +851,19 @@ net_stack_init:
 
     mov byte [net_up],1
 
+    ; The PHY negotiates again after a driver's reset: several seconds on a cable
+    ; that only does 100 Mbps. DHCP's own time limit starts once the link is up.
+    call net_now_ms
+    lea r12,[rax+NET_LINK_WAIT_MS]
+.link:
+    call net_link_status
+    test eax,eax
+    jnz .link_up
+    pause
+    call net_now_ms
+    cmp rax,r12
+    jb .link
+.link_up:
     ; Acquire IP via real DHCPv4 (or fall back cleanly to 192.168.1.250/24)
     say k_net_dhcp_start
     call net_dhcp_acquire
