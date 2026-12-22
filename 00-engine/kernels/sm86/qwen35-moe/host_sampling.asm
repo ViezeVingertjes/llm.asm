@@ -88,6 +88,86 @@ sample_numbers:
     dec r15
     jmp .loop
 
+; rax = sort key of logit ecx: larger for a larger logit, then for a lower id
+%macro SAMPLE_KEY 0
+    mov eax,[r12+rcx*4]
+    cdq
+    or edx,0x80000000
+    xor eax,edx
+    shl rax,32
+    mov edx,ecx
+    not edx
+    or rax,rdx
+%endmacro
+
+; Keep the r8d (<= r13d) largest keys of the r13d logits at r12 in [sample_heap],
+; largest first, which is also a valid heap. Few blocks of 16 have a logit that
+; reaches the lowest key kept; the others cost one comparison.
+sample_top:
+    lea r10,[sample_heap]
+    mov rdi,r10
+    xor eax,eax
+    mov ecx,r8d
+    rep stosq
+    lea r9,[rdi-8]                  ; the lowest key kept
+.limit:
+    mov eax,[r9+4]
+    xor eax,0x80000000              ; as a signed number
+    movd xmm3,eax
+    pshufd xmm3,xmm3,0
+.block:
+    mov r11d,r13d
+    lea eax,[rcx+16]
+    cmp eax,r13d
+    ja .tail
+    pcmpeqd xmm2,xmm2
+%assign SCAN 0
+%rep 4
+    movups xmm0,[r12+rcx*4+SCAN]
+    movdqa xmm1,xmm0                ; the key's upper half, as a signed number
+    psrad xmm1,31
+    psrld xmm1,1
+    pxor xmm0,xmm1
+    movdqa xmm1,xmm3
+    pcmpgtd xmm1,xmm0
+    pand xmm2,xmm1
+%assign SCAN SCAN+16
+%endrep
+    pmovmskb edx,xmm2
+    cmp edx,0xffff                  ; all below the limit
+    jne .some
+    mov ecx,eax
+    jmp .block
+.some:
+    mov r11d,eax
+.tail:
+    cmp ecx,r11d
+    jae .ret
+.one:
+    SAMPLE_KEY
+    cmp rax,[r9]
+    jbe .next
+    mov rdi,r9
+.shift:
+    cmp rdi,r10
+    je .put
+    mov rsi,[rdi-8]
+    cmp rsi,rax
+    jae .put
+    mov [rdi],rsi
+    sub rdi,8
+    jmp .shift
+.put:
+    mov [rdi],rax
+.next:
+    inc ecx
+    cmp ecx,r11d
+    jb .one
+    cmp ecx,r13d
+    jb .limit
+.ret:
+    ret
+
 ; A max heap orders finite FP32 logits and breaks ties by ascending token ID.
 ; EAX is the hole, RDX the entry to insert, R8D the current heap size.
 sample_sift:
@@ -425,6 +505,23 @@ sample_logits:
     inc r10
     jmp .clear
 .heap:
+    ; For a small top-k one pass is enough. Not with a gate: it can ask for more.
+    cmp qword [sample_gate],0
+    jne .all
+%ifdef GPU_SAMPLE
+    test r14d,r14d
+    jnz .all
+%endif
+    mov r8d,[sample_k]
+    lea eax,[r8-1]
+    cmp eax,64
+    jae .all                        ; also k = 0: no limit
+    cmp r8d,r13d
+    ja .all
+    call sample_top
+    mov r13d,r8d
+    jmp .ready
+.all:
     xor ecx,ecx
 %ifdef GPU_SAMPLE
     xor edi,edi
@@ -436,14 +533,7 @@ sample_logits:
     shl ecx,6
 %endif
 .key:
-    mov eax,[r12+rcx*4]
-    cdq
-    or edx,0x80000000
-    xor eax,edx
-    shl rax,32
-    mov edx,ecx
-    not edx
-    or rax,rdx
+    SAMPLE_KEY
 %ifdef GPU_SAMPLE
     mov [sample_heap+rdi*8],rax
     inc ecx
