@@ -896,7 +896,14 @@ gg_upload:
     mov rdi, r13
     mov rsi, [rsp+16]
     call gpu_dma_copy
+%ifdef SM70                             ; its copy can fail
+    pop rcx
+    test rax, rax
+    js .dma_err
+    mov rax, rcx
+%else
     pop rax
+%endif
 .advance:
     add r13, rax
     sub r14, [rsp+24]
@@ -907,6 +914,9 @@ gg_upload:
 .end:
     sfence
     vzeroupper
+%ifdef SM70
+    xor eax, eax
+%endif
     add rsp, 48
     pop r15
     pop r14
@@ -915,6 +925,20 @@ gg_upload:
     pop rbx
     pop rbp
     ret
+%ifdef SM70
+.dma_err:
+    sfence
+    vzeroupper
+    mov rax, -1
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+%endif
 
 ; Row codec ABI: rsi = source, rdi = native destination, r15 = K.
 ; Advance both pointers and preserve rdx, r10 and callee-saved registers.
