@@ -526,6 +526,7 @@ k_os_coding_s:     db '[coding',0
 k_os_coding_e:     db ']',10,0
 k_os_reset_msg:    db '[OS reset to factory defaults]',10,0
 k_os_len_lim:      db 10,'[token limit reached]',0
+k_os_no_room:      db 10,'[too long for the context: conversation cleared]',0
 k_os_tls_on:       db '[Agent Tools: ON]',10,0
 k_os_c_temp:       db '/temp',0
 k_os_temp_0:       db 'Temperature ',0

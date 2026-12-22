@@ -9,6 +9,7 @@
 ; ============================================================================
 
 %define AGENT_MAX_TOOL_STEPS    10
+%define AGENT_CTX_TAIL          2       ; a cut-off reply still adds its last token and </think>
 %define AGENT_TOK_CAP           16384   ; 16384 * 4 = 64 KiB token buffer
 %define AGENT_TC_BUF_CAP        32768   ; 32 KiB raw <tool_call> payload
 %define AGENT_RESP_CAP          16384   ; 16 KiB tool JSON response
@@ -1775,6 +1776,10 @@ agent_run_steps:
     mov r12,[rsp+0]
     test r12,r12
     jz .fin_all
+    mov rax,[q35_hud_metrics+HM_CTX_POS]
+    lea rax,[rax+r12+AGENT_CTX_TAIL]
+    cmp rax,[q35_hud_metrics+HM_CTX_MAX]
+    ja .no_room
 
     mov dword [q35_hud_metrics+HM_INFERRING],1
     xor edi,edi
@@ -1915,7 +1920,7 @@ agent_run_steps:
     cmp rax,[rsp+8]
     jae .step_len_lim
     mov rax,[q35_hud_metrics+HM_CTX_POS]
-    inc rax
+    add rax,AGENT_CTX_TAIL
     cmp rax,[q35_hud_metrics+HM_CTX_MAX]
     jae .step_len_lim
 
@@ -2026,6 +2031,18 @@ agent_run_steps:
     add [ag_tot_prompt_toks],rax
     jmp .step_lp
 
+.no_room:
+    ; A prompt or tool result that does not fit. The turn is incomplete in the KV
+    ; cache, so the next one starts afresh.
+    call llm_hal_reset
+    mov byte [agent_kv_started],0
+    cmp dword [rsp+40],0
+    jne .llp_no_ui
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+    lea rdi,[k_os_no_room]
+    jmp .llp_say
+
 .step_len_lim:
     mov edi,r13d
     call llm_hal_commit_last
@@ -2115,6 +2132,7 @@ agent_run_steps:
     mov edi,CTAG_MUTED
     call wm_chat_set_tag
     lea rdi,[k_os_len_lim]
+.llp_say:
     call wm_chat_puts
     mov edi,CTAG_TEXT
     call wm_chat_set_tag
