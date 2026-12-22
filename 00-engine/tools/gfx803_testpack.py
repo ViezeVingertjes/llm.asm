@@ -886,6 +886,14 @@ def t_misc_q4(p):
             dict(init=pu(ids), arg=0x18)])
 
 
+def t_embed_q4k(p, k):
+    ids = [3, 0, 2]
+    raw, rows = kq_rows(p, "q4k", 4, k)
+    p.case(f"k_embed_q4k K={k}", "k_embed_q4k", (1, len(ids)), [(0x20, "Q", k), (0x28, "Q", k // 256 * 144)],
+           [dict(init=raw, arg=0x0, flags=VRAM), dict(expect=pf([v for t in ids for v in rows[t]]), arg=0x10),
+            dict(init=pu(ids), arg=0x18)])
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
@@ -998,6 +1006,9 @@ def main():
         t_kq_s(p, "q4k", 70, 2048, 1, 0)
         t_kq_s(p, "q5k", 9, 4096, 1, 1)
         t_kq_s(p, "q5k", 38, 512, 2, 3)
+    if "k_embed_q4k" in p.k:
+        t_embed_q4k(p, 4096)
+        t_embed_q4k(p, 256)
     if "k_gemv_q8_r2k8" in p.k:
         t_q8_r2k8(p, 98, 8192)
         t_q8_r2k8(p, 66, 4096)

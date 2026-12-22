@@ -42,6 +42,7 @@
 G8_TL_MAX equ 64*40 + 16
 %define G8_L_QKV 16                ; host_graph.asm FIELD QKV (checked there)
 G8_CTX_RESERVE equ (260+350)<<20   ; per card past its weights: activations, DeltaNet state, slack
+G8_CTX_RESERVE_DENSE equ 260<<20   ; the same for a model without experts
 
 section .rodata
 g8_m_hdr: db 'gfx803: model split over ',0
@@ -689,7 +690,11 @@ g8_ctx_size:
     mov r13,[rcx+rbx*8]
 .free:
     mov rax,[g8_w_bytes+rbx*8]
-    add rax,G8_CTX_RESERVE
+    mov edx,G8_CTX_RESERVE
+    mov ecx,G8_CTX_RESERVE_DENSE
+    cmp qword [experts],0
+    cmove edx,ecx
+    add rax,rdx
     sub r13,rax
     jbe .floor
     xor ecx,ecx                         ; full-attention layers on this card

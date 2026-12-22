@@ -18,7 +18,13 @@
 %define SIM_SLOW  1
 %define SIM_CRASH 2
 %define SIM_HANG  3
+; -DSIM_VRAM_MIB=8192: the size of a real card, to check that a real model and its
+; context fit. The RAM must be zero already, and what is copied past the BAR is dropped.
+%ifdef SIM_VRAM_MIB
+%define SIM_VRAM_PAGES (SIM_VRAM_MIB*256)
+%else
 %define SIM_VRAM_PAGES 0x20000          ; 512 MiB
+%endif
 
 ; Before ExitBootServices
 sim_reserve:
@@ -28,25 +34,32 @@ sim_reserve:
     lea rcx,[m2_vram_cur]
     boot_call 40
     checked
-    mov rax,[m2_vram_cur]
-    add rax,SIM_VRAM_PAGES*4096
+    mov rax,SIM_VRAM_PAGES*4096
+    add rax,[m2_vram_cur]
     mov [m2_vram_limit],rax
     ret
 
 %ifdef GPU_TARGET_POLARIS
 SIM_FB_MC equ 0xf400000000              ; where the RX 580 has its VRAM
+%ifdef SIM_VRAM_MIB
+SIM_BAR   equ 256<<20
+%else
 SIM_BAR   equ SIM_VRAM_PAGES*4096/2     ; half of it behind the BAR
+%endif
 
 ; In place of gpu_probe: what the bring-up leaves for pol_run_qwen35
 sim_probe:
     say k_sim_gpu
     mov rdi,[m2_vram_cur]
     mov [pol_vram_bar],rdi
+%ifndef SIM_VRAM_MIB
     mov ecx,SIM_VRAM_PAGES*4096/8
     xor eax,eax
     rep stosq
+%endif
     mov qword [pol_vram_bar_len],SIM_BAR
-    mov qword [pol_vram_bytes],SIM_VRAM_PAGES*4096
+    mov rax,SIM_VRAM_PAGES*4096
+    mov [pol_vram_bytes],rax
     mov rdi,SIM_FB_MC
     mov [pol_fb_mc],rdi
     mov [m2_vram_cur],rdi
@@ -55,7 +68,7 @@ sim_probe:
     ; Only the GPU reaches the rest on a real card. Here sim_copy does.
     mov rsi,[pol_vram_bar]
     add rsi,SIM_BAR
-    mov r8d,SIM_BAR/4096
+    mov r8d,SIM_VRAM_PAGES-SIM_BAR/4096
     xor r9d,r9d
     call map_pages
     mov rax,[pol_sys_pa]
@@ -112,8 +125,14 @@ sim_copy:
     cmp qword [http_req_count],0
     jne .ret
 %endif
+%ifdef SIM_VRAM_MIB
+    mov rcx,SIM_FB_MC+SIM_BAR
+    cmp rdi,rcx
+    jae .dropped
+%endif
     mov rcx,rdx
     rep movsb
+.dropped:
     mov eax,1
 .ret:
     ret

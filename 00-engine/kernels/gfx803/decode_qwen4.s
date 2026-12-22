@@ -24569,6 +24569,97 @@ k_embed_iq4nl:
     s_endpgm
 
 // ----------------------------------------------------------------------------
+// k_embed_q4k: token embedding from Q4_K rows of any length; a lane takes 32
+// columns (half a nibble plane) at a time. Arguments as k_embed_iq4nl
+// grid = (1, batch), block = 64
+// @k k_embed_q4k vgpr=36 sgpr=64 lds=0 block=64
+.p2align 8
+k_embed_q4k:
+    s_load_dwordx8 s[24:31], s[0:1], 0x0        // w - y ids
+    s_load_dwordx4 s[32:35], s[0:1], 0x20       // K, row
+    s_waitcnt lgkmcnt(0)
+    BUF s4, s5, s6, s7, s24, s25
+    BUF s12, s13, s14, s15, s28, s29
+    BUF s16, s17, s18, s19, s30, s31
+    s_lshl_b32 s36, s3, 2
+    v_mov_b32 v1, s36
+    buffer_load_dword v1, v1, s[16:19], 0 offen glc
+    s_waitcnt vmcnt(0)
+    v_readfirstlane_b32 s36, v1
+    s_mul_i32 s36, s36, s34                     // row base
+    s_mul_i32 s37, s3, s32
+    s_lshl_b32 s37, s37, 2                      // y + b*K*4
+    s_lshr_b32 s38, s32, 5                      // 32-column pieces per row
+    s_mov_b32 s39, 0x3f3f3f3f
+    s_mov_b32 s42, 0x30303030
+    s_mov_b32 s43, 0x0f0f0f0f
+.Lq4ke_piece:
+    v_cmp_gt_u32 vcc, s38, v0
+    s_and_saveexec_b64 s[40:41], vcc
+    s_cbranch_execz .Lq4ke_end
+    v_lshrrev_b32 v1, 3, v0
+    v_mul_u32_u24 v1, 144, v1
+    v_add_u32 v1, vcc, s36, v1                  // block: d, dmin, 12 B scales, 128 B quants
+    v_bfe_u32 v2, v0, 1, 2
+    v_lshlrev_b32 v2, 5, v2
+    v_add_u32 v2, vcc, v1, v2                   // this piece's 32 bytes, less 16
+    buffer_load_dwordx4 v[4:7], v1, s[4:7], 0 offen
+    buffer_load_dwordx4 v[8:11], v2, s[4:7], 0 offen offset:16
+    buffer_load_dwordx4 v[12:15], v2, s[4:7], 0 offen offset:32
+    s_waitcnt vmcnt(0)
+    // the 6-bit scale and min of pieces 0-3 (v16, v17) or 4-7 (v18, v19)
+    v_and_b32 v16, s39, v5
+    v_and_b32 v17, s39, v6
+    v_lshrrev_b32 v18, 2, v5
+    v_and_b32 v18, s42, v18
+    v_and_b32 v20, s43, v7
+    v_or_b32 v18, v18, v20
+    v_lshrrev_b32 v19, 2, v6
+    v_and_b32 v19, s42, v19
+    v_lshrrev_b32 v20, 4, v7
+    v_and_b32 v20, s43, v20
+    v_or_b32 v19, v19, v20
+    v_and_b32 v20, 4, v0
+    v_cmp_ne_u32 vcc, 0, v20
+    v_cndmask_b32 v16, v16, v18, vcc
+    v_cndmask_b32 v17, v17, v19, vcc
+    v_and_b32 v20, 3, v0
+    v_lshlrev_b32 v20, 3, v20
+    v_bfe_u32 v16, v16, v20, 8
+    v_bfe_u32 v17, v17, v20, 8
+    v_cvt_f32_u32 v16, v16
+    v_cvt_f32_u32 v17, v17
+    v_cvt_f32_f16 v18, v4
+    v_lshrrev_b32 v19, 16, v4
+    v_cvt_f32_f16 v19, v19
+    v_mul_f32 v16, v16, v18                     // scale
+    v_mul_f32 v17, v17, v19                     // min
+    v_and_b32 v20, 1, v0
+    v_lshlrev_b32 v20, 2, v20                   // low or high nibbles
+    v_lshlrev_b32 v3, 7, v0
+    v_add_u32 v3, vcc, s37, v3
+.irp q, 8, 9, 10, 11, 12, 13, 14, 15
+    v_lshrrev_b32 v21, v20, v\q
+    v_and_b32 v21, s43, v21
+    v_cvt_f32_ubyte0 v24, v21
+    v_cvt_f32_ubyte1 v25, v21
+    v_cvt_f32_ubyte2 v26, v21
+    v_cvt_f32_ubyte3 v27, v21
+    v_mad_f32 v24, v24, v16, -v17
+    v_mad_f32 v25, v25, v16, -v17
+    v_mad_f32 v26, v26, v16, -v17
+    v_mad_f32 v27, v27, v16, -v17
+    buffer_store_dwordx4 v[24:27], v3, s[12:15], 0 offen offset:16 * (\q - 8)
+    s_nop 1                                     // the store still reads v[24:27]
+.endr
+    v_add_u32 v0, vcc, 64, v0
+    s_mov_b64 exec, s[40:41]
+    s_branch .Lq4ke_piece
+.Lq4ke_end:
+    s_waitcnt vmcnt(0)
+    s_endpgm
+
+// ----------------------------------------------------------------------------
 // k_rmsnorm_sigmoid_heads: per 128-wide head, y = x * rsqrt(mean(x^2) + eps)
 // * w * sigmoid(z)  (Qwen4 GDN output norm)
 // grid = (hvalue, T, 1), block = 128
