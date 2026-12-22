@@ -2236,6 +2236,7 @@ agent_run_tui_turn:
     ; If fresh KV -> emit System Prompt with native Qwen4 Reasoning effort line (+ OS tools when tools_en == 1)!
     cmp byte [agent_kv_started],0
     jne .cont_kv
+    call llm_hal_reset                  ; an HTTP chat may have left its conversation
     mov byte [agent_kv_started],1
     mov byte [agent_need_im_end],0
     ; Build system prompt in agent_tool_resp scratch buffer (16 KiB)
