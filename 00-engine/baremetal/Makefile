@@ -26,6 +26,13 @@ NVPROBE := build/nvprobe
 NET_DEPS := $(wildcard hal/*.inc drivers/net_*/*.inc drivers/usb_xhci/*.inc net/*.inc)
 
 ifeq ($(GPU_DRIVER),amd_polaris10)
+# This machine's own clock tables, if captured. Without them the card stays at its
+# boot clocks, about four times slower. Each is used only on the card it is from.
+ifneq ($(wildcard drivers/amd_polaris10/boards/local.inc),)
+BAREMETAL_DEFINES += -DPOL_DPM_LOCAL
+endif
+# and its other settings, such as -DPOL_M4_PWR_LIMIT_W=<W>
+-include drivers/amd_polaris10/boards/local.mk
 # AMD Polaris: one EFI image with the RLC/MEC/SDMA/SMC microcode linked in, no ESP payloads.
 AMD_FW_DIR ?= /lib/firmware/amdgpu
 POLARIS_FW := $(addprefix build/polaris10_,$(addsuffix .bin,rlc mec ce pfp me sdma sdma1 smc smc_sk k_smc k2_smc))

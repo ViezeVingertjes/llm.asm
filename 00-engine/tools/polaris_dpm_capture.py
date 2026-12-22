@@ -27,8 +27,7 @@ card that is not stable at its top level); default all of them.
 The output is one board descriptor. The tables hold this chip's fused
 voltages: they are only valid on this machine, for the card at that PCI
 address. Captures stay local: list them in the git-ignored
-drivers/amd_polaris10/boards/local.inc and build with -DPOL_DPM_LOCAL (see
-polaris_dpm_board.inc).
+drivers/amd_polaris10/boards/local.inc (see polaris_dpm_board.inc).
 """
 import glob
 import os
