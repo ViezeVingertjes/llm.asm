@@ -1,4 +1,7 @@
 %include "efi_header.inc"
+%ifndef CPU_FAULT_TEST
+%define CPU_FAULT_TEST 0                ; 1 and 2: CPUs crash on purpose, see loader_qemu.py
+%endif
 %define EFI_ERROR 0x8000000000000000
 %define UC_BITS 0x18
 %define WC_BITS 0x80

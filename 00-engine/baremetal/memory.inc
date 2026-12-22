@@ -453,7 +453,7 @@ memory_status:
     test rax,rax
     jz .here
     mov rdi,rax
-%ifdef CPU_FAULT_TEST
+%if CPU_FAULT_TEST
     lea rsi,[.free_twice]
     inc qword [memory_faults]
     cmp qword [memory_faults],2
@@ -470,7 +470,7 @@ memory_status:
 %endif
     mov edx,1
     call cpu_run
-%ifdef CPU_FAULT_TEST
+%if CPU_FAULT_TEST
     mov rdi,rbx                         ; or heap_test could get the page it frees
     call cpu_wait
     xor edi,edi
@@ -501,7 +501,7 @@ memory_status:
     pop r12
     pop rbx
     jmp nl
-%ifdef CPU_FAULT_TEST
+%if CPU_FAULT_TEST
 .free_twice:
     mov edi,2
     mov rsi,-1

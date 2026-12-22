@@ -31,10 +31,8 @@ HEAP_CLASSES    equ 8
 heap_free: resq HEAP_CLASSES            ; lists of free small blocks
 heap_pages: resq 1                      ; pages cut into small blocks
 memory_lock: resb 16                    ; LOCK_SIZE
-%ifdef CPU_FAULT_TEST
 memory_faults: resq 1                   ; times the `memory` command made a CPU crash
 memory_kept: resq 1                     ; block that one of them freed in the wrong way
-%endif
 retry_seen: resq 1
 ga102_count: resq 1
 width: resd 1
@@ -54,6 +52,7 @@ boot_cpu_id: resd 1
 threads_cpu: resd 1                     ; APIC ID of the CPU that runs threads, or -1
 threads_rsp: resq 1                     ; its stack outside of them
 threads_ready: resq 2
+threads_until: resq 1                   ; no wait ends before this time in ms, -1: none
 sched_lock: resb 16                     ; LOCK_SIZE
 thread_cur: resq 1
 sleep_sem: resb 24

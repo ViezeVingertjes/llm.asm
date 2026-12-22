@@ -1,12 +1,14 @@
 """Boot the loader in QEMU/OVMF without a GPU: CPU start-up, threads, idle sleep, input, HTTP.
 
-usage: loader_qemu.py EFI LOG [--scenario NAME] [--max-idle PERCENT] [--fault-efi EFI] [--tcg]
+usage: loader_qemu.py EFI LOG [--scenario NAME] [--max-idle PERCENT] [--fault-efi EFI EFI] [--tcg]
 
 Scenarios (default: all that this host can run):
   plain   four CPUs: each must run a job, then sleep; no NIC
-  fault   as plain with EFI built with -DCPU_FAULT_TEST: the job crashes on one
-          CPU, a thread overruns its stack on the next, and four more misuse the
-          page allocator; the rest must carry on (needs --fault-efi)
+  fault1  EFI built with -DCPU_FAULT_TEST=1: the job crashes on one CPU, a thread
+          overruns its stack on the next, and four more misuse the page allocator;
+          the rest must carry on (needs --fault-efi)
+  fault2  the same with -DCPU_FAULT_TEST=2: instead of the overrun, a CPU crashes
+          with the scheduler's lock while the boot CPU runs a thread
   net     one CPU, e1000: HTTP must still answer while the prompt sleeps
   lan     as net, on a segment with 100 broadcast frames per second
   x2apic  four CPUs, firmware hands over in x2APIC mode (KVM only)
@@ -30,12 +32,14 @@ import time
 from qemu_guest import boot, kvm_usable
 
 PROMPT = b"m0> "
+SCENARIOS = ("plain", "fault1", "fault2", "net", "lan", "x2apic", "c1e")
+FAULTS = {"fault1": "E", "fault2": "6"}     # and the exception that ends the threads
 ap = argparse.ArgumentParser()
 ap.add_argument("efi")
 ap.add_argument("log")
-ap.add_argument("--scenario", choices=("plain", "fault", "net", "lan", "x2apic", "c1e"))
+ap.add_argument("--scenario", choices=SCENARIOS)
 ap.add_argument("--max-idle", type=float, default=15.0)
-ap.add_argument("--fault-efi")
+ap.add_argument("--fault-efi", nargs=len(FAULTS))
 ap.add_argument("--tcg", action="store_true", help="do not use KVM")
 a = ap.parse_args()
 kvm = not a.tcg and kvm_usable()
@@ -75,7 +79,8 @@ def fields(text):
 
 def run(scenario):
     with tempfile.TemporaryDirectory(prefix="loader-qemu-", dir=os.environ.get("TMPDIR")) as work:
-        options = {"cpus": {"plain": 4, "fault": 7, "x2apic": 4}.get(scenario, 1), "devices": ["-net", "none"]}
+        fault = scenario in FAULTS
+        options = {"cpus": 7 if fault else 4 if scenario in ("plain", "x2apic") else 1, "devices": ["-net", "none"]}
         if scenario == "net":
             options.update(http=True, devices=[])
         if scenario == "lan":
@@ -87,7 +92,7 @@ def run(scenario):
             options["devices"] += ["-device", "intel-iommu,intremap=on,eim=on"]
         if scenario == "c1e":
             options["cpu"] = "phenom,vendor=AuthenticAMD"
-        guest = boot(scenario, a.fault_efi if scenario == "fault" else a.efi, work, kvm, **options)
+        guest = boot(scenario, dict(zip(FAULTS, a.fault_efi))[scenario] if fault else a.efi, work, kvm, **options)
         try:
             guest.wait_for(PROMPT, 60)
             stop = threading.Event()
@@ -108,19 +113,24 @@ def run(scenario):
             assert values["x2apic"] == (scenario == "x2apic"), status
             cpus, _ = command(guest, "cpus")
             found = fields(cpus)
-            good = guest.cpus - (scenario == "fault")
+            good = guest.cpus - fault
             assert found[-3:] == [guest.cpus, good, good], f"want {guest.cpus} CPUs found, {good} good: {cpus}"
             threads, _ = command(guest, "threads")
-            if scenario == "fault":
-                # The thread on the other CPU overran its stack: a page fault, and no more threads
-                assert "vector=000000000000000E" in threads and fields(threads)[-1] == 0, threads
+            if fault:
+                # A page fault from the overrun, or an invalid opcode; and no more threads
+                assert f"vector=000000000000000{FAULTS[scenario]}" in threads and fields(threads)[-1] == 0, threads
                 threads, _ = command(guest, "threads")
                 assert fields(threads) == [0, 0], f"threads ran after the crash: {threads}"
             else:
                 want = [15, 15 if guest.cpus > 1 else 0]
                 assert fields(threads) == want, f"want all four parts (F) passed: {threads}"
+            if scenario == "fault2":            # the rest is as in fault1
+                guest.type("shutdown\r")
+                assert guest.proc.wait(timeout=10) == 0
+                print(f"{scenario}: PASS", flush=True)
+                return
             memory, _ = command(guest, "memory", 30)
-            if scenario == "fault":
+            if fault:
                 # One CPU after the other frees pages twice, the middle of a block, and
                 # a page of the kernel: invalid opcode, and nothing lost
                 for memory in memory, command(guest, "memory", 30)[0], command(guest, "memory", 30)[0]:
@@ -152,7 +162,7 @@ def run(scenario):
 
             result, _ = command(guest, "selftest", 30)
             assert "exception vector=0000000000000003" in result and "selftest PASS" in result, result
-            if scenario == "fault":
+            if fault:
                 # Another CPU crashes while it changes the free lists: only that memory is lost
                 memory, _ = command(guest, "memory", 30)
                 assert "vector=0000000000000006" in memory and fields(memory)[-1] == 1, memory
@@ -167,9 +177,9 @@ def run(scenario):
 
 open(a.log, "wb").close()
 failed = False
-for name in [a.scenario] if a.scenario else ["plain", "fault", "net", "lan", "x2apic", "c1e"]:
-    if name == "fault" and not a.fault_efi:
-        print("fault: SKIP (needs --fault-efi)")
+for name in [a.scenario] if a.scenario else SCENARIOS:
+    if name in FAULTS and not a.fault_efi:
+        print(f"{name}: SKIP (needs --fault-efi)")
         continue
     if name == "x2apic" and not kvm:
         print("x2apic: SKIP (needs KVM)")

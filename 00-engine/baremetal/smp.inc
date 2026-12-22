@@ -129,14 +129,8 @@ cpu_dead:
     jnc .ret
     add rax,[cpu_areas]
     call memory_cpu_dead
-    cmp dword [threads_busy],0
-    je .mark
-    mov ecx,[rax+CPU_ID]
-    cmp ecx,[threads_cpu]
-    jne .mark
-    mov dword [threads_dead],1
-.mark:
     mov dword [rax+CPU_STATE],CPU_DEAD
+    jmp threads_cpu_dead
 .ret:
     ret
 
@@ -232,6 +226,9 @@ smp_prepare:
     pop rbx
     ret
 
+; edx = APIC ID of a CPU: end its HLT
+wake_cpu:
+    mov eax,ICR_FIXED|VEC_WAKE
 ; eax = ICR low half, edx = destination APIC ID
 send_ipi:
     push rcx
@@ -401,8 +398,7 @@ cpu_run:
     mov [rdi+CPU_ARG],rdx
     mov dword [rdi+CPU_STATE],CPU_BUSY
     mov edx,[rdi+CPU_ID]
-    mov eax,ICR_FIXED|VEC_WAKE
-    jmp send_ipi
+    jmp wake_cpu
 
 ; rdi = area given to cpu_run -> rax = the function's result, or CF = 1 if it
 ; crashed
@@ -515,8 +511,7 @@ ap_start:
     mov [r12+CPU_ARG],rax
     mov dword [r12+CPU_STATE],CPU_READY
     mov edx,[boot_cpu_id]
-    mov eax,ICR_FIXED|VEC_WAKE          ; it may sleep until this job is done
-    call send_ipi
+    call wake_cpu                       ; it may sleep until this job is done
     jmp .idle
 
 ; The `cpus` command: every CPU at once computes a sum that depends on its own
@@ -572,7 +567,7 @@ smp_status:
 
 ; rdi = n -> rax = 1 + ... + n + APIC ID of the CPU that runs it
 smp_test_job:
-%ifdef CPU_FAULT_TEST
+%if CPU_FAULT_TEST
     mov rax,rsp                         ; crash on the first started CPU only
     sub rax,[cpu_areas]
     cmp rax,CPU_AREA

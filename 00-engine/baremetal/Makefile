@@ -53,9 +53,12 @@ build/gfx803_tests.bin: build/gfx803_kernels.inc ../tools/gfx803_testpack.py
 .PHONY: loader-test
 # Boots without a GPU: every CPU must run a job, and the idle prompt must sleep
 # and still answer keys and HTTP.
-loader-test: build/BOOTX64.EFI
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DCPU_FAULT_TEST -f bin loader.asm -o build/cpu-fault.EFI
-	python3 tests/loader_qemu.py $< build/loader.log --fault-efi build/cpu-fault.EFI
+loader-test: build/BOOTX64.EFI build/cpu-fault1.EFI build/cpu-fault2.EFI
+	python3 tests/loader_qemu.py $< build/loader.log --fault-efi $(filter-out $<,$^)
+
+# Depends on the plain image, and so on everything that goes into it
+build/cpu-fault%.EFI: build/BOOTX64.EFI
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DCPU_FAULT_TEST=$* -f bin loader.asm -o $@
 
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@

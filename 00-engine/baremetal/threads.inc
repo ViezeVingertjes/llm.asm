@@ -9,8 +9,9 @@
 ; count 1 is a mutex; waiting with a time limit on one that ends the thread
 ; makes a periodic timer.
 ;
-; A crash on a started CPU that runs threads ends them for good: threads_run then
-; refuses, and sem_up does nothing.
+; A crash on a started CPU that runs threads, or that holds the scheduler's lock,
+; ends all threads for good: threads_run returns and then refuses, and sem_up does
+; nothing.
 ; ============================================================================
 
 ; Each THREAD_AREA is an unmapped page, which an overrun of the stack hits, then
@@ -44,17 +45,46 @@ threads_init:
     dec ebx
     jnz .next
     mov dword [threads_cpu],-1
+    mov qword [threads_until],-1
     pop rbx
     ret
 
-; The queues, counts and states below change under this lock only. A CPU that
-; crashed may hold it for ever, but nobody uses them after that.
+; The queues, counts and states below change under this lock only. After a crash
+; nobody uses them any more: this does not return to a thread or threads_run then,
+; but ends threads_run. Elsewhere it returns ZF = 0, without the lock.
 sched_acquire:
     spin_acquire sched_lock,[threads_dead]
+    cmp dword [threads_dead],0
+    jne .dead
+    ret
+.dead:
+    this_apic_id
+    cmp eax,[threads_cpu]
+    jne .ret
+    mov dword [threads_cpu],-1
+    mov rsp,[threads_rsp]
+    stc
+    jmp threads_run.restore
+.ret:
     ret
 
 sched_release:
     spin_release sched_lock
+    ret
+
+; rax = CPU_AREA of a CPU that crashed. If it ran threads or held the lock, there
+; are no more threads.
+threads_cpu_dead:
+    mov edx,[threads_cpu]               ; -1 if there are no threads
+    cmp edx,[rax+CPU_ID]
+    je .dead
+    cmp [sched_lock+LOCK_OWNER],rax
+    jne .ret
+.dead:
+    mov dword [threads_dead],1
+    cmp edx,-1
+    jne wake_cpu                        ; it may be asleep, and must stop them
+.ret:
     ret
 
 ; rdi = queue, rax = thread. Clobbers rcx.
@@ -105,7 +135,7 @@ threadq_remove:
 
 ; rdi = function, rsi = its argument (in rdi there). Runs it as a thread on this
 ; CPU, and all threads started since, until the last one ends. CF = 1 if some CPU
-; runs threads already, or crashed doing so.
+; runs threads already, or after a crash.
 threads_run:
     mov eax,1
     xchg [threads_busy],eax
@@ -122,6 +152,7 @@ threads_run:
     this_apic_id
     mov [threads_cpu],eax
 .start:
+    mov [threads_rsp],rsp
     call thread_start
 .next:
     call sched_acquire
@@ -132,7 +163,9 @@ threads_run:
     jz .idle
     call sched_release
     mov [thread_cur],rax
-    call .resume                        ; until it calls thread_switch
+    mov rsp,[rax+T_RSP]
+    jmp .restore
+.switched:                              ; the thread called thread_switch
     mov rax,[thread_cur]
     cmp dword [rax+T_STATE],THREAD_ENDED
     jne .next
@@ -144,9 +177,10 @@ threads_run:
     je .done
     mov dword [threads_asleep],1
     call sched_release
-    test edx,edx
-    jz .no_limit
-    call cpu_idle
+    cmp rdx,-1
+    je .no_limit
+    mov rdi,rdx
+    call cpu_idle_ms
     jmp .awake
 .no_limit:
     call cpu_halt                       ; only sem_up elsewhere can end this
@@ -155,16 +189,13 @@ threads_run:
     jmp .next
 .done:
     call sched_release
-    mov dword [threads_cpu],-1          ; first: cpu_dead reads both
+    mov dword [threads_cpu],-1          ; first: after this others may set it
     mov dword [threads_busy],0
     clc
     jmp .restore
 .busy:
     stc
     ret
-.resume:
-    mov [threads_rsp],rsp
-    mov rsp,[rax+T_RSP]
 .restore:
     pop r15
     pop r14
@@ -185,16 +216,22 @@ thread_switch:
     mov rax,[thread_cur]
     mov [rax+T_RSP],rsp
     mov rsp,[threads_rsp]
-    ret
+    jmp threads_run.switched
 
-; End the waits whose time is over -> edx = 1 if others have a time limit
+; End the waits whose time is over -> rdx = ms to the next one, or -1
 wake_sleepers:
     push rbx
     push r12
     push r13
+    mov rdx,-1
+    mov r13,[threads_until]
+    cmp r13,rdx
+    je .ret                             ; nobody has a time limit
     call net_now_ms
     mov r12,rax
-    xor r13d,r13d
+    cmp r12,r13
+    jb .left
+    mov r13,rdx
     lea rbx,[threads_area+THREAD_AREA-T_SIZE]
 .next:
     mov rax,[rbx+T_WAKE]
@@ -202,7 +239,8 @@ wake_sleepers:
     jz .skip
     cmp r12,rax
     jae .wake
-    mov r13d,1
+    cmp r13,rax
+    cmova r13,rax
     jmp .skip
 .wake:
     mov qword [rbx+T_WAKE],0
@@ -217,7 +255,14 @@ wake_sleepers:
     lea rax,[threads_area+THREAD_MAX*THREAD_AREA]
     cmp rbx,rax
     jb .next
-    mov edx,r13d
+    mov [threads_until],r13
+    mov rdx,-1
+    cmp r13,rdx
+    je .ret
+.left:
+    mov rdx,r13
+    sub rdx,r12
+.ret:
     pop r13
     pop r12
     pop rbx
@@ -298,6 +343,9 @@ sem_down_ms:
     call net_now_ms
     lea rax,[rax+rsi+1]                 ; + 1: part of this ms is over
     mov [rdx+T_WAKE],rax
+    cmp rax,[threads_until]
+    jae .wait
+    mov [threads_until],rax
 .wait:
     call sched_release
     call thread_switch
@@ -309,8 +357,7 @@ sem_down_ms:
 sem_up:
     test byte [rdi],0                   ; a bad address must not crash with the lock
     call sched_acquire
-    cmp dword [threads_dead],0
-    jne sched_release
+    jne .ret
     call threadq_pop
     test rax,rax
     jnz .wake
@@ -328,8 +375,7 @@ sem_up:
     cmp dword [cpu_count],0
     je .ret                             ; called by a handler: the HLT is over
     mov edx,[threads_cpu]
-    mov eax,ICR_FIXED|VEC_WAKE
-    jmp send_ipi
+    jmp wake_cpu
 .ret:
     ret
 
@@ -349,6 +395,27 @@ threads_status:
     test rax,rax
     jz .print
     mov rbx,rax
+%if CPU_FAULT_TEST == 2
+    mov rdi,rbx
+    lea rsi,[.crash_locked]             ; while a thread here waits for ever
+    call cpu_run
+    lapic_set LAPIC_TMR_INIT,0          ; only the crash may wake this CPU
+    lea rdi,[sem_down]                  ; waits for ever
+    lea rsi,[test_sem]
+    call threads_run
+    setnc r12b                          ; it must report the crash
+    jmp .wait
+.crash_locked:
+    pause
+    cmp dword [threads_dead],0
+    jne .crashed                        ; no thread will wait any more
+    cmp dword [threads_asleep],0
+    je .crash_locked
+    call sched_acquire
+    ud2
+.crashed:
+    ret
+%endif
     mov dword [test_asks],0
     mov dword [test_passed],0
     mov rdi,rbx
@@ -389,14 +456,14 @@ threads_status:
     pop rbx
     jmp nl
 .job:
-%ifdef CPU_FAULT_TEST
+%if CPU_FAULT_TEST
     lea rdi,[.overrun]
 %else
     lea rdi,[threads_test]
 %endif
     xor esi,esi
     jmp threads_run
-%ifdef CPU_FAULT_TEST
+%if CPU_FAULT_TEST
 .overrun:
     call sched_acquire
 .deeper:
@@ -437,11 +504,16 @@ threads_test:
     ; 2: a wait that nobody ends takes its time, and one that a thread ends does not
     call net_now_ms
     mov rbx,rax
+    push qword [idle_sleeps]
     lea rdi,[test_done]
     mov esi,20
     call sem_down_ms
+    pop rcx
     test eax,eax
     jnz .raises
+    sub rcx,[idle_sleeps]
+    cmp rcx,-4                          ; asleep in one go, or nearly
+    jl .raises
     call net_now_ms
     sub rax,rbx
     cmp rax,20
@@ -460,6 +532,11 @@ threads_test:
     call sem_down_ms
     test eax,eax
     jz .raises
+    lea rdi,[thread_sleep]              ; its end must not cancel this longer sleep
+    mov esi,10
+    call thread_start
+    mov edi,30
+    call thread_sleep
     or dword [test_passed],2
 .raises:
     ; 3: every raise by someone else arrives
