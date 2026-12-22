@@ -51,6 +51,9 @@ engine_args: resq 2
 engine_rsp: resq 1                      ; stack to unwind to while a call runs, or 0
 engine_dead: resb 1
 engine_stop: resb 1
+prompt_tokens: resd 1                   ; in the prompt being read
+prompt_left: resd 1                     ; and those not read yet
+engine_shown_ms: resq 1
 resb 6
 %endif
 cpu_count: resd 1                       ; the boot CPU not included

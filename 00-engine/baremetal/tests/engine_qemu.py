@@ -131,6 +131,10 @@ def check_stop(guest):
     guest.type("long prompt " * 80 + "\r")
     guest.wait_for(b"Qwen3.5> ", 10, start)
     time.sleep(0.5)
+    for _ in range(3):                  # the uptime counts on, between slow tokens too
+        before = guest.screen()
+        time.sleep(1.1)
+        assert guest.screen() != before, "the display is frozen during a reply"
     t0 = time.monotonic()
     guest.type("\x1b")
     guest.wait_for(b"[stopped]", 10, start)

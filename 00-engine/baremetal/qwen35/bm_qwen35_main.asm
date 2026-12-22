@@ -1060,6 +1060,8 @@ bm_prefill_ids:
 %else
     call forward
 %endif
+    mov rdi,[bm_chunk_rem]
+    sub rdi,[bm_chunk_sz]               ; tokens left
     mov rax,[bm_env_ptr]
     call [rax+ENV_NET_POLL_RX]
     test eax,eax                        ; nobody waits for the reply any more
