@@ -565,7 +565,7 @@ ga102_run_fwsec_frts:
     call nl
 
     ; === M1b: Build 20,563-frame Radix3 + Queues + LibosArgs + WprMeta + BooterLoad ===
-    ; 1. Build 20,563-frame Radix3 of GSP.DAT .fwimage (reuse frame_alloc & fw_tables!)
+    ; 1. Build 20,563-frame Radix3 of GSP.DAT .fwimage (reuse page_alloc & fw_tables!)
     mov r12,[payloads+16]
     add r12,[fw_ranges+0]
     lea r13,[fw_frames]
@@ -573,7 +573,7 @@ ga102_run_fwsec_frts:
     cmp ebx,20563
     je .radix_build
 .radix_copy:
-    call frame_alloc
+    call page_alloc
     test rax,rax
     jz .err_rx
     mov [r13+rbx*8],rax

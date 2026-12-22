@@ -10,10 +10,10 @@ build:
 	mkdir -p $@
 build/pretok.o: $(SHARED)/pretok.asm $(SHARED)/unicode.inc
 	@mkdir -p $(dir $@)
-	nasm -Werror -f elf64 -I$(SHARED)/ -MD $(@:.o=.d) -o $@ $<
+	nasm -Werror -f elf64 -I$(SHARED)/ -MD $(@:.o=.d) -MP -o $@ $<
 build/%.o: %.asm
 	@mkdir -p $(dir $@)
-	$(ASM) -MD $(@:.o=.d) -o $@ $<
+	$(ASM) -MD $(@:.o=.d) -MP -o $@ $<
 build/multi-arch: $(OBJS)
 	ld -static -nostdlib -s -z noexecstack -o $@ $^
 audit: all

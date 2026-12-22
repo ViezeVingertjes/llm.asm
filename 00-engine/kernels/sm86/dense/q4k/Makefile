@@ -28,10 +28,10 @@ $(BUILD):
 $(BUILD)/sass.flags: FORCE | $(BUILD)
 	@echo '$(SASS_DEFINES)' | cmp -s - $@ || echo '$(SASS_DEFINES)' > $@
 
-$(BUILD)/nvrm.o: $(PARENT)/nvrm.asm $(BUILD)/sass.flags $(PARENT)/nvrm_consts.inc $(PARENT)/qmd_v5_table.inc | $(BUILD)
+$(BUILD)/nvrm.o: $(PARENT)/nvrm.asm $(BUILD)/sass.flags $(PARENT)/nvrm_consts.inc $(PARENT)/nvrm_print.inc $(PARENT)/pb_sem.inc $(PARENT)/qmd_v5_table.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/strfmt.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/math.o: $(SHARED)/math.asm $(SHARED)/isa.inc | $(BUILD)

@@ -384,48 +384,6 @@ m2_map_pages_2m:
     ret
 
 ; ----------------------------------------------------------------------------
-; m2_or_leaf_4k(rdi=va, rsi=num_pages, rdx=or_bits) -> ORs flags (e.g. PRIV=0x20, RO=0x40)
-; into already-mapped 4 KiB PTEs in m2_gmmu_ctx. Preserves rbx,rbp,r12-r15.
-; ----------------------------------------------------------------------------
-m2_or_leaf_4k:
-    mov r8,rdi                          ; cur VA
-    mov r9,rsi                          ; count
-.pg:
-    test r9,r9
-    jz .done
-    mov r10,[m2_gmmu_ctx+0]             ; PD3
-    mov ecx,47
-.d:
-    mov rax,r8
-    shr rax,cl
-    and eax,511
-    mov rax,[r10+rax*8]
-    shr rax,8
-    shl rax,12
-    mov r10,rax                         ; identity-mapped sysmem
-    sub ecx,9
-    cmp ecx,20
-    jne .d
-    ; PD0 dual-PDE small-PT pointer is at +8
-    mov rax,r8
-    shr rax,21
-    and eax,255
-    shl eax,4
-    mov rax,[r10+rax+8]
-    shr rax,8
-    shl rax,12
-    mov r10,rax                         ; 4K PT page
-    mov rax,r8
-    shr rax,12
-    and eax,511
-    or [r10+rax*8],rdx
-    add r8,4096
-    dec r9
-    jmp .pg
-.done:
-    ret
-
-; ----------------------------------------------------------------------------
 ; m2_tlb_invalidate() -> direct GA102 BAR0 MMU TLB invalidation
 ; (NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB/UPPER_PDB/INVALIDATE @ 0xB830A0..B0)
 ; Required for IS_EXTERNALLY_OWNED VASpaces where RM's DMA_INVALIDATE_TLB is a no-op!
@@ -539,6 +497,31 @@ m2_wait_u64:
     pop r15
     ret
 
+; Release the 64-bit semaphore r9 with value r10, in the pushbuffer at r8 + rcx*4
+%macro M2_PB_RELEASE_SEM 0
+    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_SEM_ADDR_LO, 5)
+    inc ecx
+    mov [r8+rcx*4],r9d
+    inc ecx
+    mov rax,r9
+    shr rax,32
+    mov [r8+rcx*4],eax
+    inc ecx
+    mov [r8+rcx*4],r10d
+    inc ecx
+    mov rax,r10
+    shr rax,32
+    mov [r8+rcx*4],eax
+    inc ecx
+    mov dword [r8+rcx*4],M2_NVC56F_SEM_EXEC_REL64
+    inc ecx
+
+    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_NON_STALL_INTR, 1)
+    inc ecx
+    mov dword [r8+rcx*4],0
+    inc ecx
+%endmacro
+
 ; ----------------------------------------------------------------------------
 ; m2_dma_copy(rdi=dst_va, rsi=src_va, rdx=size_bytes) -> eax=1 ok
 ; Uses Ampere Copy Engine (0xC7B5) on COPY channel + waits for semaphore
@@ -582,27 +565,7 @@ m2_dma_copy:
     mov dword [r8+rcx*4],M2_NVC7B5_DMA_COPY_PITCH_NP
     inc ecx
 
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_SEM_ADDR_LO, 5)
-    inc ecx
-    mov [r8+rcx*4],r9d
-    inc ecx
-    mov rax,r9
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov [r8+rcx*4],r10d
-    inc ecx
-    mov rax,r10
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov dword [r8+rcx*4],M2_NVC56F_SEM_EXEC_REL64
-    inc ecx
-
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_NON_STALL_INTR, 1)
-    inc ecx
-    mov dword [r8+rcx*4],0
-    inc ecx
+    M2_PB_RELEASE_SEM
 
     mov rdi,M2_VA_PB
     mov rsi,rcx
@@ -1396,27 +1359,7 @@ ga102_run_m2:
     mov dword [r8+rcx*4],0xff
     inc ecx
 
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_SEM_ADDR_LO, 5)
-    inc ecx
-    mov [r8+rcx*4],r9d
-    inc ecx
-    mov rax,r9
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov [r8+rcx*4],r10d
-    inc ecx
-    mov rax,r10
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov dword [r8+rcx*4],M2_NVC56F_SEM_EXEC_REL64
-    inc ecx
-
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_NON_STALL_INTR, 1)
-    inc ecx
-    mov dword [r8+rcx*4],0
-    inc ecx
+    M2_PB_RELEASE_SEM
 
     mov rdi,M2_VA_PB
     mov rsi,rcx
@@ -1440,27 +1383,7 @@ ga102_run_m2:
     mov dword [r8+rcx*4],M2_AMPERE_DMA_COPY_B
     inc ecx
 
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_SEM_ADDR_LO, 5)
-    inc ecx
-    mov [r8+rcx*4],r9d
-    inc ecx
-    mov rax,r9
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov [r8+rcx*4],r10d
-    inc ecx
-    mov rax,r10
-    shr rax,32
-    mov [r8+rcx*4],eax
-    inc ecx
-    mov dword [r8+rcx*4],M2_NVC56F_SEM_EXEC_REL64
-    inc ecx
-
-    mov dword [r8+rcx*4],M2_NVM_HDR(0, M2_NVC56F_NON_STALL_INTR, 1)
-    inc ecx
-    mov dword [r8+rcx*4],0
-    inc ecx
+    M2_PB_RELEASE_SEM
 
     mov rdi,M2_VA_PB
     mov rsi,rcx

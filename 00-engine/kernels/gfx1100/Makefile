@@ -135,7 +135,7 @@ $(BUILD)/tokenizer_gguf.o: $(DENSE)/tokenizer_gguf.asm | $(BUILD)
 $(BUILD)/sampling.o: $(DENSE)/sampling.asm | $(BUILD)
 	$(NASM) $(ENGFLAGS) -o $@ $<
 
-$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm | $(BUILD)
+$(BUILD)/syscalls.o: $(SHARED)/syscalls.asm $(SHARED)/strfmt.inc | $(BUILD)
 	$(NASM) $(ENGFLAGS) -o $@ $<
 
 $(BUILD)/tokenizer.o: $(SHARED)/tokenizer.asm | $(BUILD)

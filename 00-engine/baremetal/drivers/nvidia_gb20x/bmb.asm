@@ -276,30 +276,7 @@
 
 %define LIBOS_LOG_ENTRY 12
 
-; rax = firmware function, arguments in SysV order (rdi, rsi, rdx, rcx, r8, r9).
-efi_call:
-    push rbp
-    mov rbp,rsp
-    and rsp,-16
-    sub rsp,48
-    mov [rsp+32],r8
-    mov [rsp+40],r9
-    mov r9,rcx
-    mov r8,rdx
-    mov rdx,rsi
-    mov rcx,rdi
-    call rax
-    leave
-    ret
-%macro boot_call 1
-    mov rax,[bs]
-    mov rax,[rax+%1]
-    call efi_call
-%endmacro
-%macro say 1
-    lea rdi,[rel %1]
-    call puts
-%endmacro
+%include "efi_call.inc"
 ; show label, value, nibbles: print label then the value in hex.
 %macro show 3
     mov eax,%2
@@ -3580,14 +3557,7 @@ allow_end:
 %include "bmb-pins.inc"
 PIN_COUNT equ BMB_PIN_COUNT
 
-align 4096, db 0
-; One DIR64 fixup on the first data qword, which entry checks.
-reloc_page:
-    dd data_page-image,12
-    dw 0xa000,0
-align 4096, db 0
-data_page:
-    dq PREFERRED_BASE+entry-image
+%include "efi_reloc.inc"
 
 
 buf_pages_tab:

@@ -2,8 +2,9 @@
 ; idle.inc - Local APIC timer and CPU sleep for the polled prompt loops
 ;
 ; The runtime stays polled: interrupts are masked everywhere except across the
-; one HLT in cpu_idle, so the engine and drivers never see an interrupt. The
-; only source is a one-shot local APIC timer that ends that HLT after 1 ms.
+; one HLT in cpu_halt, so the engine and drivers never see an interrupt. The
+; sources are a one-shot local APIC timer that ends the HLT in cpu_idle_ms,
+; after 1 ms at the prompt, and other CPUs (VEC_WAKE).
 ; Firmware may leave other sources armed (I/O APIC lines, HPET, MSIs), so the
 ; timer has the top priority class and the TPR holds back every class below it.
 ; When the timer is missing, does not fire or may stop in HLT, cpu_idle spins.
@@ -22,6 +23,7 @@ LAPIC_TMR_CUR   equ 0x390
 LAPIC_TMR_DIV   equ 0x3e0
 LAPIC_MASKED    equ 1<<16
 MSR_APIC_BASE   equ 0x1b
+IDLE_MAX_MS     equ 1000                ; the timer counts in 32 bits
 NET_HOLD_MS     equ 50                  ; keep polling this long after a burst
 NET_BURST       equ 4                   ; frames in one poll that make a burst
 
@@ -232,19 +234,32 @@ idle_init:
     pop rbx
     ret
 
-; Sleep for up to 1 ms, or spin briefly without a timer. Preserves all registers.
+; Sleep for up to 1 ms, or spin briefly without a timer. Clobbers rdi.
 cpu_idle:
+    mov edi,1
+; The same for up to rdi ms, at least 1
+cpu_idle_ms:
     cmp byte [idle_ready],0
     je cpu_spin
     push rax
     push rcx
-    lapic_set LAPIC_TMR_INIT,[lapic_ticks_ms]
+    mov eax,IDLE_MAX_MS
+    cmp rdi,rax
+    cmova rdi,rax
+    imul edi,[lapic_ticks_ms]
+    lapic_set LAPIC_TMR_INIT,edi
     inc qword [idle_sleeps]
-    sti                                 ; takes effect after HLT has started,
-    hlt                                 ; so an early tick still ends it
-    cli
+    call cpu_halt
     pop rcx
     pop rax
+    ret
+
+; Sleep until an interrupt. One that arrived since interrupts were masked counts:
+; STI takes effect after HLT has started, so none is missed.
+cpu_halt:
+    sti
+    hlt
+    cli
     ret
 
 cpu_spin:
@@ -261,6 +276,13 @@ cpu_spin:
 ; Sleeps between polls, except after a burst: at line rate a 1 ms nap costs most
 ; of the receive ring. Single frames (LAN broadcasts) wait for the next poll.
 net_idle_4ms:
+    cmp byte [net_up],0
+    jne .serve
+    cmp byte [idle_ready],0
+    je .serve
+    mov edi,4                           ; no network: one sleep will do
+    jmp cpu_idle_ms
+.serve:
     push rbx
     push r12
     call net_now_ms

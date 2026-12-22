@@ -29,6 +29,7 @@ bits 64
 default rel
 
 %include "nvrm_consts.inc"
+%include "pb_sem.inc"
 
 ; --- GPU Alloc Flags ---
 %define GPU_ALLOC_SYSMEM    1
@@ -744,6 +745,16 @@ gpu_wait_u64:
     lfence
     ret
 
+; PB_SEM_REL64 and a non-stalling interrupt
+%macro PB_RELEASE_SEM 0
+    PB_SEM_REL64
+
+    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_NON_STALL_INTR, 1)
+    inc     ecx
+    mov     dword [r8 + rcx*4], 0
+    inc     ecx
+%endmacro
+
 ; ============================================================================
 ; gpu_dma_copy(rdi = dst_va, rsi = src_va, rdx = size_bytes)
 ; Uses Ampere Copy Engine (0xC7B5) on COPY channel + waits for semaphore
@@ -795,27 +806,7 @@ gpu_dma_copy:
     inc     ecx
 
     ; Release 64-bit semaphore on GPFIFO subchannel 0 with WFI
-    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_SEM_ADDR_LO, 5)
-    inc     ecx
-    mov     [r8 + rcx*4], r9d           ; sem_lo
-    inc     ecx
-    mov     rax, r9
-    shr     rax, 32
-    mov     [r8 + rcx*4], eax           ; sem_hi
-    inc     ecx
-    mov     [r8 + rcx*4], r10d          ; payload_lo
-    inc     ecx
-    mov     rax, r10
-    shr     rax, 32
-    mov     [r8 + rcx*4], eax           ; payload_hi
-    inc     ecx
-    mov     dword [r8 + rcx*4], NVC56F_SEM_EXEC_REL64
-    inc     ecx
-
-    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_NON_STALL_INTR, 1)
-    inc     ecx
-    mov     dword [r8 + rcx*4], 0
-    inc     ecx
+    PB_RELEASE_SEM
 
     mov     rdi, r8
     mov     rsi, rcx
@@ -1815,27 +1806,7 @@ gpu_init:
     inc     ecx
 
     ; Release semaphore on subchannel 0
-    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_SEM_ADDR_LO, 5)
-    inc     ecx
-    mov     [r8 + rcx*4], r9d
-    inc     ecx
-    mov     rax, r9
-    shr     rax, 32
-    mov     [r8 + rcx*4], eax
-    inc     ecx
-    mov     [r8 + rcx*4], r10d
-    inc     ecx
-    mov     rax, r10
-    shr     rax, 32
-    mov     [r8 + rcx*4], eax
-    inc     ecx
-    mov     dword [r8 + rcx*4], NVC56F_SEM_EXEC_REL64
-    inc     ecx
-
-    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_NON_STALL_INTR, 1)
-    inc     ecx
-    mov     dword [r8 + rcx*4], 0
-    inc     ecx
+    PB_RELEASE_SEM
 
     mov     rdi, r8
     mov     rsi, rcx
@@ -1857,26 +1828,7 @@ gpu_init:
     mov     eax, [rbx + GPU_COPY_CLASS]
     mov     [r8 + rcx*4], eax
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_SEM_ADDR_LO, 5)
-    inc     ecx
-    mov     [r8 + rcx*4], r9d
-    inc     ecx
-    mov     rax, r9
-    shr     rax, 32
-    mov     [r8 + rcx*4], eax
-    inc     ecx
-    mov     [r8 + rcx*4], r10d
-    inc     ecx
-    mov     rax, r10
-    shr     rax, 32
-    mov     [r8 + rcx*4], eax
-    inc     ecx
-    mov     dword [r8 + rcx*4], NVC56F_SEM_EXEC_REL64
-    inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC56F_NON_STALL_INTR, 1)
-    inc     ecx
-    mov     dword [r8 + rcx*4], 0
-    inc     ecx
+    PB_RELEASE_SEM
 
     mov     rdi, r8
     mov     rsi, rcx
@@ -1947,81 +1899,4 @@ ERR_RET 34
     pop     rbx
     ret
 
-; ============================================================================
-; Minimal zero-libc stdout print utilities
-; ============================================================================
-; sys_write_str(rdi = nul-terminated string)
-sys_write_str:
-    push    rdi
-    xor     ecx, ecx
-.len_lp:
-    cmp     byte [rdi + rcx], 0
-    je      .do_wr
-    inc     rcx
-    jmp     .len_lp
-.do_wr:
-    pop     rsi
-    mov     rdx, rcx
-    mov     edi, 1
-    mov     eax, SYS_write
-    syscall
-    ret
-
-; sys_print_u64(rdi = value)
-sys_print_u64:
-    sub     rsp, 32
-    lea     rsi, [rsp + 31]
-    mov     rax, rdi
-    mov     ecx, 10
-    xor     r8d, r8d
-    test    rax, rax
-    jnz     .lp
-    mov     byte [rsi], '0'
-    mov     r8d, 1
-    jmp     .wr
-.lp:
-    xor     edx, edx
-    div     rcx
-    add     dl, '0'
-    mov     [rsi], dl
-    dec     rsi
-    inc     r8d
-    test    rax, rax
-    jnz     .lp
-    inc     rsi
-.wr:
-    mov     edi, 1
-    mov     rdx, r8
-    mov     eax, SYS_write
-    syscall
-    add     rsp, 32
-    ret
-
-; sys_print_hex64(rdi = value)
-sys_print_hex64:
-    sub     rsp, 32
-    mov     byte [rsp], '0'
-    mov     byte [rsp + 1], 'x'
-    mov     rcx, 16
-    mov     rax, rdi
-.lp:
-    mov     rdx, rax
-    and     edx, 15
-    cmp     edx, 10
-    jb      .dig
-    add     dl, 'a' - 10
-    jmp     .st
-.dig:
-    add     dl, '0'
-.st:
-    mov     [rsp + rcx + 1], dl
-    shr     rax, 4
-    dec     rcx
-    jnz     .lp
-    mov     edi, 1
-    mov     rsi, rsp
-    mov     edx, 18
-    mov     eax, SYS_write
-    syscall
-    add     rsp, 32
-    ret
+%include "nvrm_print.inc"

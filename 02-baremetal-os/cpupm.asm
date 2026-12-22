@@ -82,7 +82,6 @@ global cpu_pm_mark
 global cpu_pm_effective_mhz
 global cpu_pm_print_clock
 global cpu_pm_print_banner_tail
-global cpu_pm_busy_spin
 global g_pm_flags
 global g_pm_base_mhz
 global g_pm_max_mhz
@@ -882,10 +881,6 @@ cpu_pm_print_clock:
 .done:
     pop     r12
     pop     rbx
-    ret
-
-; Dummy used only so the busy-spin symbols stay grouped
-cpu_pm_busy_spin:
     ret
 
 section .rodata

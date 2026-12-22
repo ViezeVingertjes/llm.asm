@@ -221,85 +221,8 @@ __?SECT?__
     call    print_f64
 %endmacro
 
-print_str:
-    mov     rsi, rdi
-    mov     edi, 1
-    jmp     write_cstr
-
-print_u64:
-    mov     rsi, rdi
-    mov     edi, 1
-    jmp     write_u64
-
-; print_f64(xmm0 = non-negative double), 9 decimals
-print_f64:
-    push    rbx
-    push    r12
-    sub     rsp, 24
-    vmulsd  xmm0, xmm0, [rel d_1e9]
-    vaddsd  xmm0, xmm0, [rel d_half]
-    vcvttsd2si rax, xmm0
-    test    rax, rax
-    jns     .pos
-    xor     eax, eax
-.pos:
-    xor     edx, edx
-    mov     rcx, 1000000000
-    div     rcx
-    mov     r12, rdx
-    mov     rdi, rax
-    call    print_u64
-    mov     byte [rsp], '.'
-    mov     rax, r12
-    mov     rcx, 9
-    lea     rbx, [rsp + 9]
-.dlp:
-    xor     edx, edx
-    mov     r8d, 10
-    div     r8
-    add     dl, '0'
-    mov     [rbx], dl
-    dec     rbx
-    dec     rcx
-    jnz     .dlp
-    mov     edi, 1
-    lea     rsi, [rsp]
-    mov     edx, 10
-    mov     eax, SYS_write
-    syscall
-    add     rsp, 24
-    pop     r12
-    pop     rbx
-    ret
-
-; ----------------------------------------------------------------------------
-; xorshift64* PRNG and fills
-; ----------------------------------------------------------------------------
-rng_u64:
-    mov     rax, [rel g_rng_state]
-    mov     rdx, rax
-    shr     rdx, 12
-    xor     rax, rdx
-    mov     rdx, rax
-    shl     rdx, 25
-    xor     rax, rdx
-    mov     rdx, rax
-    shr     rdx, 27
-    xor     rax, rdx
-    mov     [rel g_rng_state], rax
-    mov     rdx, 0x2545F4914F6CDD1D
-    imul    rax, rdx
-    ret
-    ; rax |= d | dmin << 16, both in [0x1400, 0x1c00)
-.d_dmin:
-    push    rax
-    call    rng_u64
-    mov     edx, eax
-    and     edx, 0x07ff07ff
-    add     edx, 0x14001400
-    pop     rax
-    or      rax, rdx
-    ret
+%include "test_gpu_print.inc"
+%include "test_gpu_rng.inc"
 
 ; fill_bytes(rdi = ptr, rsi = bytes, a multiple of 8): random bytes
 fill_bytes:
@@ -437,7 +360,7 @@ fill_q4k:
     call    rng_u64
     mov     rdx, 0x3f3f3f3f00000000
     and     rax, rdx
-    call    rng_u64.d_dmin
+    call    rng_d_dmin
     mov     [rbx], rax
     add     rbx, 8
     dec     r13
@@ -518,144 +441,7 @@ fill_q8:
     pop     rbx
     ret
 
-; ----------------------------------------------------------------------------
-; Arenas (bump allocators)
-; ----------------------------------------------------------------------------
-; valloc(rdi = bytes) -> rax = VRAM VA, 256 B aligned
-valloc:
-    mov     rax, [rel g_vram_top]
-    add     rdi, 255
-    and     rdi, -256
-    lea     rdx, [rax + rdi]
-    mov     rcx, [rel g_vram_base]
-    add     rcx, VRAM_BYTES
-    cmp     rdx, rcx
-    ja      alloc_fail
-    mov     [rel g_vram_top], rdx
-    ret
-
-; halloc(rdi = bytes) -> rax = host pointer, 64 B aligned
-halloc:
-    mov     rax, [rel g_host_top]
-    add     rdi, 63
-    and     rdi, -64
-    lea     rdx, [rax + rdi]
-    mov     rcx, [rel g_host_base]
-    add     rcx, HOST_BYTES
-    cmp     rdx, rcx
-    ja      alloc_fail
-    mov     [rel g_host_top], rdx
-    ret
-
-alloc_fail:
-    lea     rdi, [rel msg_alloc_fail]
-    call    print_str
-    mov     edi, 2
-    call    sys_exit_group
-
-; ----------------------------------------------------------------------------
-; DMA through the staging buffer
-; ----------------------------------------------------------------------------
-; upload(rdi = dst VA, rsi = src host, rdx = bytes)
-upload:
-    push    rbx
-    push    r12
-    push    r13
-    push    r14
-    mov     r12, rdi
-    mov     r13, rsi
-    mov     r14, rdx
-    mov     rbx, [rel g_stage_va]
-.lp:
-    test    r14, r14
-    jz      .done
-    mov     rax, r14
-    cmp     rax, STAGE_BYTES
-    jbe     .ok
-    mov     eax, STAGE_BYTES
-.ok:
-    push    rax
-    mov     rdi, rbx
-    mov     rsi, r13
-    mov     rcx, rax
-    rep     movsb
-    sfence
-    mov     rdx, [rsp]
-    mov     rdi, r12
-    mov     rsi, rbx
-    call    gpu_dma_copy
-    pop     rax
-    add     r12, rax
-    add     r13, rax
-    sub     r14, rax
-    jmp     .lp
-.done:
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
-
-; download(rdi = dst host, rsi = src VA, rdx = bytes)
-download:
-    push    rbx
-    push    r12
-    push    r13
-    push    r14
-    mov     r12, rdi
-    mov     r13, rsi
-    mov     r14, rdx
-    mov     rbx, [rel g_stage_va]
-.lp:
-    test    r14, r14
-    jz      .done
-    mov     rax, r14
-    cmp     rax, STAGE_BYTES
-    jbe     .ok
-    mov     eax, STAGE_BYTES
-.ok:
-    push    rax
-    mov     rdi, rbx
-    mov     rsi, r13
-    mov     rdx, rax
-    call    gpu_dma_copy
-    lfence
-    mov     rcx, [rsp]
-    mov     rdi, r12
-    mov     rsi, rbx
-    rep     movsb
-    pop     rax
-    add     r12, rax
-    add     r13, rax
-    sub     r14, rax
-    jmp     .lp
-.done:
-    pop     r14
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
-
-; vzero(rdi = dst VA, rsi = bytes, < STAGE_BYTES)
-vzero:
-    push    rbx
-    push    r12
-    push    r13
-    mov     r12, rdi
-    mov     r13, rsi
-    mov     rdi, [rel g_stage_va]
-    mov     rcx, rsi
-    xor     eax, eax
-    rep     stosb
-    sfence
-    mov     rdi, r12
-    mov     rsi, [rel g_stage_va]
-    mov     rdx, r13
-    call    gpu_dma_copy
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
+%include "test_gpu_mem.inc"
 
 ; ----------------------------------------------------------------------------
 ; launch(rdi = kernel symbol, esi = grid_x, edx = grid_y, ecx = grid_z,

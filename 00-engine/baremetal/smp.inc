@@ -28,7 +28,8 @@ MSR_X2APIC_ICR  equ 0x830
 CPU_AREA        equ 0x10000
 CPU_IST_TOP     equ 0x2000
 CPU_MAX         equ 255
-CPU_GDT         equ 0                   ; private: LTR marks the TSS busy
+CPU_GDT         equ 0                   ; private: LTR marks the TSS busy, and
+                                        ; cpu_offset finds the area by it
 CPU_TSS         equ 64
 CPU_ID          equ 192                 ; dd APIC ID
 CPU_STATE       equ 196                 ; dd CPU_*
@@ -39,6 +40,36 @@ CPU_STARTING    equ 1
 CPU_READY       equ 2
 CPU_BUSY        equ 3
 CPU_DEAD        equ 4                   ; did not start in time, or crashed
+
+; A lock: dd 1 if taken, dw 0, then what SGDT stores: its owner's GDT, which on a
+; started CPU is at the start of its CPU_AREA.
+LOCK_OWNER      equ 8
+LOCK_SIZE       equ 16
+
+; Take the lock %1. Gives up, without it, once the flag %2 is set. The owner is
+; known before anything here can crash, and no register changes.
+%macro spin_acquire 1-2
+%%try:
+    lock bts dword [%1],0
+    jnc %%taken
+%%wait:
+    pause
+%if %0 > 1
+    cmp dword %2,0
+    jne %%done
+%endif
+    cmp dword [%1],0
+    jne %%wait
+    jmp %%try
+%%taken:
+    sgdt [%1+LOCK_OWNER-2]
+%%done:
+%endmacro
+
+%macro spin_release 1
+    mov qword [%1+LOCK_OWNER],0
+    mov dword [%1],0
+%endmacro
 
 ; -> eax = APIC ID of this CPU, in the mode of the boot CPU. Uses no stack.
 %macro this_apic_id 0
@@ -74,24 +105,32 @@ CPU_DEAD        equ 4                   ; did not start in time, or crashed
 on_started_cpu:
     push rax
     push rcx
-    mov rax,rsp                         ; its stacks are in its CPU_AREA
+    call cpu_offset
+    pop rcx
+    pop rax
+    ret
+
+; -> rax = this CPU's CPU_AREA as an offset into cpu_areas and CF = 1, or CF = 0
+; on the boot CPU. Works on any stack: each area holds its CPU's GDT. Clobbers rcx.
+cpu_offset:
+    sub rsp,16
+    sgdt [rsp+6]
+    mov rax,[rsp+8]                     ; its base
+    add rsp,16
     sub rax,[cpu_areas]
     imul ecx,[cpu_count],CPU_AREA
     cmp rax,rcx
-    pop rcx
-    pop rax
     ret
 
 ; Mark this CPU dead if it is a started one, so nobody waits for it. Called on
 ; the way to a final halt: clobbers registers.
 cpu_dead:
-    call on_started_cpu
+    call cpu_offset
     jnc .ret
-    mov rax,rsp
-    sub rax,[cpu_areas]
-    and rax,-CPU_AREA
     add rax,[cpu_areas]
+    call memory_cpu_dead
     mov dword [rax+CPU_STATE],CPU_DEAD
+    jmp threads_cpu_dead
 .ret:
     ret
 
@@ -128,28 +167,11 @@ smp_prepare:
     mov eax,CPU_MAX
     cmp edx,eax
     cmova edx,eax
-    imul r12d,edx,CPU_AREA/4096
-.allocate:
-    xor edi,edi                         ; AllocateAnyPages
-    mov esi,2
-    mov edx,r12d
-    lea rcx,[cpu_areas]
-    boot_call 40
+    imul edx,edx,CPU_AREA/4096
+    lea rdi,[cpu_areas]
+    call boot_pages
     test rax,rax
     js .ret
-%ifdef QWEN35_ENGINE
-    ; build_tables maps the engine arena over 4-36 MiB. Keep a block that touches
-    ; it allocated, so that the next one lands elsewhere.
-    mov rax,[cpu_areas]
-    cmp rax,0x2400000
-    jae .placed
-    mov edx,r12d
-    shl rdx,12
-    add rax,rdx
-    cmp rax,0x400000
-    ja .allocate
-.placed:
-%endif
     mov rbx,[madt]
     mov r12d,[rbx+4]
     add r12,rbx                         ; end of the table
@@ -204,6 +226,9 @@ smp_prepare:
     pop rbx
     ret
 
+; edx = APIC ID of a CPU: end its HLT
+wake_cpu:
+    mov eax,ICR_FIXED|VEC_WAKE
 ; eax = ICR low half, edx = destination APIC ID
 send_ipi:
     push rcx
@@ -351,14 +376,29 @@ cpus_ready:
 .ret:
     ret
 
+; -> rax = area of the first CPU that waits for a job, or 0
+first_ready_cpu:
+    mov rax,[cpu_areas]
+    mov ecx,[cpu_count]
+.next:
+    sub ecx,1
+    jb .none
+    cmp dword [rax+CPU_STATE],CPU_READY
+    je .ret
+    add rax,CPU_AREA
+    jmp .next
+.none:
+    xor eax,eax
+.ret:
+    ret
+
 ; rdi = area of a ready CPU, rsi = function, rdx = its argument (in rdi there)
 cpu_run:
     mov [rdi+CPU_JOB],rsi
     mov [rdi+CPU_ARG],rdx
     mov dword [rdi+CPU_STATE],CPU_BUSY
     mov edx,[rdi+CPU_ID]
-    mov eax,ICR_FIXED|VEC_WAKE
-    jmp send_ipi
+    jmp wake_cpu
 
 ; rdi = area given to cpu_run -> rax = the function's result, or CF = 1 if it
 ; crashed
@@ -463,9 +503,7 @@ ap_start:
 .idle:
     cmp dword [r12+CPU_STATE],CPU_BUSY
     je .job
-    sti                                 ; an IPI sent since the check is held until
-    hlt                                 ; HLT has started, so none is missed
-    cli
+    call cpu_halt
     jmp .idle
 .job:
     mov rdi,[r12+CPU_ARG]
@@ -473,8 +511,7 @@ ap_start:
     mov [r12+CPU_ARG],rax
     mov dword [r12+CPU_STATE],CPU_READY
     mov edx,[boot_cpu_id]
-    mov eax,ICR_FIXED|VEC_WAKE          ; it may sleep until this job is done
-    call send_ipi
+    call wake_cpu                       ; it may sleep until this job is done
     jmp .idle
 
 ; The `cpus` command: every CPU at once computes a sum that depends on its own
@@ -522,7 +559,7 @@ smp_status:
     call cpus_ready
     mov ebx,eax
     field k_smp_ready,rbx
-    field k_smp_passed,r13
+    field k_passed,r13
     pop r13
     pop r12
     pop rbx
@@ -530,7 +567,7 @@ smp_status:
 
 ; rdi = n -> rax = 1 + ... + n + APIC ID of the CPU that runs it
 smp_test_job:
-%ifdef CPU_FAULT_TEST
+%if CPU_FAULT_TEST
     mov rax,rsp                         ; crash on the first started CPU only
     sub rax,[cpu_areas]
     cmp rax,CPU_AREA

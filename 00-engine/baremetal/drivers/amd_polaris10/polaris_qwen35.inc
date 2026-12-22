@@ -501,7 +501,7 @@ pol_run_qwen35:
     mov [rbx+184],rax
     lea rax,[net_arp_announce]
     mov [rbx+192],rax
-    lea rax,[net_stack_init]
+    lea rax,[net_stack_start]
     mov [rbx+200],rax
     lea rax,[llm_ops_table]
     mov [rbx+208],rax                   ; ENV_LLM_OPS

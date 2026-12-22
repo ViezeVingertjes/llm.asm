@@ -38,7 +38,6 @@ global ps2_sample_input5
 global fb_draw_hud_bar
 global fb_console_clear
 global fb_console_putc
-global fb_console_write_cstr
 global fb_console_set_fg
 global console_putc
 global console_write_cstr
@@ -852,20 +851,6 @@ fb_console_putc:
 .store_row:
     mov     [rel fbc_row], eax
 .ret:
-    pop     rbx
-    ret
-
-fb_console_write_cstr:
-    push    rbx
-    mov     rbx, rdi
-.lp:
-    movzx   edi, byte [rbx]
-    test    dil, dil
-    jz      .done
-    call    fb_console_putc
-    inc     rbx
-    jmp     .lp
-.done:
     pop     rbx
     ret
 

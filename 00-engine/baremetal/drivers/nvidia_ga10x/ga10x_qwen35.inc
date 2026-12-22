@@ -8,7 +8,6 @@
 ;    the bare-metal gpu_alloc / gpu_dma_copy / gpu_submit_compute / GOP UI ABI.
 ; ============================================================================
 
-%define Q35_ARENA_PAGES     8192                ; 32 MiB CPU arena mapped at VA 0x400000
 %define Q35_SYSPOOL_PAGES   16384               ; 64 MiB identity-mapped coherent sysmem pool
 
 ; ----------------------------------------------------------------------------
@@ -216,9 +215,9 @@ load_qwen35_payloads:
 ; could place in q35_ple_tmp.
 ; ----------------------------------------------------------------------------
 ; 160 MiB kept free while placing PLE: 128 MiB for later allocations (16 MiB
-; page tables, memory map, and 80+ MiB frame_alloc copies GSP into) plus 32 MiB
+; page tables, memory map, and 80+ MiB page_alloc copies GSP into) plus 32 MiB
 ; so even a full overlap with the [4 MiB, 36 MiB) engine window excluded by
-; runtime.inc:frame_alloc still leaves 128 MiB of runtime-usable pages.
+; memory.inc:memory_init still leaves 128 MiB of runtime-usable pages.
 %define Q35_PLE_RESERVE_PAGES 40960
 
 q35_alloc_ple:
@@ -499,14 +498,14 @@ ga102_run_qwen35:
     mov [bm_vram_va_cur],rax
     mov [bm_vram_va_mapped],rax
 
-    ; Zero 32 MiB mapped engine arena at VA 0x400000..0x2400000
-    mov edi,0x400000
+    ; Zero 32 MiB mapped engine arena
+    mov edi,Q35_ARENA_VA
     mov ecx,(Q35_ARENA_PAGES * 4096) / 8
     xor eax,eax
     rep stosq
 
-    ; Copy embedded qwen35_bm.bin straight to VA 0x400000
-    mov edi,0x400000
+    ; Copy embedded qwen35_bm.bin straight to its start
+    mov edi,Q35_ARENA_VA
     lea rsi,[q35_engine_bin]
     mov ecx,Q35_ENGINE_BIN_SIZE
     rep movsb
@@ -580,7 +579,7 @@ ga102_run_qwen35:
     mov [rbx+184],rax                   ; ENV_NET_POLL_RX
     lea rax,[net_arp_announce]
     mov [rbx+192],rax                   ; ENV_NET_ANNOUNCE
-    lea rax,[net_stack_init]
+    lea rax,[net_stack_start]
     mov [rbx+200],rax                   ; ENV_NET_INIT
     lea rax,[llm_ops_table]
     mov [rbx+208],rax                   ; ENV_LLM_OPS
@@ -596,7 +595,7 @@ ga102_run_qwen35:
 
     ; Jump into Qwen3.5 bare-metal engine at VA 0x400000!
     mov rdi,rbx
-    mov eax,0x400000
+    mov eax,Q35_ARENA_VA
     call rax
 
     ; Unregister HTTP inference callback & restore 1x console mode cleanly

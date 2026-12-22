@@ -1,39 +1,53 @@
 %include "efi_header.inc"
+%ifndef CPU_FAULT_TEST
+%define CPU_FAULT_TEST 0                ; 1 and 2: CPUs crash on purpose, see loader_qemu.py
+%endif
 %define EFI_ERROR 0x8000000000000000
 %define UC_BITS 0x18
 %define WC_BITS 0x80
 %define HIGH_TEST 0x0000123400000000
 %define HIGH_FB 0x0000222200000000
+%define Q35_ARENA_VA 0x400000           ; the engine's memory is mapped here
+%define Q35_ARENA_PAGES 8192            ; 32 MiB
+%define Q35_ARENA_END (Q35_ARENA_VA+Q35_ARENA_PAGES*4096)
 %define Q35_PLE_VA 0x0000333300000000   ; PLE table loaded in pieces is mapped here, contiguous
 
-; rax = firmware function, remaining arguments in SysV order.
-efi_call:
-    push rbp
-    mov rbp,rsp
-    and rsp,-16
-    sub rsp,48
-    mov [rsp+32],r8
-    mov [rsp+40],r9
-    mov r9,rcx
-    mov r8,rdx
-    mov rdx,rsi
-    mov rcx,rdi
-    call rax
-    leave
-    ret
-%macro boot_call 1
-    mov rax,[bs]
-    mov rax,[rax+%1]
-    call efi_call
-%endmacro
+%include "efi_call.inc"
 %macro checked 0
     test rax,rax
     js fail
 %endmacro
-%macro say 1
-    lea rdi,[rel %1]
-    call puts
-%endmacro
+
+; Before ExitBootServices: allocate edx pages that stay readable once build_tables
+; has mapped the engine arena over what was at its address. rdi = where to store
+; their address -> rax = the firmware's status
+boot_pages:
+    push rbx
+    push r12
+    mov rbx,rdi
+    mov r12d,edx
+.next:
+    xor edi,edi                         ; AllocateAnyPages
+    mov esi,2                           ; EfiLoaderData
+    mov edx,r12d
+    mov rcx,rbx
+    boot_call 40
+%ifdef QWEN35_ENGINE
+    test rax,rax
+    js .ret
+    mov rdx,[rbx]
+    cmp rdx,Q35_ARENA_END
+    jae .ret
+    mov ecx,r12d
+    shl rcx,12
+    add rdx,rcx
+    cmp rdx,Q35_ARENA_VA
+    ja .next                            ; keep it, so that the next one lands elsewhere
+.ret:
+%endif
+    pop r12
+    pop rbx
+    ret
 %macro field 2
     say %1
     mov rax,%2
@@ -59,6 +73,8 @@ entry:
     bt ecx,31
     setc al
     mov [is_hypervisor],al
+    bt ecx,19                           ; SSE4.1
+    setc [fb_stream]
     pop rbx
     call serial_init
     ; On real hardware (or when COM1 is absent), mirror pre-EBS logs to UEFI ConOut.
@@ -278,11 +294,9 @@ entry:
     mov qword [xhci_dma_pa],0
 .xhci_dma_ok:
     ; Allocate page tables before the final memory-map transaction.
-    xor edi,edi
-    mov esi,2
     mov edx,4096
-    lea rcx,[pt_base]
-    boot_call 40
+    lea rdi,[pt_base]
+    call boot_pages
     checked
     xor edi,edi
     xor esi,esi
@@ -301,10 +315,8 @@ entry:
     and rdx,-4096
     mov [map_capacity],rdx
     shr rdx,12
-    xor edi,edi
-    mov esi,2
-    lea rcx,[map_ptr]
-    boot_call 40
+    lea rdi,[map_ptr]
+    call boot_pages
     checked
     mov byte [efi_conout_en],0          ; Stop UEFI ConOut before final GetMemoryMap/ExitBootServices
 .retry:
@@ -344,13 +356,14 @@ entry:
     call install_descriptors
     call setup_cpu
     call build_tables
+    call threads_init
     call install_pat
     say survived
     field k_retry,[retry_seen]
     call nl
     call report_acpi
     call report_gop
-    call init_allocator
+    call memory_init
 %ifndef GPU_TARGET_POLARIS
     call clear_screen
 %endif
@@ -365,7 +378,7 @@ entry:
     say xhci_ready_msg
 .xhci_done:
 %ifndef QWEN35_ENGINE
-    call net_stack_init
+    call net_stack_start
 %endif
 %ifdef GPU_SIM
     call sim_probe
@@ -374,7 +387,7 @@ entry:
 %endif
     cmp byte [net_up],0
     jne .enter_shell
-    call net_stack_init
+    call net_stack_start
 .enter_shell:
     jmp shell
 fail:
@@ -613,6 +626,8 @@ check_model:
 %include "runtime.inc"
 %include "idle.inc"
 %include "smp.inc"
+%include "threads.inc"
+%include "memory.inc"
 %include "console.inc"
 %include "mouse.inc"
 %include "drivers/usb_xhci/xhci_kbd.inc"

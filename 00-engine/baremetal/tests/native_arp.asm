@@ -168,7 +168,8 @@ net_tx_send:                            ; the echo reply leaves through here
     ret
 net_udp_rx:
 http_init_token:
-net_dhcp_acquire:
+net_dhcp_start:
+net_dhcp_tick:
 net_init:
 net_link_status:
 net_rx_poll:

@@ -23,6 +23,7 @@ extern k_quant_q8_1_vec, k_rmsnorm_q8_1
 extern k_matvec_q4_k_q8_1, k_matvec_q4_k_q8_1_4w, k_matvec_swiglu_q4_k_q8_1
 extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 %include "nvrm_consts.inc"
+%include "pb_sem.inc"
 
 %define GPU_ALLOC_SYSMEM    1
 %define GPU_ALLOC_CPU       2
@@ -85,72 +86,12 @@ extern k_rmsnorm_batch_outf16, k_swiglu_batch_f32
 extern k_copy_last_x
 
 ; --- GPU Model State (g_gmod) ---
-%define GMOD_VRAM_WEIGHTS   0
-%define GMOD_VRAM_EMB       8
-%define GMOD_VRAM_LAYERS    16
-%define GMOD_VRAM_FNORM     24
-%define GMOD_VRAM_CODE      32
-%define GMOD_VRAM_ACTS      40
-%define GMOD_VRAM_ROPE_COS  48
-%define GMOD_VRAM_ROPE_SIN  56
-%define GMOD_VRAM_KCACHE    64
-%define GMOD_VRAM_VCACHE    72
-%define GMOD_SYS_CTRL       80      ; low-VA sysmem (state, sem, pushbufs, prompt_ids, QMDs, chains)
-%define GMOD_STATE_VA       88      ; +0x00000: {tok, pos, out_tok, pad, B, start_pos, B_pad}
-%define GMOD_SEM_VA         96      ; +0x00100: u64 sem_done
-%define GMOD_PB_PREFILL_VA  104     ; +0x00200
-%define GMOD_PB_DECODE_VA   112     ; +0x00300
-%define GMOD_QMDS_VA        120     ; slot i starts at base + i * 1024
-%define GMOD_PB_PREF_DW     128     ; u32 dwords in pb_prefill
-%define GMOD_PB_DEC_DW      132     ; u32 dwords in pb_decode
-%define GMOD_PB_BP_DW       136     ; u32 dwords in pb_bp (batched prefill, no logits)
-%define GMOD_PB_BPL_DW      140     ; u32 dwords in pb_bpl (batched prefill + logits)
-%define GMOD_SEQ_COUNTER    144     ; u64 monotonic semaphore seq
-; Activation buffer VAs (inside vram_acts)
-%define GMOD_VA_X           152
-%define GMOD_VA_XB          160
-%define GMOD_VA_Q           168
-%define GMOD_VA_K           176
-%define GMOD_VA_V           184
-%define GMOD_VA_ATT_OUT     192
-%define GMOD_VA_GATE        200
-%define GMOD_VA_UP          208
-%define GMOD_VA_LOGITS      216
-%define GMOD_STAGE_VA       224     ; 16 MiB sysmem staging for DMA upload / logits readback
-%define GMOD_NUM_QMDS_PREF  232     ; u32
-%define GMOD_NUM_QMDS_DEC   236     ; u32
-%define GMOD_ATT_SCALE      240     ; f32 (1/sqrt(head_dim))
-%define GMOD_GQA_RECIP      244     ; u32 ceil(65536 / query heads per KV head)
-%define GMOD_INV_DIM        248     ; f32 (1/dim)
-%define GMOD_INV_HDIM       252     ; f32 (1/head_dim)
-%define GMOD_KV_HEAD_STRIDE 256     ; u32 (max_seq * head_dim * 4)
-%define GMOD_LAYER_KV_BYTES 264     ; u64 (n_kv_heads * max_seq * head_dim * 4)
-%define GMOD_TAIL_FLAG_VA   272     ; +0x00180: u64 tail completion flag for DEPENDENT_QMD0 chain
-%define GMOD_CHAIN_PREF_VA  280     ; packed 256B chained QMDs for single-tok prefill
-%define GMOD_CHAIN_DEC_VA   288     ; packed 256B chained QMDs for single-tok decode
-; Batched Tensor Core (IMMA.16832) Prefill buffers & graphs:
-%define GMOD_VRAM_PREFILL   296
-%define GMOD_VA_PX          304
-%define GMOD_VA_PQKV        312
-%define GMOD_VA_PATT        320
-%define GMOD_VA_PGU         328
-%define GMOD_VA_PX_Q8       336
-%define GMOD_VA_PX_SC       344
-%define GMOD_PROMPT_IDS_VA  352     ; +0x01000: u32[512] prompt token IDs
-%define GMOD_PB_BP_VA       360     ; +0x00400: batched prefill pb (no logits)
-%define GMOD_PB_BPL_VA      368     ; +0x00500: batched prefill pb (+ logits/argmax)
-%define GMOD_CHAIN_BP_VA    376     ; packed batched prefill chain (no logits)
-%define GMOD_CHAIN_BPL_VA   384     ; packed batched prefill chain (+ logits)
-%define GMOD_NUM_QMDS_BP    392     ; u32 (e.g. 281)
-%define GMOD_NUM_QMDS_BPL   396     ; u32 (e.g. 286)
+%include "gmod_defs.inc"
 %define GMOD_VA_VRAM_STATE  400     ; u64 HBM2 VRAM mirror of {tok, pos}
 %define GMOD_SIZE           416
 
 %define MAX_PREFILL_CHUNK   512
 %define BATCH_PREFETCH_BYTES 16384
-%define QCLASS_Q8           0
-%define QCLASS_Q4K          1
-%define QCLASS_Q6K          2
 
 %define BP_PATCH_GY_B        1
 %define BP_PATCH_GX_BPAD     2
@@ -174,44 +115,7 @@ alignb 8
 bp_slot_base: resq 1
 output_va: resq 1
 argmax_scratch: resq 1
-gqa_group: resd 1
-gqa_pair: resd 1
-global kv_fp16
-kv_fp16: resd 1
-emb_qc: resd 1
-emb_stride: resd 1
-out_qc: resd 1
-out_stride: resd 1
-arg_stride: resd 1
-arg_add: resd 1
-arg_ldy: resd 1
-arg_qc: resd 1
-alignb 8
-li_in_norm: resq 1
-li_q_norm: resq 1
-li_k_norm: resq 1
-li_post_norm: resq 1
-li_w_q: resq 1
-li_w_k: resq 1
-li_w_v: resq 1
-li_w_o: resq 1
-li_w_gate: resq 1
-li_w_up: resq 1
-li_w_down: resq 1
-li_str_q: resd 1
-li_str_k: resd 1
-li_str_v: resd 1
-li_str_o: resd 1
-li_str_gate: resd 1
-li_str_up: resd 1
-li_str_down: resd 1
-li_qc_q: resd 1
-li_qc_k: resd 1
-li_qc_v: resd 1
-li_qc_o: resd 1
-li_qc_gate: resd 1
-li_qc_up: resd 1
-li_qc_down: resd 1
+%include "layer_state.inc"
 bp_patch_count: resd 1
 alignb 16
 packed_f16_va: resq 1
@@ -643,156 +547,8 @@ build_pushbuf_sked:
     mov     eax, ecx                    ; 8 dwords (32 bytes!)
     ret
 
-; ----------------------------------------------------------------------------
-; Internal helper: quant_class(edi = ggml_type) -> eax (0=Q8, 1=Q4K, 2=Q6K)
-; ----------------------------------------------------------------------------
-quant_class:
-    xor     eax, eax
-    cmp     edi, GGML_Q4_K
-    je      .q4k
-    cmp     edi, GGML_Q6_K
-    je      .q6k
-    ret
-.q4k:
-    mov     eax, QCLASS_Q4K
-    ret
-.q6k:
-    mov     eax, QCLASS_Q6K
-    ret
-
-; ----------------------------------------------------------------------------
-; Internal helper: load_layer_info(rdi = layer_idx)
-; Populates li_* VRAM VAs, row strides, and quant classes for layer rdi.
-; Preserves rbx, rbp, r12, r13, r14, r15.
-; ----------------------------------------------------------------------------
-load_layer_info:
-    push    rbx
-    push    rbp
-    lea     rbx, [rel g_ctx]
-    lea     rbp, [rel g_gmod]
-    cmp     qword [rel gg_arch], 0
-    je      .legacy
-
-    imul    rsi, rdi, GG_LAYER_SLOTS * gt_size
-    lea     rax, [rel gg_layer_tensors]
-    add     rsi, rax
-    mov     r8, [rbp + GMOD_VRAM_WEIGHTS]
-
-%macro LI_LOAD_VEC 2
-    mov     rax, [rsi + (%1)*gt_size + gt.dst]
-    add     rax, r8
-    mov     [rel %2], rax
-%endmacro
-%macro LI_LOAD_MAT 4
-    mov     rax, [rsi + (%1)*gt_size + gt.dst]
-    add     rax, r8
-    mov     [rel %2], rax
-    mov     eax, [rsi + (%1)*gt_size + gt.dst_stride]
-    mov     [rel %3], eax
-    mov     edi, [rsi + (%1)*gt_size + gt.type]
-    call    quant_class
-    mov     [rel %4], eax
-%endmacro
-    LI_LOAD_VEC GG_IN,   li_in_norm
-    LI_LOAD_VEC GG_QN,   li_q_norm
-    LI_LOAD_VEC GG_KN,   li_k_norm
-    LI_LOAD_VEC GG_POST, li_post_norm
-    LI_LOAD_MAT GG_Q,    li_w_q,    li_str_q,    li_qc_q
-    LI_LOAD_MAT GG_K,    li_w_k,    li_str_k,    li_qc_k
-    LI_LOAD_MAT GG_V,    li_w_v,    li_str_v,    li_qc_v
-    LI_LOAD_MAT GG_O,    li_w_o,    li_str_o,    li_qc_o
-    LI_LOAD_MAT GG_GATE, li_w_gate, li_str_gate, li_qc_gate
-    LI_LOAD_MAT GG_UP,   li_w_up,   li_str_up,   li_qc_up
-    LI_LOAD_MAT GG_DOWN, li_w_down, li_str_down, li_qc_down
-    pop     rbp
-    pop     rbx
-    ret
-
-.legacy:
-    mov     rax, rdi
-    imul    rax, [rbx + CTX_LAYER_STRIDE]
-    add     rax, [rbp + GMOD_VRAM_LAYERS]
-
-    mov     [rel li_in_norm], rax
-    mov     rcx, [rbx + CTX_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-    mov     [rel li_q_norm], rax
-    mov     rcx, [rbx + CTX_HEAD_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-    mov     [rel li_k_norm], rax
-    add     rax, rcx
-    mov     [rel li_post_norm], rax
-    mov     rcx, [rbx + CTX_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-
-    ; r8 = dim_stride = dim + (dim >> 4)
-    mov     r8, [rbx + CTX_DIM]
-    mov     rcx, r8
-    shr     rcx, 4
-    add     r8, rcx
-
-    ALIGN64 rax
-    mov     [rel li_w_q], rax
-    mov     rcx, [rbx + CTX_Q_DIM]
-    imul    rcx, r8
-    add     rax, rcx
-    ALIGN64 rax
-    mov     [rel li_w_k], rax
-    mov     rcx, [rbx + CTX_KV_DIM]
-    imul    rcx, r8
-    add     rax, rcx
-    ALIGN64 rax
-    mov     [rel li_w_v], rax
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rel li_w_o], rax
-    mov     r9, [rbx + CTX_Q_DIM]
-    mov     rcx, r9
-    shr     rcx, 4
-    add     r9, rcx                     ; q_dim_stride
-    mov     rcx, [rbx + CTX_DIM]
-    imul    rcx, r9
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rel li_w_gate], rax
-    mov     rcx, [rbx + CTX_HIDDEN_DIM]
-    imul    rcx, r8
-    add     rax, rcx
-    ALIGN64 rax
-    mov     [rel li_w_up], rax
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rel li_w_down], rax
-
-    mov     [rel li_str_q], r8d
-    mov     [rel li_str_k], r8d
-    mov     [rel li_str_v], r8d
-    mov     [rel li_str_o], r9d
-    mov     [rel li_str_gate], r8d
-    mov     [rel li_str_up], r8d
-    mov     rcx, [rbx + CTX_HIDDEN_DIM]
-    mov     rax, rcx
-    shr     rax, 4
-    add     rcx, rax
-    mov     [rel li_str_down], ecx
-
-    xor     eax, eax
-    mov     [rel li_qc_q], eax
-    mov     [rel li_qc_k], eax
-    mov     [rel li_qc_v], eax
-    mov     [rel li_qc_o], eax
-    mov     [rel li_qc_gate], eax
-    mov     [rel li_qc_up], eax
-    mov     [rel li_qc_down], eax
-    pop     rbp
-    pop     rbx
-    ret
+%include "layer_info.inc"
+%include "bake_macros.inc"
 
 ; ----------------------------------------------------------------------------
 ; Internal helper: record_bp_patch(edi=qmd_idx, esi=kind, edx=flags, ecx=m_dim, r8d=k_dim)
@@ -1904,29 +1660,6 @@ gpu_model_init:
     add     rcx, rax
     mov     [rsp + 248], rcx            ; v_cache_l_va
 
-%macro BAKE_LAYER_NORM 1
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_rmsnorm]
-    mov     rdx, 1
-    mov     rcx, 256
-    mov     r8d, 40
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_XB]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VA_X]
-    mov     [rdx + 0x168], rax
-    mov     rax, %1
-    mov     [rdx + 0x170], rax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x178], eax
-    mov     eax, [rbx + CTX_RMS_EPS]
-    mov     [rdx + 0x17c], eax
-    mov     eax, [rbp + GMOD_INV_DIM]
-    mov     [rdx + 0x180], eax
-    inc     qword [rsp + 168]
-%endmacro
-
 %macro BAKE_LAYER_NORM_Q8_1 1
     mov     rdi, [rsp + 168]
     lea     rsi, [rel k_rmsnorm_q8_1]
@@ -1953,27 +1686,6 @@ gpu_model_init:
     mov     [rdx + 0x188], rax
     mov     rax, [rbp + GMOD_VA_PX_SC]
     mov     [rdx + 0x190], rax
-    inc     qword [rsp + 168]
-%endmacro
-
-%macro BAKE_QUANT_Q8_1 2
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_quant_q8_1_vec]
-    mov     rdx, %2
-    add     rdx, 255
-    shr     rdx, 8
-    mov     rcx, 256
-    mov     r8d, 32
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x160], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x168], rax
-    mov     rax, %1
-    mov     [rdx + 0x170], rax
-    mov     rax, %2
-    mov     [rdx + 0x178], eax
     inc     qword [rsp + 168]
 %endmacro
 
@@ -2422,41 +2134,7 @@ gpu_model_init:
     BAKE_LAYER_NORM_Q8_1 [rbp + GMOD_VRAM_FNORM]
 .dec_lm_head:
 
-    ; --- LM Head (native Q8_0 / Q4_K / Q6_K, tied or untied) ---
-    mov     eax, [rel out_stride]
-    mov     [rel arg_stride], eax
-    mov     dword [rel arg_add], 0
-    mov     eax, [rel out_qc]
-    mov     [rel arg_qc], eax
-    mov     rdi, [rsp + 168]
-    mov     rsi, [rbp + GMOD_VA_LOGITS]
-    mov     rdx, [rel output_va]
-    mov     rcx, [rbp + GMOD_VA_XB]
-    mov     r8d, [rbx + CTX_VOCAB_SIZE]
-    mov     r9d, [rbx + CTX_DIM]
-    call    bake_decode_matvec
-    inc     qword [rsp + 168]
-
-    ; --- GPU Argmax Stage 1: k_argmax_p1 (64 blocks x 256 threads, LDG.E.128) ---
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_argmax_p1]
-    mov     rdx, 64
-    mov     rcx, 256
-    mov     r8d, 32
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_LOGITS]
-    mov     [rdx + 0x160], rax
-    mov     rax,[argmax_scratch]
-    mov     [rdx + 0x168], rax
-    mov     eax, [rbx + CTX_VOCAB_SIZE]
-    mov     [rdx + 0x170], eax
-    inc     qword [rsp + 168]
-
-    ; --- GPU Argmax Stage 2: k_argmax_p2 (1 warp, zero BAR.SYNC -> state[+8]) ---
-    mov     rdi, [rsp + 168]
-    call    bake_selection_tail
-    inc     qword [rsp + 168]
+    BAKE_HEAD_ARGMAX bake_selection_tail
 
     mov     eax, [rsp + 168]
     mov     [rbp + GMOD_NUM_QMDS_DEC], eax
@@ -3019,39 +2697,7 @@ gpu_model_init:
     BAKE_LAYER_NORM_Q8_1 [rbp + GMOD_VRAM_FNORM]
 .bp_lm_head:
 
-    ; LM head (native Q8_0 / Q4_K / Q6_K, tied or untied)
-    mov     eax, [rel out_stride]
-    mov     [rel arg_stride], eax
-    mov     dword [rel arg_add], 0
-    mov     eax, [rel out_qc]
-    mov     [rel arg_qc], eax
-    mov     rdi, [rsp + 168]
-    mov     rsi, [rbp + GMOD_VA_LOGITS]
-    mov     rdx, [rel output_va]
-    mov     rcx, [rbp + GMOD_VA_XB]
-    mov     r8d, [rbx + CTX_VOCAB_SIZE]
-    mov     r9d, [rbx + CTX_DIM]
-    call    bake_decode_matvec
-    inc     qword [rsp + 168]
-
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_argmax_p1]
-    mov     rdx, 64
-    mov     rcx, 256
-    mov     r8d, 32
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_LOGITS]
-    mov     [rdx + 0x160], rax
-    mov     rax,[argmax_scratch]
-    mov     [rdx + 0x168], rax
-    mov     eax, [rbx + CTX_VOCAB_SIZE]
-    mov     [rdx + 0x170], eax
-    inc     qword [rsp + 168]
-
-    mov     rdi, [rsp + 168]
-    call    bake_selection_tail
-    inc     qword [rsp + 168]
+    BAKE_HEAD_ARGMAX bake_selection_tail
 
     mov     eax, [rsp + 168]
     sub     eax,[bp_slot_base]
@@ -3166,22 +2812,7 @@ gpu_model_init:
     inc     ecx
     mov     dword [r8 + rcx*4], 0
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC36F_SEM_ADDR_LO, 5)
-    inc     ecx
-    mov     [r8 + rcx*4], r9d
-    inc     ecx
-    mov     rax, r9
-    shr     rax, 32
-    mov     [r8 + rcx*4], eax
-    inc     ecx
-    mov     [r8 + rcx*4], r10d
-    inc     ecx
-    mov     rax, r10
-    shr     rax, 32
-    mov     [r8 + rcx*4], eax
-    inc     ecx
-    mov     dword [r8 + rcx*4], NVC36F_SEM_EXEC_REL64
-    inc     ecx
+    PB_SEM_REL64 NVC36F_SEM_ADDR_LO, NVC36F_SEM_EXEC_REL64
     sfence
     mov     rdi, r8
     mov     rsi, rcx

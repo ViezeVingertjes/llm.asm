@@ -616,7 +616,8 @@ encode_span:
     stc
     ret
 
-%include "pretokenizer.inc"
+%define MULTI_ARCH
+%include "pretokenizer.inc"             ; from ../dense
 
 ; Format UTC from the Linux time syscall for the dated Llama 3.2 template.
 format_today:

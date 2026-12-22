@@ -139,6 +139,12 @@ emit:
 scroll_up_px:
     call mouse_hide                     ; or the scroll copies the arrow along; mouse_tick redraws it
     push rbx
+    sub rsp,64                          ; callers of emit expect every register back
+    movups [rsp],xmm0
+    movups [rsp+16],xmm1
+    movups [rsp+32],xmm2
+    movups [rsp+48],xmm3
+    mfence                              ; streaming loads may pass the writes of earlier text
 %ifdef QWEN35_ENGINE
     cmp byte [tui_active],0
     jne .vp_scroll
@@ -157,10 +163,10 @@ scroll_up_px:
     imul rbx,r10
     lea rsi,[r11+rbx]                   ; src = dst + edx * pitch_bytes
     mov rdi,r11
-    imul rax,r10                        ; copy_bytes = (height - scroll_top - edx) * pitch_bytes
-    mov rcx,rax
-    shr rcx,3
-    rep movsq
+    mov ecx,eax
+    imul rcx,r10
+    shr rcx,2                           ; pixels = (height - scroll_top - edx) * stride
+    call fb_copy
     ; Fill bottom edx rows with [background]
     mov eax,[background]
     mov ecx,edx
@@ -198,7 +204,7 @@ scroll_up_px:
     mov rdi,rax
     mov rsi,r11
     mov ecx,r14d
-    rep movsd
+    call fb_copy
     add rax,r10
     add r11,r10
     dec r12d
@@ -222,7 +228,51 @@ scroll_up_px:
     pop r12
 %endif
 .done:
+    movups xmm0,[rsp]
+    movups xmm1,[rsp+16]
+    movups xmm2,[rsp+32]
+    movups xmm3,[rsp+48]
+    add rsp,64
     pop rbx
+    ret
+
+; Copy rcx (not 0) pixels on the screen from rsi to the lower address rdi. Clobbers
+; rcx, rsi, rdi and xmm0-xmm3. The screen is write-combined, so ordinary loads
+; are uncached reads over the bus; MOVNTDQA fetches 64 bytes in each.
+fb_copy:
+    cmp byte [fb_stream],0
+    je .plain
+.align:
+    test sil,63
+    jz .blocks
+    movsd
+    dec rcx
+    jnz .align
+    ret
+.blocks:
+    sub rcx,16
+    jb .tail
+.block:
+    movntdqa xmm0,[rsi]
+    movntdqa xmm1,[rsi+16]
+    movntdqa xmm2,[rsi+32]
+    movntdqa xmm3,[rsi+48]
+    movups [rdi],xmm0
+    movups [rdi+16],xmm1
+    movups [rdi+32],xmm2
+    movups [rdi+48],xmm3
+    add rsi,64
+    add rdi,64
+    sub rcx,16
+    jae .block
+.tail:
+    add rcx,16
+.plain:
+    shr rcx,1
+    rep movsq
+    jnc .ret
+    movsd
+.ret:
     ret
 
 glyph:
@@ -867,12 +917,41 @@ read_key_dual:
     ; COM1/PS2 I/O ports so QEMU's main I/O thread (tap/e1000) never starves!
     call net_idle_4ms
 %ifdef QWEN35_ENGINE
+    cmp byte [net_news],0
+    je .no_news
+    ; The network came up. The panels show the address; COM1 gets the full text.
+    mov byte [net_news],0
+    mov al,[draw_enabled]
+    push rax
+    cmp byte [tui_active],0
+    je .tell
+    mov byte [draw_enabled],0
+.tell:
+    call net_print_status
+    pop rax
+    mov [draw_enabled],al
+.no_news:
     call tui_hud_idle_tick
+%else
+    xor eax,eax
+    cmp byte [net_news],al
+    jne .done                           ; no key: read_line_dual has something to print
 %endif
     jmp .poll
 .done:
     pop rdx
     pop rbx
+    ret
+
+; The network came up: say so, below the line of ebx characters at rdi that is
+; being typed. -> rdi = that line, NUL-terminated, to show again.
+net_tell_news:
+    push rdi
+    mov byte [rdi+rbx],0
+    mov byte [net_news],0
+    call nl
+    call net_print_status
+    pop rdi
     ret
 
 ; read_line_dual(rdi=buf, esi=max_len) -> rax=len (NUL-terminated)
@@ -884,6 +963,14 @@ read_line_dual:
     mov r13d,esi
     xor ebx,ebx
 .rd:
+%ifndef QWEN35_ENGINE
+    cmp byte [net_news],0
+    je .key
+    mov rdi,r12
+    call net_tell_news
+    call puts
+.key:
+%endif
     call read_key_dual
     cmp al,13
     je .enter
@@ -1173,22 +1260,20 @@ guest_test:
     cmp ecx,[foreground]
     jne .bad
     say k_glyph
-    mov rax,[probe_frame]
-    test rax,rax
-    jnz .probe
-    call frame_alloc
+    call page_alloc
     test rax,rax
     jz .bad
-    mov [probe_frame],rax
-.probe:
     mov qword [rax],0x610
     cmp qword [rax],0x610
     jne .bad
     push rax
     say k_frame
-    pop rax
+    mov rax,[rsp]
     call hex
     call nl
+    pop rdi
+    mov esi,1
+    call pages_free
     int3
 %ifndef GPU_TARGET_POLARIS
     call firmware_radix_test
@@ -1225,6 +1310,12 @@ shell:
     jnz .ready
     call mouse_tick                     ; cursor only: the shell has no use for clicks
     call net_idle_4ms
+    cmp byte [net_news],0
+    je .read
+    lea rdi,[cmdline]
+    call net_tell_news
+    say prompt
+    say cmdline
     jmp .read
 .ready:
     cmp al,13
@@ -1270,6 +1361,7 @@ shell:
 %endmacro
     command c_help,show_help
     command c_memmap,report_mem
+    command c_memory,memory_status
     command c_pci,report_pci
     command c_acpi,report_acpi
     command c_payload,report_payload
@@ -1279,6 +1371,7 @@ shell:
     command c_net,net_print_status
     command c_idle,idle_status
     command c_cpus,smp_status
+    command c_threads,threads_status
     command c_shutdown,poweroff
     command c_reboot,reboot
     say unknown
@@ -1370,7 +1463,7 @@ firmware_radix_test:
     cmp ebx,20563
     je .build
 .copy:
-    call frame_alloc
+    call page_alloc
     test rax,rax
     jz .bad
     mov [r13+rbx*8],rax

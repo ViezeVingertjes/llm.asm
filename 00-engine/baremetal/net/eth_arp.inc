@@ -672,6 +672,11 @@ net_rx_dispatch:
 .ret:
     ret
 
+%define NET_LINK_WAIT_MS    15000
+%define NET_BOOT_DONE       0
+%define NET_BOOT_LINK       1
+%define NET_BOOT_DHCP       2
+%define NET_BOOT_BLIND      3           ; DHCP too, in case the link is only reported down
 ; ----------------------------------------------------------------------------
 ; net_poll_rx_only() - Non-reentrant RX frame drain (ARP/ICMP/UDP/TCP state)
 ; Safe to invoke inside DHCP wait, ARP resolve, tcp_send, and token generation!
@@ -701,6 +706,10 @@ net_poll_rx_only:
     inc ebx
     jmp .lp
 .done:
+    cmp byte [net_boot],NET_BOOT_DONE
+    je .up
+    call net_boot_tick
+.up:
     pop r15
     pop r14
     pop r13
@@ -808,12 +817,72 @@ net_print_status:
     ret
 
 ; ----------------------------------------------------------------------------
-; net_stack_init() - Initializes NIC, ARP/TCP tables, acquires DHCP/static IP
+; net_boot_tick() - One step from link to address, on every poll until it is done
 ; ----------------------------------------------------------------------------
-%define NET_LINK_WAIT_MS    15000
+net_boot_tick:
+    cmp byte [net_boot],NET_BOOT_DHCP
+    je .dhcp
+    ; The PHY negotiates again after a driver's reset: several seconds on a cable
+    ; that only does 100 Mbps. DHCP's own time limit starts once the link is up.
+    call net_link_status
+    test eax,eax
+    jnz .link_up
+    cmp byte [net_boot],NET_BOOT_BLIND
+    je .dhcp
+    call net_now_ms
+    cmp rax,[net_link_until]
+    jb .ret
+    mov byte [net_boot],NET_BOOT_BLIND
+    jmp net_dhcp_start
+.link_up:
+    mov byte [net_boot],NET_BOOT_DHCP
+    jmp net_dhcp_start
+.dhcp:
+    call net_dhcp_tick
+    test eax,eax
+    jz .ret
+    mov byte [net_news],1
+    cmp byte [net_dhcp_ok],0
+    jne .done
+    cmp byte [net_boot],NET_BOOT_BLIND
+    je .again
+    call net_link_status
+    test eax,eax
+    jnz .done
+.again:
+    ; The static address, but only for want of a link: ask again once there is one
+    mov qword [net_link_until],-1
+    mov byte [net_boot],NET_BOOT_LINK
+    ret
+.done:
+    mov byte [net_boot],NET_BOOT_DONE
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; net_stack_init() -> eax = 1 with a DHCP/static IP, 0 without a NIC
+; ----------------------------------------------------------------------------
 net_stack_init:
-    push rbx
-    push r12
+    call net_stack_start
+    test eax,eax
+    jz .ret
+.wait:
+    pause
+    call net_poll_rx_only
+    cmp byte [net_news],0
+    je .wait
+    mov byte [net_news],0
+    mov byte [net_boot],NET_BOOT_DONE   ; these callers show the address once: keep it
+    call net_print_status
+    mov eax,1
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; net_stack_start() -> eax = 1, 0 without a NIC. Initializes the NIC and the
+; ARP/TCP tables; net_boot_tick gets the address and then sets [net_news].
+; ----------------------------------------------------------------------------
+net_stack_start:
     mov byte [net_up],0
     mov byte [net_dhcp_ok],0
     mov byte [net_in_infer],0
@@ -833,8 +902,6 @@ net_stack_init:
     jnz .nic_ok
     say k_net_no_nic
     xor eax,eax
-    pop r12
-    pop rbx
     ret
 
 .nic_ok:
@@ -850,25 +917,10 @@ net_stack_init:
     call net_tcp_init
 
     mov byte [net_up],1
-
-    ; The PHY negotiates again after a driver's reset: several seconds on a cable
-    ; that only does 100 Mbps. DHCP's own time limit starts once the link is up.
-    call net_now_ms
-    lea r12,[rax+NET_LINK_WAIT_MS]
-.link:
-    call net_link_status
-    test eax,eax
-    jnz .link_up
-    pause
-    call net_now_ms
-    cmp rax,r12
-    jb .link
-.link_up:
-    ; Acquire IP via real DHCPv4 (or fall back cleanly to 192.168.1.250/24)
     say k_net_dhcp_start
-    call net_dhcp_acquire
-    call net_print_status
+    call net_now_ms
+    add rax,NET_LINK_WAIT_MS
+    mov [net_link_until],rax
+    mov byte [net_boot],NET_BOOT_LINK
     mov eax,1
-    pop r12
-    pop rbx
     ret

@@ -34,6 +34,10 @@ test_gate:
     movzx eax,al
     ret
 
+test_gate_all:
+    mov eax,1
+    ret
+
 %macro CASE 4-5 0                       ; number, top-k, refused ids (bit mask), expected id
     mov dword [sample_k],%2
     mov dword [gate_mask],%3
@@ -87,6 +91,49 @@ _start:
     DRAWS 10,3,0b00111111,0b11000000    ; only two pass
     mov qword [sample_gate],0
     DRAWS 11,3,0xff,0b00000111          ; gate removed: the mask means nothing
+    ; Without a gate a small top-k takes another way: same tokens as with one that
+    ; refuses nothing. The logits are few different values, so many are equal.
+    lea rax,[many_logits]
+    mov [stage],rax
+    mov qword [vocab],MANY
+    mov dword [gate_mask],0
+    mov r15,0x9e3779b97f4a7c15
+    mov ebp,10000
+.same:
+    imul r15,[lcg]
+    inc r15
+    mov rdx,r15
+    shr rdx,58
+    cvtsi2ss xmm0,edx
+    xor eax,eax
+    cmp ebp,8000                        ; later on, few logits are above 0
+    setb al
+    lea rcx,[many_offset]
+    subss xmm0,[rcx+rax*4]
+    mulss xmm0,[many_scale]             ; below 1 the order of negative bits matters
+    mov rax,r15
+    shr rax,40
+    and eax,MANY-1
+    lea rcx,[many_logits]
+    movss [rcx+rax*4],xmm0
+    mov rax,r15
+    shr rax,33
+    and eax,63
+    inc eax
+    mov [sample_k],eax
+    mov r14,[rng_state]
+    mov qword [sample_gate],0
+    call sample_logits
+    mov ebx,eax
+    mov [rng_state],r14
+    lea rax,[test_gate_all]
+    mov [sample_gate],rax
+    call sample_logits
+    mov edi,12
+    cmp eax,ebx
+    jne exit
+    dec ebp
+    jnz .same
     xor edi,edi
 exit:
     mov eax,60
@@ -97,6 +144,12 @@ align 64
 test_logits: dd 1.0, 5.0, 3.0, 9.0, 2.0, 8.0, 0.0, 4.0
              times 8 dd 0
 flat_logits: times 16 dd 0
+MANY         equ 1024
+align 64
+many_logits: times MANY dd 0
+lcg:         dq 6364136223846793005
+many_offset: dd 32.0, 62.0
+many_scale:  dd 0.015625
 gate_mask:   dd 0
 newline:     db 10,0
 

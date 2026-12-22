@@ -2803,6 +2803,27 @@ ab_pack_gemm:
     ret
 %endif
 
+; Arguments and grid of a batched HMMA launch: Y_va in r13, W_va in rdx, M in eax,
+; K in ecx
+%macro HMMA_ARGS 0
+    mov [args+0x00],r13             ; Y_va
+    mov [args+0x08],rdx             ; W_va
+    mov [args+0x10],r12             ; X_va
+    mov [args+0x18],r15             ; scale_va
+    mov [args+0x20],eax             ; M
+    mov [args+0x24],ecx             ; K
+    mov rdx,[rbx+tensor.row]
+    mov [args+0x28],edx             ; W_row_stride
+    mov [args+0x2c],r14d            ; flags (bit0=add_res, bit1=mul_sigmoid)
+    mov edx,[batch]
+    mov [args+0x30],edx             ; B
+    lea r8d,[edx+63]
+    shr r8d,6
+    mov [grid_y],r8d                ; ceil(B / 64)
+    mov dword [grid_z],1
+    mov dword [k_block_x],128
+%endmacro
+
 ; Fast single-matrix GEMV dispatcher:
 ;   RDI = tensor ptr, RSI = x_va, RDX = y_va, ECX = flags (bit0=add_res, bit1=mul_sig),
 ;   R8  = scale_va (for bit1), R9D = prefer_4w (1 = use 4w when K>=1024 & Q8_0)
@@ -3191,22 +3212,7 @@ emit_fast_gemv:
     jmp .done
 .hmma:
     mov eax,[rbx+tensor.n]
-    mov [args+0x00],r13             ; Y_va
-    mov [args+0x08],rdx             ; W_va
-    mov [args+0x10],r12             ; X_va
-    mov [args+0x18],r15             ; scale_va
-    mov [args+0x20],eax             ; M
-    mov [args+0x24],ecx             ; K
-    mov rdx,[rbx+tensor.row]
-    mov [args+0x28],edx             ; W_row_stride
-    mov [args+0x2c],r14d            ; flags (bit0=add_res, bit1=mul_sigmoid)
-    mov edx,[batch]
-    mov [args+0x30],edx             ; B
-    lea r8d,[edx+63]
-    shr r8d,6
-    mov [grid_y],r8d                ; ceil(B / 64)
-    mov dword [grid_z],1
-    mov dword [k_block_x],128
+    HMMA_ARGS
 %ifdef SASS_SM120
     mov dword [k_regs],126          ; +2=128 -> 4 CTAs/SM
 %else
@@ -3379,22 +3385,7 @@ emit_fast_gemv:
     add rdx,[weights]
     test edx,15
     jnz .try_q4k_gemv
-    mov [args+0x00],r13             ; Y_va
-    mov [args+0x08],rdx             ; W_va
-    mov [args+0x10],r12             ; X_va
-    mov [args+0x18],r15             ; scale_va
-    mov [args+0x20],eax             ; M
-    mov [args+0x24],ecx             ; K
-    mov rdx,[rbx+tensor.row]
-    mov [args+0x28],edx             ; W_row_stride
-    mov [args+0x2c],r14d            ; flags
-    mov edx,[batch]
-    mov [args+0x30],edx             ; B
-    lea r8d,[edx+63]
-    shr r8d,6
-    mov [grid_y],r8d
-    mov dword [grid_z],1
-    mov dword [k_block_x],128
+    HMMA_ARGS
 %ifdef SASS_SM120
     mov dword [k_regs],122          ; max R119 -> 122+2=124 <= 128 (4 CTAs/SM)
 %else
@@ -3468,22 +3459,7 @@ emit_fast_gemv:
     add rdx,[weights]
     test edx,15
     jnz .try_q5k_gemv
-    mov [args+0x00],r13             ; Y_va
-    mov [args+0x08],rdx             ; W_va
-    mov [args+0x10],r12             ; X_va
-    mov [args+0x18],r15             ; scale_va
-    mov [args+0x20],eax             ; M
-    mov [args+0x24],ecx             ; K
-    mov rdx,[rbx+tensor.row]
-    mov [args+0x28],edx             ; W_row_stride
-    mov [args+0x2c],r14d            ; flags
-    mov edx,[batch]
-    mov [args+0x30],edx             ; B
-    lea r8d,[edx+63]
-    shr r8d,6
-    mov [grid_y],r8d
-    mov dword [grid_z],1
-    mov dword [k_block_x],128
+    HMMA_ARGS
 %ifdef SASS_SM120
     mov dword [k_regs],126
 %else
@@ -3577,22 +3553,7 @@ emit_fast_gemv:
     add rdx,[weights]
     test edx,1
     jnz .try_q6k_dec
-    mov [args+0x00],r13             ; Y_va
-    mov [args+0x08],rdx             ; W_va
-    mov [args+0x10],r12             ; X_va
-    mov [args+0x18],r15             ; scale_va
-    mov [args+0x20],eax             ; M
-    mov [args+0x24],ecx             ; K
-    mov rdx,[rbx+tensor.row]
-    mov [args+0x28],edx             ; W_row_stride
-    mov [args+0x2c],r14d            ; flags
-    mov edx,[batch]
-    mov [args+0x30],edx             ; B
-    lea r8d,[edx+63]
-    shr r8d,6
-    mov [grid_y],r8d
-    mov dword [grid_z],1
-    mov dword [k_block_x],128
+    HMMA_ARGS
 %ifdef SASS_SM120
     mov dword [k_regs],126
 %else
@@ -3700,24 +3661,9 @@ emit_fast_gemv:
     jnz .try_f32_gemv
     test ecx,31
     jnz .try_f32_gemv
-    mov [args+0x00],r13             ; Y_va
     mov rdx,[rbx+tensor.offset]
     add rdx,[weights]
-    mov [args+0x08],rdx             ; W_va
-    mov [args+0x10],r12             ; X_va
-    mov [args+0x18],r15             ; scale_va
-    mov [args+0x20],eax             ; M
-    mov [args+0x24],ecx             ; K
-    mov rdx,[rbx+tensor.row]
-    mov [args+0x28],edx             ; W_row_stride
-    mov [args+0x2c],r14d            ; flags
-    mov edx,[batch]
-    mov [args+0x30],edx             ; B
-    lea r8d,[edx+63]
-    shr r8d,6
-    mov [grid_y],r8d
-    mov dword [grid_z],1
-    mov dword [k_block_x],128
+    HMMA_ARGS
 %ifdef SASS_SM120
     mov dword [k_regs],126
 %else
@@ -3816,22 +3762,7 @@ emit_fast_gemv:
     add rdx,[weights]
     test edx,15
     jnz .fallback
-    mov [args+0x00],r13             ; Y_va
-    mov [args+0x08],rdx             ; W_va
-    mov [args+0x10],r12             ; X_va
-    mov [args+0x18],r15             ; scale_va
-    mov [args+0x20],eax             ; M
-    mov [args+0x24],ecx             ; K
-    mov rdx,[rbx+tensor.row]
-    mov [args+0x28],edx             ; W_row_stride
-    mov [args+0x2c],r14d            ; flags
-    mov edx,[batch]
-    mov [args+0x30],edx             ; B
-    lea r8d,[edx+63]
-    shr r8d,6
-    mov [grid_y],r8d
-    mov dword [grid_z],1
-    mov dword [k_block_x],128
+    HMMA_ARGS
     mov dword [k_regs],128
     mov dword [k_shmem],0x4000
     mov dword [k_smem_cfg],17

@@ -15,22 +15,11 @@
 
 ; Choose the engine's CPU: the first one that is ready
 engine_init:
-    mov qword [engine_area],0
     mov qword [engine_rsp],0
     mov byte [engine_dead],0
     mov byte [engine_stop],0
-    mov rax,[cpu_areas]
-    mov ecx,[cpu_count]
-.next:
-    sub ecx,1
-    jb .ret
-    cmp dword [rax+CPU_STATE],CPU_READY
-    je .found
-    add rax,CPU_AREA
-    jmp .next
-.found:
+    call first_ready_cpu
     mov [engine_area],rax
-.ret:
     ret
 
 ; rax = engine function, rdi and rsi = its arguments -> rax = its result, or 0

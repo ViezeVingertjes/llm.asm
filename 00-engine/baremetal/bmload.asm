@@ -55,30 +55,7 @@
 %define HASH_CHUNK (64 << 20)
 %define NET_TCP_CLIENT 1
 
-; rax = firmware function, remaining arguments in SysV order (up to six).
-efi_call:
-    push rbp
-    mov rbp,rsp
-    and rsp,-16
-    sub rsp,48
-    mov [rsp+32],r8
-    mov [rsp+40],r9
-    mov r9,rcx
-    mov r8,rdx
-    mov rdx,rsi
-    mov rcx,rdi
-    call rax
-    leave
-    ret
-%macro boot_call 1
-    mov rax,[bs]
-    mov rax,[rax+%1]
-    call efi_call
-%endmacro
-%macro say 1
-    lea rdi,[rel %1]
-    call puts
-%endmacro
+%include "efi_call.inc"
 
 %define NET_SNP_DRIVER 1
 %include "hal/net_ops.inc"
@@ -256,179 +233,9 @@ result_hold:
     pop rbx
     ret
 
-; acpi_pm_timer: [timer_port] = the FADT PM timer I/O port (0 if none), for
-; net_calibrate_tsc.
-acpi_pm_timer:
-    mov word [timer_port],0
-    mov rax,[sys_table]
-    mov rcx,[rax+ST_NUM_TABLES]
-    mov rdx,[rax+ST_CONFIG_TABLE]
-.cfg:
-    test rcx,rcx
-    jz .none
-    mov rax,[rdx]
-    cmp rax,[acpi20_guid]
-    jne .cfg_next
-    mov rax,[rdx+8]
-    cmp rax,[acpi20_guid+8]
-    je .rsdp
-.cfg_next:
-    add rdx,24
-    dec rcx
-    jmp .cfg
-.rsdp:
-    mov rsi,[rdx+16]
-    mov rsi,[rsi+24]                    ; XSDT
-    mov ecx,[rsi+4]
-    sub ecx,36
-    shr ecx,3
-    lea rdx,[rsi+36]
-.sdt:
-    test ecx,ecx
-    jz .none
-    mov rax,[rdx]
-    cmp dword [rax],'FACP'
-    je .fadt
-    add rdx,8
-    dec ecx
-    jmp .sdt
-.fadt:
-    mov ecx,[rax+76]                    ; PM_TMR_BLK
-    test ecx,ecx
-    jnz .port
-    cmp dword [rax+4],220
-    jb .none
-    cmp byte [rax+208],1                ; X_PM_TMR_BLK in system I/O space
-    jne .none
-    mov ecx,[rax+212]
-.port:
-    mov [timer_port],cx
-    say k_pmt
-    movzx eax,word [timer_port]
-    mov ecx,4
-    call print_hex
-    call nl
-    ret
-.none:
-    say k_no_pmt
-    ret
+%include "efi_pm_timer.inc"
 
-; ----------------------------------------------------------------------------
-; Console glue (as bmnet.asm): puts, nl, emit, print_dec, print_hex,
-; ui_set_fg through firmware ConOut. All registers are preserved.
-; ----------------------------------------------------------------------------
-%macro save_volatile 0
-    push rax
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-    push rbx
-%endmacro
-%macro restore_volatile 0
-    pop rbx
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rax
-%endmacro
-
-; puts(rdi = NUL-terminated ASCII)
-puts:
-    save_volatile
-    lea rbx,[wide]
-.char:
-    movzx eax,byte [rdi]
-    inc rdi
-    test eax,eax
-    jz .last
-    mov [rbx],ax
-    add rbx,2
-    lea rax,[wide+(WIDE_CHARS-1)*2]
-    cmp rbx,rax
-    jb .char
-    call .flush
-    jmp .char
-.last:
-    call .flush
-    restore_volatile
-    ret
-.flush:
-    mov word [rbx],0
-    push rdi
-    mov rdi,[con_out]
-    lea rsi,[wide]
-    mov rax,[rdi+CON_OUT_OUTPUT_STRING]
-    call efi_call
-    pop rdi
-    lea rbx,[wide]
-    ret
-
-nl:
-    push rdi
-    lea rdi,[k_crlf]
-    call puts
-    pop rdi
-    ret
-
-; emit(al = character)
-emit:
-    push rdi
-    mov [emit_buf],al
-    mov byte [emit_buf+1],0
-    lea rdi,[emit_buf]
-    call puts
-    pop rdi
-    ret
-
-ui_set_fg:
-    ret
-
-; print_dec(rax = unsigned)
-print_dec:
-    save_volatile
-    lea rdi,[digits+23]
-    mov byte [rdi],0
-    mov ecx,10
-.digit:
-    xor edx,edx
-    div rcx
-    add dl,'0'
-    dec rdi
-    mov [rdi],dl
-    test rax,rax
-    jnz .digit
-    call puts
-    restore_volatile
-    ret
-
-; print_hex(rax, ecx = nibbles)
-print_hex:
-    save_volatile
-    lea rdi,[digits+23]
-    mov byte [rdi],0
-    lea r8,[k_hex]
-.digit:
-    dec rdi
-    mov edx,eax
-    and edx,15
-    mov dl,[r8+rdx]
-    mov [rdi],dl
-    shr rax,4
-    dec ecx
-    jnz .digit
-    call puts
-    restore_volatile
-    ret
+%include "efi_console.inc"
 
 ; print_ms(rax = milliseconds) -> "S.mmm s"
 print_ms:
@@ -517,17 +324,8 @@ print_efi_status:
 %include "tests/m3_sim.inc"
 %endif
 
-align 4096, db 0
-; One DIR64 fixup on the first data qword, which entry checks.
-reloc_page:
-    dd data_page-image,12
-    dw 0xa000,0
-align 4096, db 0
-data_page:
-    dq PREFERRED_BASE+entry-image
-acpi20_guid: dd 0x8868e871
-    dw 0xe4f1,0x11d3
-    db 0xbc,0x22,0x00,0x80,0xc7,0x3c,0x88,0x81
+%include "efi_reloc.inc"
+
 k_banner: db 'llm.asm bare-metal model loader (GGUF over the LAN into RAM), UEFI boot services',13,10
     db 'No GPU access. q or Esc stops and resets.',13,10,0
 k_reloc: db 'Image relocation mismatch; stopping.',13,10,0

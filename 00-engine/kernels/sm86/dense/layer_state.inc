@@ -1,0 +1,39 @@
+; What the bake functions know about the current layer
+gqa_group: resd 1
+gqa_pair: resd 1
+global kv_fp16
+kv_fp16: resd 1
+emb_qc: resd 1
+emb_stride: resd 1
+out_qc: resd 1
+out_stride: resd 1
+arg_stride: resd 1
+arg_add: resd 1
+arg_ldy: resd 1
+arg_qc: resd 1
+alignb 8
+li_in_norm: resq 1
+li_q_norm: resq 1
+li_k_norm: resq 1
+li_post_norm: resq 1
+li_w_q: resq 1
+li_w_k: resq 1
+li_w_v: resq 1
+li_w_o: resq 1
+li_w_gate: resq 1
+li_w_up: resq 1
+li_w_down: resq 1
+li_str_q: resd 1
+li_str_k: resd 1
+li_str_v: resd 1
+li_str_o: resd 1
+li_str_gate: resd 1
+li_str_up: resd 1
+li_str_down: resd 1
+li_qc_q: resd 1
+li_qc_k: resd 1
+li_qc_v: resd 1
+li_qc_o: resd 1
+li_qc_gate: resd 1
+li_qc_up: resd 1
+li_qc_down: resd 1

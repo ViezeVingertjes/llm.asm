@@ -1608,10 +1608,21 @@ ag_stream_feed:
     jnz .tag_cont
     cmp bl,[r14]                        ; first char '<'
     je .tag_push
-    ; Fast emit single normal byte
-    mov [ag_one_ch],bl
-    lea rdi,[ag_one_ch]
-    mov esi,1
+.text:
+    ; Send everything up to the next possible tag at once
+    lea rdi,[r12-1]
+    mov al,[r14]
+.run:
+    test r13d,r13d
+    jz .send
+    cmp [r12],al
+    je .send
+    inc r12
+    dec r13d
+    jmp .run
+.send:
+    mov rsi,r12
+    sub rsi,rdi
     mov rdx,[ag_out_ctx]
     call [ag_out_cb]
     cmp eax,1
@@ -1627,17 +1638,8 @@ ag_stream_feed:
     jne .abort
     ; Check if bl starts a fresh "<tool_call>"
     cmp bl,[r14]
-    je .tag_push_zero
-    mov [ag_one_ch],bl
-    lea rdi,[ag_one_ch]
-    mov esi,1
-    mov rdx,[ag_out_ctx]
-    call [ag_out_cb]
-    cmp eax,1
-    jne .abort
-    jmp .filter_lp
+    jne .text
 
-.tag_push_zero:
     xor eax,eax
 .tag_push:
     lea rcx,[ag_tag_buf]

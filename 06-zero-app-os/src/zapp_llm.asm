@@ -957,6 +957,47 @@ quantize_row_q8_0:
     jnz .blk_lp
     ret
 
+; The loop of dot_q8_0_q8_0: %1 = its label, %2 = prefetch instruction
+%macro DOT_LOOP 2
+align 16
+%1:
+    %2 [rdi + 512]
+    %2 [rdi + 576]
+
+    movzx eax, word [rdi]
+    vmovd xmm4, eax
+    vcvtph2ps xmm4, xmm4
+    vmulss xmm4, xmm4, dword [rsi + 32]
+    vbroadcastss ymm4, xmm4
+    vmovdqu ymm2, [rdi + 2]
+    vmovdqa ymm3, [rsi]
+    vpsignb ymm5, ymm2, ymm2
+    vpsignb ymm6, ymm3, ymm2
+    vpmaddubsw ymm5, ymm5, ymm6
+    vpmaddwd ymm5, ymm5, ymm15
+    vcvtdq2ps ymm5, ymm5
+    vfmadd231ps ymm0, ymm4, ymm5
+
+    movzx eax, word [rdi + 34]
+    vmovd xmm7, eax
+    vcvtph2ps xmm7, xmm7
+    vmulss xmm7, xmm7, dword [rsi + 96]
+    vbroadcastss ymm7, xmm7
+    vmovdqu ymm8, [rdi + 36]
+    vmovdqa ymm9, [rsi + 64]
+    vpsignb ymm10, ymm8, ymm8
+    vpsignb ymm11, ymm9, ymm8
+    vpmaddubsw ymm10, ymm10, ymm11
+    vpmaddwd ymm10, ymm10, ymm15
+    vcvtdq2ps ymm10, ymm10
+    vfmadd231ps ymm1, ymm7, ymm10
+
+    add rdi, 68
+    add rsi, 128
+    sub edx, 2
+    jnz %1
+%endmacro
+
 ; ----------------------------------------------------------------------------
 ; float dot_q8_0_q8_0(rdi=const BlockQ8_0 *row, rsi=const ActQ8_0 *y,
 ;                     edx=nb32, ecx=use_nta) -> xmm0
@@ -969,108 +1010,24 @@ dot_q8_0_q8_0:
     test ecx, ecx
     jnz .loop_nta
 
-align 16
-.loop_t0:
-    prefetcht0 [rdi + 512]
-    prefetcht0 [rdi + 576]
-
-    movzx eax, word [rdi]
-    vmovd xmm4, eax
-    vcvtph2ps xmm4, xmm4
-    vmulss xmm4, xmm4, dword [rsi + 32]
-    vbroadcastss ymm4, xmm4
-    vmovdqu ymm2, [rdi + 2]
-    vmovdqa ymm3, [rsi]
-    vpsignb ymm5, ymm2, ymm2
-    vpsignb ymm6, ymm3, ymm2
-    vpmaddubsw ymm5, ymm5, ymm6
-    vpmaddwd ymm5, ymm5, ymm15
-    vcvtdq2ps ymm5, ymm5
-    vfmadd231ps ymm0, ymm4, ymm5
-
-    movzx eax, word [rdi + 34]
-    vmovd xmm7, eax
-    vcvtph2ps xmm7, xmm7
-    vmulss xmm7, xmm7, dword [rsi + 96]
-    vbroadcastss ymm7, xmm7
-    vmovdqu ymm8, [rdi + 36]
-    vmovdqa ymm9, [rsi + 64]
-    vpsignb ymm10, ymm8, ymm8
-    vpsignb ymm11, ymm9, ymm8
-    vpmaddubsw ymm10, ymm10, ymm11
-    vpmaddwd ymm10, ymm10, ymm15
-    vcvtdq2ps ymm10, ymm10
-    vfmadd231ps ymm1, ymm7, ymm10
-
-    add rdi, 68
-    add rsi, 128
-    sub edx, 2
-    jnz .loop_t0
+    DOT_LOOP .loop_t0, prefetcht0
     jmp .reduce
 
-align 16
-.loop_nta:
-    prefetchnta [rdi + 512]
-    prefetchnta [rdi + 576]
-
-    movzx eax, word [rdi]
-    vmovd xmm4, eax
-    vcvtph2ps xmm4, xmm4
-    vmulss xmm4, xmm4, dword [rsi + 32]
-    vbroadcastss ymm4, xmm4
-    vmovdqu ymm2, [rdi + 2]
-    vmovdqa ymm3, [rsi]
-    vpsignb ymm5, ymm2, ymm2
-    vpsignb ymm6, ymm3, ymm2
-    vpmaddubsw ymm5, ymm5, ymm6
-    vpmaddwd ymm5, ymm5, ymm15
-    vcvtdq2ps ymm5, ymm5
-    vfmadd231ps ymm0, ymm4, ymm5
-
-    movzx eax, word [rdi + 34]
-    vmovd xmm7, eax
-    vcvtph2ps xmm7, xmm7
-    vmulss xmm7, xmm7, dword [rsi + 96]
-    vbroadcastss ymm7, xmm7
-    vmovdqu ymm8, [rdi + 36]
-    vmovdqa ymm9, [rsi + 64]
-    vpsignb ymm10, ymm8, ymm8
-    vpsignb ymm11, ymm9, ymm8
-    vpmaddubsw ymm10, ymm10, ymm11
-    vpmaddwd ymm10, ymm10, ymm15
-    vcvtdq2ps ymm10, ymm10
-    vfmadd231ps ymm1, ymm7, ymm10
-
-    add rdi, 68
-    add rsi, 128
-    sub edx, 2
-    jnz .loop_nta
+    DOT_LOOP .loop_nta, prefetchnta
 
 .reduce:
     vaddps ymm0, ymm0, ymm1
     HSUM256_PS
     ret
 
-; ----------------------------------------------------------------------------
-; Dual-row Q8_0 decode dot product (shares ActQ8_0 loads across 2 weight rows!)
-; (rdi=row0, rsi=row1, rdx=y, ecx=nb32, r8d=use_nta) -> xmm0=dot0, xmm1=dot1
-; Bit-for-bit identical per-row accumulation order to dot_q8_0_q8_0!
-; ----------------------------------------------------------------------------
-dot_q8_0_q8_0_x2:
-    vmovdqa ymm15, [rel c_one_epi16]
-    vxorps  ymm0, ymm0, ymm0            ; row0 acc0
-    vxorps  ymm1, ymm1, ymm1            ; row0 acc1
-    vxorps  ymm2, ymm2, ymm2            ; row1 acc0
-    vxorps  ymm3, ymm3, ymm3            ; row1 acc1
-    test r8d, r8d
-    jnz .x2_nta
-
+; The loop of dot_q8_0_q8_0_x2: %1 = its label, %2 = prefetch instruction
+%macro DOT_X2_LOOP 2
 align 16
-.x2_t0:
-    prefetcht0 [rdi + 512]
-    prefetcht0 [rdi + 576]
-    prefetcht0 [rsi + 512]
-    prefetcht0 [rsi + 576]
+%1:
+    %2 [rdi + 512]
+    %2 [rdi + 576]
+    %2 [rsi + 512]
+    %2 [rsi + 576]
 
     ; Block 0 (even)
     vmovdqa ymm4, [rdx]                 ; qx0
@@ -1136,81 +1093,27 @@ align 16
     add rsi, 68
     add rdx, 128
     sub ecx, 2
-    jnz .x2_t0
+    jnz %1
+%endmacro
+
+; ----------------------------------------------------------------------------
+; Dual-row Q8_0 decode dot product (shares ActQ8_0 loads across 2 weight rows!)
+; (rdi=row0, rsi=row1, rdx=y, ecx=nb32, r8d=use_nta) -> xmm0=dot0, xmm1=dot1
+; Bit-for-bit identical per-row accumulation order to dot_q8_0_q8_0!
+; ----------------------------------------------------------------------------
+dot_q8_0_q8_0_x2:
+    vmovdqa ymm15, [rel c_one_epi16]
+    vxorps  ymm0, ymm0, ymm0            ; row0 acc0
+    vxorps  ymm1, ymm1, ymm1            ; row0 acc1
+    vxorps  ymm2, ymm2, ymm2            ; row1 acc0
+    vxorps  ymm3, ymm3, ymm3            ; row1 acc1
+    test r8d, r8d
+    jnz .x2_nta
+
+    DOT_X2_LOOP .x2_t0, prefetcht0
     jmp .x2_reduce
 
-align 16
-.x2_nta:
-    prefetchnta [rdi + 512]
-    prefetchnta [rdi + 576]
-    prefetchnta [rsi + 512]
-    prefetchnta [rsi + 576]
-
-    ; Block 0 (even)
-    vmovdqa ymm4, [rdx]
-    vmovss  xmm5, dword [rdx + 32]
-
-    movzx eax, word [rdi]
-    vmovd xmm6, eax
-    vcvtph2ps xmm6, xmm6
-    vmulss xmm6, xmm6, xmm5
-    vbroadcastss ymm6, xmm6
-    vmovdqu ymm7, [rdi + 2]
-    vpsignb ymm8, ymm7, ymm7
-    vpsignb ymm9, ymm4, ymm7
-    vpmaddubsw ymm8, ymm8, ymm9
-    vpmaddwd ymm8, ymm8, ymm15
-    vcvtdq2ps ymm8, ymm8
-    vfmadd231ps ymm0, ymm6, ymm8
-
-    movzx eax, word [rsi]
-    vmovd xmm6, eax
-    vcvtph2ps xmm6, xmm6
-    vmulss xmm6, xmm6, xmm5
-    vbroadcastss ymm6, xmm6
-    vmovdqu ymm7, [rsi + 2]
-    vpsignb ymm8, ymm7, ymm7
-    vpsignb ymm9, ymm4, ymm7
-    vpmaddubsw ymm8, ymm8, ymm9
-    vpmaddwd ymm8, ymm8, ymm15
-    vcvtdq2ps ymm8, ymm8
-    vfmadd231ps ymm2, ymm6, ymm8
-
-    ; Block 1 (odd)
-    vmovdqa ymm4, [rdx + 64]
-    vmovss  xmm5, dword [rdx + 96]
-
-    movzx eax, word [rdi + 34]
-    vmovd xmm6, eax
-    vcvtph2ps xmm6, xmm6
-    vmulss xmm6, xmm6, xmm5
-    vbroadcastss ymm6, xmm6
-    vmovdqu ymm7, [rdi + 36]
-    vpsignb ymm8, ymm7, ymm7
-    vpsignb ymm9, ymm4, ymm7
-    vpmaddubsw ymm8, ymm8, ymm9
-    vpmaddwd ymm8, ymm8, ymm15
-    vcvtdq2ps ymm8, ymm8
-    vfmadd231ps ymm1, ymm6, ymm8
-
-    movzx eax, word [rsi + 34]
-    vmovd xmm6, eax
-    vcvtph2ps xmm6, xmm6
-    vmulss xmm6, xmm6, xmm5
-    vbroadcastss ymm6, xmm6
-    vmovdqu ymm7, [rsi + 36]
-    vpsignb ymm8, ymm7, ymm7
-    vpsignb ymm9, ymm4, ymm7
-    vpmaddubsw ymm8, ymm8, ymm9
-    vpmaddwd ymm8, ymm8, ymm15
-    vcvtdq2ps ymm8, ymm8
-    vfmadd231ps ymm3, ymm6, ymm8
-
-    add rdi, 68
-    add rsi, 68
-    add rdx, 128
-    sub ecx, 2
-    jnz .x2_nta
+    DOT_X2_LOOP .x2_nta, prefetchnta
 
 .x2_reduce:
     vaddps ymm0, ymm0, ymm1

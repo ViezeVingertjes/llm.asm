@@ -10,8 +10,6 @@ extern idt64_ptr
 extern g_apic_base
 
 global enable_avx2_cpu
-global zapp_read_tsc
-global zapp_cpuid_raw
 global zapp_load_idt
 global isr_ipi_wake
 
@@ -49,41 +47,6 @@ enable_avx2_cpu:
     xsetbv
 
 .done:
-    pop rbx
-    ret
-
-; uint64_t zapp_read_tsc(void)
-zapp_read_tsc:
-    rdtsc
-    shl rdx, 32
-    or  rax, rdx
-    ret
-
-; void zapp_cpuid_raw(uint32_t leaf, uint32_t subleaf, u32 *a, u32 *b, u32 *c, u32 *d)
-; rdi=leaf, rsi=subleaf, rdx=*a, rcx=*b, r8=*c, r9=*d
-zapp_cpuid_raw:
-    push rbx
-    mov r10, rdx
-    mov r11, rcx
-    mov eax, edi
-    mov ecx, esi
-    cpuid
-    test r10, r10
-    jz .skip_a
-    mov [r10], eax
-.skip_a:
-    test r11, r11
-    jz .skip_b
-    mov [r11], ebx
-.skip_b:
-    test r8, r8
-    jz .skip_c
-    mov [r8], ecx
-.skip_c:
-    test r9, r9
-    jz .skip_d
-    mov [r9], edx
-.skip_d:
     pop rbx
     ret
 

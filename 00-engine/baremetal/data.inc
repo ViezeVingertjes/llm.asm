@@ -74,7 +74,11 @@ k_xk_noctl: db `USB: no xHCI controller found\r\n`,0
 k_smp_online: db `CPUs online=`,0
 k_smp_cpus: db `found=`,0
 k_smp_ready: db ` online=`,0
-k_smp_passed: db ` passed=`,0
+k_passed: db ` passed=`,0
+k_memory_free: db `free=`,0
+k_memory_heap: db ` heap=`,0
+k_threads_here: db `here=`,0
+k_threads_other: db ` other=`,0
 k_idle_on: db `IDLE: local APIC timer ready, CPU sleeps at the prompt\r\n`,0
 k_idle_off: db `IDLE: no working local APIC timer, polling without sleep\r\n`,0
 k_idle_sleeps: db `sleeps=`,0
@@ -82,7 +86,7 @@ k_idle_ticks: db ` ticks=`,0
 k_idle_stray: db ` stray=`,0
 k_idle_x2: db ` x2apic=`,0
 prompt: db `m0> `,0
-help_msg: db `help memmap pci acpi pat payload selftest gpu net idle cpus reboot shutdown\r\n`,0
+help_msg: db `help memmap memory pci acpi pat payload selftest gpu net idle cpus threads reboot shutdown\r\n`,0
 unknown: db `Unknown command\r\n`,0
 k_s5: db `ACPI S5 shutdown\r\n`,0
 no_s5: db `ACPI S5 unavailable\r\n`,0
@@ -96,6 +100,8 @@ c_selftest: db `selftest`,0
 c_gpu: db `gpu`,0
 c_idle: db `idle`,0
 c_cpus: db `cpus`,0
+c_memory: db `memory`,0
+c_threads: db `threads`,0
 c_reboot: db `reboot`,0
 c_shutdown: db `shutdown`,0
 k_no_gpu: db `GPU: no `, GPU_CHIP, ` (`, GPU_PCI_ID, `) found\r\n`,0
@@ -162,7 +168,6 @@ k_m1_fuse: db ` fuse=`,0
 k_m1_soff: db ` sigOff=`,0
 k_m1_frts_done: db `FWSEC-FRTS EXECUTED! `,0
 k_m1_mb0: db `MB0=`,0
-k_m1_sec_rst: db `SEC2 reset=`,0
 k_m1_ewpr: db `M1 ERR: wpr_layout failed\r\n`,0
 k_m1_efuse: db `M1 ERR: bad ucodeId fuse\r\n`,0
 k_m1_esig: db `M1 ERR: no matching sig version\r\n`,0
@@ -201,9 +206,6 @@ k_tag_logroot: db `LOGROOT`,0
 k_tag_logrmon: db `LOGRMON`,0
 k_tag_logkrnl: db `LOGKRNL`,0
 k_tag_rmargs: db `RMARGS`,0
-k_m1_lplm: db ` L_PLM=`,0
-k_m1_llo: db ` L_LO=`,0
-k_m1_lhi: db ` L_HI=`,0
 k_m1_mb1: db ` MB1=`,0
 k_m1_brret: db ` BRRET=`,0
 k_m1_sq0: db `SQ0=`,0
@@ -216,12 +218,6 @@ k_m1_log1: db ` LOG1=`,0
 k_m1_log2: db ` LOG2=`,0
 k_m1_logk: db ` LOGK=`,0
 k_m1_cc: db `CRASHCAT:\r\n`,0
-k_m1_diag: db `DIAG mseq=`,0
-k_m1_priv: db ` priv=`,0
-k_m1_pmu: db ` PMU=`,0
-k_m1_pmumb: db ` PMUMB0=`,0
-k_m1_did: db ` DID=`,0
-k_m1_sub: db ` SUB=`,0
 align 4, db 0
 gsp_reg_tbl_default:
     dd gsp_reg_tbl_default_end - gsp_reg_tbl_default ; size
@@ -344,20 +340,6 @@ k_q35_nr_hint:  db ` MiB of free system RAM in total (model plus PLE shard).\r\n
                 db `Stopped before the long model read. Add RAM or use a smaller model.\r\n`,0
 ; --- llm.asm TUI & nvtop GPU HUD Strings ---
 k_tui_brand:   db `llm.asm`,0
-k_tui_badge:   db `BARE-METAL OS`,0
-k_tui_m35b:    db `MODEL: Qwen3.5-35B-A3B Q4_K_M  |  40L  256-MoE  DeltaNet`,0
-k_tui_m36b:    db `MODEL: Qwen3.6-35B-A3B Q4_K_M  |  40L  256-MoE  DeltaNet`,0
-k_tui_m08b:    db `MODEL: Qwen3.5-0.8B Q8_0  |  24L  Dense  DeltaNet`,0
-%ifdef GPU_TARGET_POLARIS
-k_tui_sub:     db `ZERO LINUX * ZERO amdgpu.ko * ZERO ROCm * ZERO C * GCN gfx803`,0
-%else
-k_tui_sub:     db `ZERO LINUX * ZERO nvidia.ko * ZERO CUDA * ZERO C * `, GPU_SM, ` SASS`,0
-%endif
-k_tui_chat35:  db ` CHAT :: Qwen3.5-35B-A3B `,0
-k_tui_chat36:  db ` CHAT :: Qwen3.6-35B-A3B `,0
-k_tui_chat08:  db ` CHAT :: Qwen3.5-0.8B `,0
-k_chip_th_off: db ` 64K CTX | THINK:OFF `,0
-k_chip_th_on:  db ` 64K CTX | THINK:ON  `,0
 k_st_online:   db `GPU ONLINE`,0
 k_st_prefill:  db `PREFILL `,0
 k_st_decode:   db `INFERRING `,0
@@ -372,7 +354,6 @@ k_hud_c4:      db ` INFERENCE & CONTEXT `,0
 k_hud_c5:      db ` RING-0 RUNTIME `,0
 k_hud_pcie:    db `PCIe : Gen`,0
 k_hud_x:       db ` x`,0
-k_hud_devid:   db `ID: 10DE:2204`,0
 k_hud_arch:    db `ARCH : `, GPU_ARCH, ` `, GPU_SM, ` | GSP R610`,0
 k_hud_pstat:   db `PSTAT: P`,0
 k_hud_boost:   db `(BOOST 2X | 350W)`,0
@@ -431,8 +412,6 @@ k_hud_kv2:     db ` MiB cache`,0
 k_hud_kvarch:  db `KV   : 10L FP16 + 30L DeltaNet`,0
 %endif
 k_hud_io:      db `I/O  : 1280x800 GOP + COM1/PS2`,0
-k_tui_foot_l:  db `llm.asm  |  Zero-Linux Bare-Metal `, GPU_CARD, ` Inference OS`,0
-k_tui_foot_r:  db `/clear /think /stats /net /help /reboot /shutdown`,0
 %include "os/os_data.inc"
 align 256, db 0
 q35_engine_bin:

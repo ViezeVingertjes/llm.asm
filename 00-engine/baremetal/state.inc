@@ -23,10 +23,16 @@ desc_size: resq 1
 pt_base: resq 1
 pt_next: resq 1
 pt_limit: resq 1
-alloc_desc: resq 1
-alloc_end: resq 1
-alloc_next: resq 1
-alloc_limit: resq 1
+pages_list: resq 2                      ; the free blocks
+pages_left: resq 1                      ; free pages
+page_map: resq 1                        ; PAGE_* for each page
+page_count: resq 1                      ; up to the end of memory
+HEAP_CLASSES    equ 8
+heap_free: resq HEAP_CLASSES            ; lists of free small blocks
+heap_pages: resq 1                      ; pages cut into small blocks
+memory_lock: resb 16                    ; LOCK_SIZE
+memory_faults: resq 1                   ; times the `memory` command made a CPU crash
+memory_kept: resq 1                     ; block that one of them freed in the wrong way
 retry_seen: resq 1
 ga102_count: resq 1
 width: resd 1
@@ -43,7 +49,26 @@ madt: resq 1
 ap_boot_page: resq 1
 cpu_areas: resq 1
 boot_cpu_id: resd 1
+threads_cpu: resd 1                     ; APIC ID of the CPU that runs threads, or -1
+threads_rsp: resq 1                     ; its stack outside of them
+threads_ready: resq 2
+threads_until: resq 1                   ; no wait ends before this time in ms, -1: none
+sched_lock: resb 16                     ; LOCK_SIZE
+thread_cur: resq 1
+sleep_sem: resb 24
+threads_busy: resd 1
+threads_live: resd 1
+threads_asleep: resd 1
+threads_dead: resd 1
 resd 1
+test_asks: resd 1                       ; threads_test has cleared the below
+test_state:
+test_mutex: resb 24
+test_done: resb 24
+test_sem: resb 24
+test_sum: resd 1
+test_passed: resd 1
+test_state_end:
 %ifdef QWEN35_ENGINE
 engine_area: resq 1                     ; CPU_AREA of the engine's CPU, or 0
 engine_fn: resq 1
@@ -74,7 +99,7 @@ have_s5: resb 1
 reset_val: resb 1                       ; the FADT's reset register: write this
 reset_port: resw 1                      ; to this I/O port, 0: none
 draw_enabled: resb 1
-probe_frame: resq 1
+fb_stream: resb 1                       ; the CPU has MOVNTDQA
 fw_frame_count: resq 1
 fw_ranges: resq 6
 file_info: resb 512
@@ -94,6 +119,9 @@ exception_top:
 resb 65536
 stack_top:
 reserve_align 4096
+THREAD_MAX      equ 16
+THREAD_AREA     equ 0x8000              ; see threads.inc
+threads_area: resb THREAD_MAX*THREAD_AREA
 guest_workspace: resb 32*4096
 fw_tables: resb 43*4096
 fw_frames: resq 20563
@@ -127,7 +155,6 @@ m1_hs_params: resb 64
 gsp_wpr_pack: resb 200
 gsp_sysinfo_in: resb 128
 gsp_sysinfo_buf: resb 960
-gsp_reg_tbl: resd 2
 gsp_zero8: resq 8
 gsp_tx_seq: resd 1
 gsp_rpc_seq: resd 1
@@ -188,8 +215,6 @@ m2_sem_seq:     resq 1
 m2_vram_base:   resq 1
 m2_vram_cur:    resq 1
 m2_vram_limit:  resq 1
-m2_low_va_cur:  resq 1
-m2_high_va_cur: resq 1
 reserve_align 4096
 m2_gmmu_arena:  resb 512*4096
 reserve_align 4096
@@ -426,7 +451,6 @@ agent_need_im_end:  resb 1
 ag_step_tools:      resb 1
 ag_tc_state:        resb 1
 ag_tc_found:        resb 1
-ag_one_ch:          resb 1
 agent_effort:       resb 1
 ag_in_think:        resb 1
 ag_stop_req:        resb 1                ; Esc pressed during generation

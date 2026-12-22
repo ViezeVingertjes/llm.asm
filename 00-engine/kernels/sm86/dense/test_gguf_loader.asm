@@ -59,6 +59,10 @@ _start:
     cmp     byte [r15],'1'
     sete    dl
     call    gg_upload
+%ifdef SM70
+    test    rax,rax
+    js      .fail
+%endif
     mov     edi,1
     mov     rsi,r12
     mov     rdx,[gg_weights_size]
@@ -102,4 +106,7 @@ _start:
 gpu_dma_copy:
     mov     rcx,rdx
     rep     movsb
+%ifdef SM70
+    xor     eax,eax
+%endif
     ret
