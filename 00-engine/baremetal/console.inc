@@ -962,6 +962,21 @@ net_tell_news:
     pop rdi
     ret
 
+; Erase the last character on COM1 ("\b \b") and on the GOP (one backspace glyph)
+erase_char:
+    mov al,8
+    call emit_serial_only
+    mov al,' '
+    call emit_serial_only
+    mov al,8
+    call emit_serial_only
+    cmp byte [draw_enabled],0
+    je .ret
+    mov al,8
+    jmp glyph
+.ret:
+    ret
+
 ; read_line_dual(rdi=buf, esi=max_len) -> rax=len (NUL-terminated)
 read_line_dual:
     push rbx
@@ -1002,19 +1017,7 @@ read_line_dual:
     test ebx,ebx
     jz .rd
     dec ebx
-    ; Erase on COM1 ("\b \b") and on GOP (single backspace glyph)
-    mov al,8
-    call emit_serial_only
-    mov al,' '
-    call emit_serial_only
-    mov al,8
-    call emit_serial_only
-    cmp byte [draw_enabled],0
-    je .rd
-    mov al,8
-    push rbx
-    call glyph
-    pop rbx
+    call erase_char
     jmp .rd
 .enter:
     mov byte [r12+rbx],0
@@ -1347,6 +1350,7 @@ shell:
     test ebx,ebx
     jz .read
     dec ebx
+    call erase_char
     jmp .read
 .line:
     lea rdi,[cmdline]

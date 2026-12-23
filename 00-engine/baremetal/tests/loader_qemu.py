@@ -168,6 +168,10 @@ def run(scenario):
             before = guest.screen()
             command(guest, "help")
             assert guest.screen() != before, "the display no longer shows shell output"
+            before = guest.screen()
+            guest.type("x\x7f")
+            guest.wait_for(b"x\b \b", 5)
+            assert guest.screen() == before, "a backspace leaves the character on the display"
             slowest = max(command(guest, "help")[1] for _ in range(10))
             print(f"{scenario}: slowest of 10 'help' round trips {slowest * 1000:.0f} ms")
             assert slowest < 0.25
