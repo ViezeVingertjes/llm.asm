@@ -1375,6 +1375,7 @@ shell:
     command c_memmap,report_mem
     command c_memory,memory_status
     command c_maps,maps_status
+    command c_irqs,irqs_status
     command c_pci,report_pci
     command c_acpi,report_acpi
     command c_payload,report_payload

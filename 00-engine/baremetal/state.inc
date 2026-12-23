@@ -74,6 +74,10 @@ test_sem: resb 24
 test_sum: resd 1
 test_passed: resd 1
 test_state_end:
+irq_sems: resq VEC_IRQ_LAST-VEC_IRQ_FIRST+1
+edu_config: resq 1                      ; see irqs_test
+edu_bar: resq 1
+edu_end: resd 1
 %ifdef QWEN35_ENGINE
 engine_area: resq 1                     ; CPU_AREA of the engine's CPU, or 0
 engine_fn: resq 1

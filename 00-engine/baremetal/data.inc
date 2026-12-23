@@ -77,6 +77,7 @@ k_smp_ready: db ` online=`,0
 k_passed: db ` passed=`,0
 k_memory_free: db `free=`,0
 k_memory_heap: db ` heap=`,0
+k_irqs_none: db `No "edu" device (QEMU: -device edu) to test with\r\n`,0
 k_threads_here: db `here=`,0
 k_threads_other: db ` other=`,0
 k_idle_on: db `IDLE: local APIC timer ready, CPU sleeps at the prompt\r\n`,0
@@ -86,7 +87,7 @@ k_idle_ticks: db ` ticks=`,0
 k_idle_stray: db ` stray=`,0
 k_idle_x2: db ` x2apic=`,0
 prompt: db `m0> `,0
-help_msg: db `help memmap memory maps pci acpi pat payload selftest gpu net idle cpus threads reboot shutdown\r\n`,0
+help_msg: db `help memmap memory maps irqs pci acpi pat payload selftest gpu net idle cpus threads reboot shutdown\r\n`,0
 unknown: db `Unknown command\r\n`,0
 k_s5: db `ACPI S5 shutdown\r\n`,0
 no_s5: db `ACPI S5 unavailable\r\n`,0
@@ -102,6 +103,7 @@ c_idle: db `idle`,0
 c_cpus: db `cpus`,0
 c_memory: db `memory`,0
 c_maps: db `maps`,0
+c_irqs: db `irqs`,0
 c_threads: db `threads`,0
 c_reboot: db `reboot`,0
 c_shutdown: db `shutdown`,0

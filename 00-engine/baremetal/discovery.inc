@@ -210,6 +210,12 @@ aml_small:
     ret
 
 ; Validate ECAM apertures and enumerate every function pre-exit.
+; Entries of pci_list: db device and function, db bus, dw segment, dd device ID << 16
+; | vendor ID, 6 dq BARs, and this:
+PCI_ECAM        equ 56                  ; dq address of the configuration space
+PCI_COMMAND     equ 0x04                ; there
+PCI_STATUS      equ 0x06
+PCI_CAPS        equ 0x34
 scan_pci:
     mov rsi,[mcfg]
     mov r12d,[rsi+4]
@@ -244,6 +250,7 @@ scan_pci:
     add rdi,rax
     mov eax,[rsi]
     mov [rdi+4],eax
+    mov [rdi+PCI_ECAM],rsi
     call gpu_match_pci_id
     test rax,rax
     jz .chk_nic
@@ -520,4 +527,42 @@ read_bar_resources:
     mov rdi,[pci_handles]
     boot_call 72
     checked
+    ret
+
+; edi = device ID << 16 | vendor ID -> rax = the first such entry of pci_list, or 0
+pci_find:
+    lea rax,[pci_list]
+    mov ecx,[pci_count]
+.next:
+    sub ecx,1
+    jb .none
+    cmp [rax+4],edi
+    je .ret
+    add rax,64
+    jmp .next
+.none:
+    xor eax,eax
+.ret:
+    ret
+
+; rdi = configuration space, dl = capability ID -> rax = the capability, or ZF = 1
+; if there is none. Clobbers rcx.
+pci_cap:
+    test byte [rdi+PCI_STATUS],1<<4     ; has capabilities
+    jz .ret
+    mov ecx,48                          ; no more fit: the list may be a circle
+    movzx eax,byte [rdi+PCI_CAPS]
+.next:
+    and eax,0xfc
+    jz .ret
+    add rax,rdi
+    cmp [rax],dl
+    je .found
+    movzx eax,byte [rax+1]
+    dec ecx
+    jnz .next
+.ret:
+    ret
+.found:
+    test rax,rax
     ret

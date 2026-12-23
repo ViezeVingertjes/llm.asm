@@ -155,6 +155,9 @@ threads_run:
     mov [threads_rsp],rsp
     call thread_start
 .next:
+    sti                                 ; let interrupts in, also when some thread is
+    nop                                 ; always ready
+    cli
     call sched_acquire
     call wake_sleepers
     lea rdi,[threads_ready]
@@ -374,8 +377,10 @@ sem_up:
     jz .ret
     cmp dword [cpu_count],0
     je .ret                             ; called by a handler: the HLT is over
+    this_apic_id
     mov edx,[threads_cpu]
-    jmp wake_cpu
+    cmp eax,edx
+    jne wake_cpu
 .ret:
     ret
 

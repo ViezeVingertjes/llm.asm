@@ -413,42 +413,25 @@ build_tables:
     mov r8d,4096
     mov r9d,UC_BITS
     call map_pages
-    ; Also ensure GPU/NIC/xHCI ECAM pages are mapped UC even on bus >= 16
-    mov rdi,[gpu_ecam]
-    test rdi,rdi
-    jz .no_gpu_ecam
-    and rdi,-4096
+    ; And that of the devices on other buses
+    lea r12,[pci_list]
+    mov r14d,[pci_count]
+.config:
+    sub r14d,1
+    jb .config_done
+    mov rdi,[r12+PCI_ECAM]
+    add r12,64
+    mov rax,[mcfg]
+    mov rsi,rdi
+    sub rsi,[rax+44]
+    cmp rsi,0x1000000
+    jb .config
     mov rsi,rdi
     mov r8d,1
     mov r9d,UC_BITS
     call map_pages
-.no_gpu_ecam:
-    mov rdi,[net_ecam]
-    test rdi,rdi
-    jz .no_net_ecam
-    and rdi,-4096
-    mov rsi,rdi
-    mov r8d,1
-    mov r9d,UC_BITS
-    call map_pages
-.no_net_ecam:
-    xor ebx,ebx
-.xhci_ecam_lp:
-    cmp ebx,[xhci_count]
-    jae .xhci_ecam_done
-    lea rax,[xhci_ecam]
-    mov rdi,[rax+rbx*8]
-    test rdi,rdi
-    jz .xhci_ecam_nxt
-    and rdi,-4096
-    mov rsi,rdi
-    mov r8d,1
-    mov r9d,UC_BITS
-    call map_pages
-.xhci_ecam_nxt:
-    inc ebx
-    jmp .xhci_ecam_lp
-.xhci_ecam_done:
+    jmp .config
+.config_done:
 %ifdef GPU_TARGET_POLARIS
     ; Polaris reaches the sysmem pool through the MC AGP aperture, which does
     ; not snoop: keep it out of the CPU caches (WC) so both sides stay coherent.

@@ -122,6 +122,9 @@ def boot(name, efi, work, kvm, **options):
             guest.wait_for(b"BdsDxe: starting", 20 if kvm else 90)
             return guest
         except AssertionError:
+            if guest.proc.poll() is not None:
+                guest.pump()
+                raise AssertionError("QEMU ended: " + guest.log[-500:].decode(errors="replace"))
             guest.kill()
             print(f"{name}: firmware never started the loader, restarting", flush=True)
     raise AssertionError("firmware never started the loader in 5 boots")

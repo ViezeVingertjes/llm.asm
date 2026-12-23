@@ -2,9 +2,10 @@
 ; idle.inc - Local APIC timer and CPU sleep for the polled prompt loops
 ;
 ; The runtime stays polled: interrupts are masked everywhere except across the
-; one HLT in cpu_halt, so the engine and drivers never see an interrupt. The
-; sources are a one-shot local APIC timer that ends the HLT in cpu_idle_ms,
-; after 1 ms at the prompt, and other CPUs (VEC_WAKE).
+; one HLT in cpu_halt and for a moment in threads_run, so the engine and drivers
+; never see an interrupt. The sources are a one-shot local APIC timer that ends the
+; HLT in cpu_idle_ms, after 1 ms at the prompt, other CPUs (VEC_WAKE), and devices
+; that a driver has set up (irq.inc).
 ; Firmware may leave other sources armed (I/O APIC lines, HPET, MSIs), so the
 ; timer has the top priority class and the TPR holds back every class below it.
 ; When the timer is missing, does not fire or may stop in HLT, cpu_idle spins.
@@ -12,6 +13,8 @@
 
 VEC_TIMER       equ 0xf0                ; priority class 15
 TPR_TIMER_ONLY  equ 0xe0                ; hold back classes 0-14
+VEC_IRQ_FIRST   equ 0xf2                ; for devices; VEC_WAKE is 0xf1
+VEC_IRQ_LAST    equ 0xfe
 VEC_SPURIOUS    equ 0xff
 LAPIC_TPR       equ 0x080
 LAPIC_EOI       equ 0x0b0
@@ -100,19 +103,32 @@ lapic_detect:
 interrupt:
     push rax
     push rcx
+    cmp dword [rsp+16],VEC_SPURIOUS
+    je .done                            ; never acknowledged
+    lapic_set LAPIC_EOI,0               ; first: after a crash sem_up may not return
     mov eax,[rsp+16]
-    cmp eax,VEC_SPURIOUS
-    je .done                            ; spurious: never acknowledged
     cmp eax,VEC_WAKE
-    je .eoi                             ; ending the HLT was all it had to do
+    je .done                            ; ending the HLT was all it had to do
     cmp eax,VEC_TIMER
-    jne .stray
+    jne .device
     inc qword [idle_ticks]
-    jmp .eoi
+    jmp .done
+.device:
+    sub eax,VEC_IRQ_FIRST
+    jb .stray
+    lea rcx,[irq_sems]
+    mov rcx,[rcx+rax*8]
+    test rcx,rcx
+    jz .stray
+    push rdx
+    push rdi
+    mov rdi,rcx
+    call sem_up
+    pop rdi
+    pop rdx
+    jmp .done
 .stray:
     inc qword [idle_stray]
-.eoi:
-    lapic_set LAPIC_EOI,0
 .done:
     pop rcx
     pop rax
@@ -144,11 +160,11 @@ timer_stops_in_hlt:
 
 ; Prepare the interrupt hardware and the clock that idle_init and smp_init use.
 lapic_init:
-    cmp qword [lapic_base],0
-    je lapic_enable.ret
     mov al,0xff                         ; nothing here uses the 8259s: mask them,
     out 0xa1,al                         ; firmware may have left the PIT running
     out 0x21,al
+    cmp qword [lapic_base],0
+    je lapic_enable.ret
     call net_calibrate_tsc
 ; Enable this CPU's local APIC for the runtime's own vectors only, with its
 ; timer stopped until cpu_idle arms it.

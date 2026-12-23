@@ -96,6 +96,12 @@ def run(scenario):
             options["devices"] += ["-device", "intel-iommu,intremap=on,eim=on"]
         if scenario == "c1e":
             options["cpu"] = "phenom,vendor=AuthenticAMD"
+        # This device sends interrupts on request. Once on a bus that is far away
+        edu = ["-device", "edu"]
+        if scenario == "plain":
+            edu = ["-device", "pxb-pcie,id=far,bus_nr=64,bus=pcie.0",
+                   "-device", "pcie-root-port,id=farport,bus=far,chassis=1", "-device", "edu,bus=farport"]
+        options["devices"] += edu
         guest = boot(scenario, dict(zip(FAULTS, a.fault_efi))[scenario] if fault else a.efi, work, kvm and scenario != "tcg", **options)
         try:
             if scenario == "net":
@@ -165,6 +171,10 @@ def run(scenario):
             want = [15, 15 if guest.cpus > 1 else 0]
             assert fields(maps)[-2:] == want, f"want all four parts (F) passed: {maps}"
             assert ("vector=000000000000000E" in maps) == fault, maps
+            irqs, _ = command(guest, "irqs", 30)
+            if fault:
+                want = [0, 0]                   # there are no more threads
+            assert fields(irqs) == want, f"want all four parts (F) passed: {irqs}"
             before = guest.screen()
             command(guest, "help")
             assert guest.screen() != before, "the display no longer shows shell output"
