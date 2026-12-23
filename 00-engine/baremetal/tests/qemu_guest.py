@@ -60,6 +60,13 @@ class Guest:
         self.proc.stdin.write(text.encode())
         self.proc.stdin.flush()
 
+    def command(self, line, timeout=300):
+        """Give the shell a command; what it printed, once the prompt is back."""
+        start = len(self.log)
+        self.type(line + "\r")
+        self.wait_for(b"m0> ", timeout, start)
+        return self.log[start:].decode(errors="replace").replace("\r", "")
+
     def request(self, method, path, body=None, timeout=10):
         """Send an HTTP request with the token from the guest's log; return the open reply."""
         token = re.search(rb"Bearer ([0-9a-f]{32})", self.log)[1].decode()

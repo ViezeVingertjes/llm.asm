@@ -1,7 +1,8 @@
 # `kernels/sm61/dense/`: GTX 1080 Ti (Pascal GP102) on Linux
 
-**Status:** the driver part and five test programs. Nothing here has run on a
-card yet, and there is no inference engine for it.
+**Status:** the driver part and five test programs. All five pass on a
+GTX 1080 Ti with driver 580.196.07, without `nvidia-uvm` (2026-12-23, 21 of 21
+runs). There is no inference engine for it yet.
 
 `nvrm.asm` has the calls of [`sm70/dense/nvrm.asm`](../../sm70/dense/nvrm.asm)
 and shares its includes. It needs NVIDIA's proprietary driver 580.x; the open

@@ -63,7 +63,8 @@ build/cpu-fault%.EFI: build/BOOTX64.EFI
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DCPU_FAULT_TEST=$* -f bin loader.asm -o $@
 else ifeq ($(GPU_DRIVER),nvidia_gp102)
 # NVIDIA Pascal: one EFI image with NVIDIA's driver core linked in, from NV_KERNEL.
-EFI_PARTS := build/nv_core.bin build/nv_core.inc
+NV_PROGS := stage1_card stage2_memory stage3_channel stage4_copy stage5_shader
+EFI_PARTS := build/nv_core.bin build/nv_core.inc build/nv_prog/list.inc $(NV_PROGS:%=build/nv_prog/%.bin)
 
 all: build/BOOTX64.EFI
 
@@ -79,6 +80,30 @@ build/nv_core.bin: build/nv_core.elf
 
 build/nv_core.inc: build/nv_core.elf
 	nm $< | awk '$$3 ~ /^(rm_|NV_)/ { print $$3 " equ 0x" $$1 }' > $@
+
+# The programs of kernels/sm61/dense, with their system calls going to our kernel
+SM61 := ../kernels/sm61/dense
+SM61_NASM = nasm -Werror -f elf64 -P m3/bm_syscall.mac $(addprefix -I,$(SM61)/ $(SM61)/../ $(SM61)/tests/ ../kernels/sm70/dense/ ../kernels/sm86/dense/)
+SM61_PARTS := $(wildcard $(SM61)/*.inc $(SM61)/../*.inc $(SM61)/tests/*.inc ../kernels/sm70/dense/*.inc ../kernels/sm86/dense/*.inc) m3/bm_syscall.mac
+
+build/nv_prog:
+	mkdir -p $@
+
+build/nv_prog/list.inc: Makefile | build/nv_prog
+	echo '%define NV_PROGS $(shell echo $(NV_PROGS) | tr ' ' ,)' > $@
+
+build/nv_prog/head.o: $(DRV_DIR)/nv_prog.asm | build/nv_prog
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) -f elf64 $< -o $@
+
+build/nv_prog/nvrm.o: $(SM61)/nvrm.asm $(SM61_PARTS) | build/nv_prog
+	$(SM61_NASM) $< -o $@
+
+build/nv_prog/%.o: $(SM61)/tests/%.asm $(SM61_PARTS) | build/nv_prog
+	$(SM61_NASM) $< -o $@
+
+build/nv_prog/%.bin: build/nv_prog/%.o build/nv_prog/nvrm.o build/nv_prog/head.o $(DRV_DIR)/nv_prog.ld
+	ld -m elf_x86_64 -static -nostdlib --no-warn-rwx-segments -T $(DRV_DIR)/nv_prog.ld -o build/nv_prog/$*.elf build/nv_prog/head.o $< build/nv_prog/nvrm.o
+	objcopy -O binary build/nv_prog/$*.elf $@
 
 # Depends on the plain image, and so on everything that goes into it
 build/nv-fake.EFI: build/BOOTX64.EFI

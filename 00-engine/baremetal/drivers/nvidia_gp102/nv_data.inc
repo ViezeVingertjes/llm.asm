@@ -22,6 +22,7 @@ k_nv_private:   db `NVIDIA: rm_init_private_state=%u\n`,0
 k_nv_locks:     db `NVIDIA: rm_init_event_locks=%u\n`,0
 k_nv_starting:  db `NVIDIA: starting the card. If nothing follows within a minute, it hangs\n`,0
 k_nv_adapter:   db `NVIDIA: rm_init_adapter=%u\n`,0
+k_nv_passed:    db `NVIDIA: programs passed=%u of %u\n`,0
 k_nv_stopping:  db `NVIDIA: stopping the card. If nothing follows within a minute, it hangs\n`,0
 k_nv_closed:    db `NVIDIA: the card is shut down\n`,0
 
@@ -51,6 +52,32 @@ nv_imports:                             ; dd offsets of our functions
 %endmacro
 %include "drivers/nvidia_gp102/nv_imports.inc"
 nv_imports_end:
+
+; Requests to /dev/nvidiactl that the core takes as they are: number, op, bytes
+nv_requests:
+    dd IOCTL_NV_RM_FREE,NV_OP_FREE,16
+    dd IOCTL_NV_RM_CONTROL,NV_OP_CONTROL,NVOS54_SIZE
+    dd IOCTL_NV_RM_MAP_MEMORY,NV_OP_MAP,NVOS33_FD   ; without the file
+    dd IOCTL_NV_RM_MAP_MEMORY_DMA,NV_OP_MAP_DMA,NVOS46_SIZE
+nv_requests_end:
+
+; dd offset of a program, its bytes; and the programs. NV_PROGS comes from the Makefile.
+%include "build/nv_prog/list.inc"
+%macro nv_programs 1-*
+nv_progs:
+%rep %0
+    dd nv_%1-image,nv_%1_end-nv_%1
+%rotate 1
+%endrep
+nv_progs_end:
+%rep %0
+align 8,db 0
+nv_%1: incbin %strcat("build/nv_prog/",%str(%1),".bin")
+nv_%1_end:
+%rotate 1
+%endrep
+%endmacro
+    nv_programs NV_PROGS
 
 align 4096,db 0
 nv_core:

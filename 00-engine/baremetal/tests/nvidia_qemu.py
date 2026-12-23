@@ -35,13 +35,6 @@ if len(sys.argv) == 2:
 log, efi, fake_efi = sys.argv[1:]
 
 
-def command(guest, line, timeout=300):
-    start = len(guest.log)
-    guest.type(line + "\r")
-    guest.wait_for(PROMPT, timeout, start)
-    return guest.log[start:].decode(errors="replace").replace("\r", "")
-
-
 def ends(text, count):
     """What was printed before each clean end, and after the last."""
     *parts, rest = re.split(r"NVIDIA: altstack=\w+ init=\w+ blocks=0{16} pages=0{16}\n", text)
@@ -63,10 +56,13 @@ def run(scenario):
         try:
             guest.wait_for(PROMPT, 300)
             for wanted, unwanted in FLAWS if fake else [((), "")] * 2:
-                parts, rest = ends(command(guest, "nvidia"), 4 if fake else 2)
+                parts, rest = ends(guest.command("nvidia"), 4 if fake else 2)
                 if fake:
                     tested = parts.pop(0)
                     assert "functions tested, errors: 0\n" in tested, tested
+                    # Without a card the first program gets as far as asking for it
+                    for part in parts[:2]:
+                        assert "FAIL 1 card: ioctl RM_CONTROL command 0x205" in part, part
                     for line in ("in the list=1", "NVIDIA GeForce GTX 1080 Ti") + wanted:
                         assert re.search(line + r"\b", parts[2]), f"no {line}: {parts[2]}"
                     assert not re.search(unwanted, parts[2]), parts[2]
@@ -75,8 +71,8 @@ def run(scenario):
                 assert stubs(parts[0]) and stubs(parts[0]) == stubs(parts[1]), parts
             print(f"{scenario}: stubs reached: {' '.join(dict.fromkeys(s for p in parts for s in stubs(p)))}")
             before = guest.screen()
-            assert re.search(r"here=0{15}F other=0{15}F", command(guest, "threads"))
-            assert re.search(r"passed=0{15}F", command(guest, "memory"))
+            assert re.search(r"here=0{15}F other=0{15}F", guest.command("threads"))
+            assert re.search(r"passed=0{15}F", guest.command("memory"))
             assert guest.screen() != before, "the screen did not come back"
             assert b"exception" not in guest.log
             print(f"{scenario}: PASS", flush=True)

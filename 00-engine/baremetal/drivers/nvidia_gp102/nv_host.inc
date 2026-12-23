@@ -29,6 +29,7 @@ nv_enter:
 %include "drivers/nvidia_gp102/nv_format.inc"
 %include "drivers/nvidia_gp102/nv_os.inc"
 %include "drivers/nvidia_gp102/nv_gpu.inc"
+%include "drivers/nvidia_gp102/nv_prog.inc"
 
 %ifdef NV_FAKE_GPU
 %include "tests/nv_fake_gpu.inc"
@@ -323,6 +324,10 @@ nv_session:
     mov rsi,rbx
     call nv_gpu_run
 .no_card:
+%ifdef NV_FAKE_GPU
+    mov rdi,rbx                         ; the first program: it finds no card
+    call nv_progs_run
+%endif
     mov rdi,rbx
     lea rsi,[nv_ctl]
     nv_call rm_destroy_event_locks

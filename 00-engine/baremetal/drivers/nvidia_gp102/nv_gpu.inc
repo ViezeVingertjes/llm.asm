@@ -1,9 +1,9 @@
 ; ============================================================================
 ; nv_gpu.inc - Start the GTX 1080 Ti with NVIDIA's core
 ;
-; Not tested with the card yet. The order is that of the FreeBSD adapter:
-; nvidia_pci_attach, nvidia_open_dev and back. But after rm_init_adapter failed there
-; is nothing to shut down: rm_disable_adapter would crash, and Linux does not call it.
+; The order is that of the FreeBSD adapter: nvidia_pci_attach, nvidia_open_dev and
+; back. But after rm_init_adapter failed there is nothing to shut down:
+; rm_disable_adapter would crash, and Linux does not call it.
 ; ============================================================================
 ; nv_state_t of nv.h
 NV_OS_STATE     equ 8                   ; dq
@@ -14,6 +14,7 @@ NV_BUS          equ 24                  ; db
 NV_SLOT         equ 25                  ; db
 NV_VENDOR       equ 28                  ; dw, and the device ID
 NV_SUBSYSTEM    equ 32                  ; dw ID, vendor
+NV_GPU_ID       equ 36                  ; dd, set by the core
 NV_HANDLE       equ 72                  ; dq
 NV_BARS         equ 144                 ; 3: dq address, size, dd offset
 NV_BAR_SIZE     equ 40
@@ -186,6 +187,11 @@ nv_gpu_run:
     nv_step k_nv_adapter
     jz .timer
     or dword [rbx+NV_FLAGS],NV_OPEN
+    mov rdi,r13
+    call nv_progs_run
+    mov edx,eax
+    mov ecx,(nv_progs_end-nv_progs)/8
+    nv_say k_nv_passed
 
     nv_say k_nv_stopping
     card_call rm_disable_adapter

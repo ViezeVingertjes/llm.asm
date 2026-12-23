@@ -29,4 +29,11 @@ nv_flushing:    resb 1
 nv_screen_off:  resb 1                  ; the core has the screen
 nv_screen_drew: resb 1                  ; draw_enabled before
 nv_screen_lost: resb 1                  ; the core cannot give it back, so we do
+reserve_align 8
+nv_prog_stack:  resq 1                  ; for the core
+nv_prog_sp:     resq 1                  ; ours, while a program runs
+nv_prog_top:    resq 1                  ; end of what the program has mapped
+nv_prog_linear: resq 1                  ; address from the last RM_MAP_MEMORY
+nv_ops:         resb NV_OPS_SIZE
+nv_prog_root:   resd 1                  ; its client, or 0
 nv_session_state_end:

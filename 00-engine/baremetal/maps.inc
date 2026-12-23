@@ -301,21 +301,10 @@ pages_map:
     shr rax,47
     jnz .refuse
     call tables_acquire
-    mov rax,r13                         ; at most
-    shr rax,9
-    add rax,4
-    call tables_short
+    mov rdi,r12
+    mov rdx,r13
+    call range_open
     jc .locked
-    mov r8,r13
-    mov rdi,r12
-.check:
-    call translate_cpu
-    test edx,edx
-    jnz .locked
-    add rdi,4096
-    dec r8
-    jnz .check
-    mov rdi,r12
     or rbx,r14
     or rbx,3
     mov r11d,12                         ; small pages, so that pages_unmap never has
@@ -339,6 +328,93 @@ pages_map:
 .refuse:
     xor eax,eax
     jmp .ret
+
+; Needs the lock. rdi = address, rdx = pages -> CF = 1 if something is mapped there, or
+; there are not enough page tables for them. Preserves rdi.
+range_open:
+    mov r8,rdx
+    mov rax,rdx                         ; at most
+    shr rax,9
+    add rax,4
+    call tables_short
+    jc .ret
+    push rdi
+.check:
+    call translate_cpu
+    cmp edx,1
+    cmc
+    jc .taken
+    add rdi,4096
+    dec r8
+    jnz .check
+    clc
+.taken:
+    pop rdi
+.ret:
+    ret
+
+; rdi = address in the lower half, rsi = address of mapped pages, rdx = their number:
+; map them at rdi too, with the type they have now -> rax = rdi, or 0: not possible, or
+; something is there already
+pages_also:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx,rdi
+    mov r12,rsi
+    mov r13,rdx
+    xor r14d,r14d
+    call tables_acquire
+    call range_open
+    jc .release
+    mov r14,rbx
+.map:
+    mov rdi,r12
+    call translate_cpu
+    mov r8,rax
+    call leaf_type
+    or r8,rax
+    or r8,3
+    mov rdi,rbx
+    mov r11d,12
+    call pte_slot
+    mov [rax],r8
+    add rbx,4096
+    add r12,4096
+    dec r13
+    jnz .map
+.release:
+    call tables_release
+    mov rax,r14
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; rdi = start, rsi = end: undo all of pages_also there
+also_unmap:
+    push rbx
+    mov rbx,rsi
+    call tables_acquire
+.next:
+    cmp rdi,rbx
+    jae .done
+    call translate_cpu
+    test edx,edx
+    jz .skip
+    mov r11d,12
+    call pte_slot
+    mov qword [rax],0
+.skip:
+    add rdi,4096
+    jmp .next
+.done:
+    call tlb_flush
+    call tables_release
+    pop rbx
+    ret
 
 ; rdi = address from pages_map, rdx = its pages. Anything else stops the CPU.
 pages_unmap:
