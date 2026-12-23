@@ -154,6 +154,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | `nvidia-ga10x` | **RTX 3090 / 3090 Ti / 3080 Ti / 3080 / 3070 Ti / 3070 / 3060 Ti / 3060 / A40 / A4000–A6000** | `sm86` | Verified (RTX 3090) | Verified (RTX 3090) | **Production** |
 | `nvidia-ad10x` | **RTX 4090 / 4080 / 4070 / L40S** | `sm89` | Verified (RTX 4090) | SM86 pack (binary-compatible) | **Bare-metal verified on RTX 4090; other SKUs help wanted** |
 | `nvidia-gk210` | **Tesla K80** | `sm37` | — | — (kernel pack and host programs build; no driver path yet) | **In progress** ([`kernels/sm37/`](kernels/sm37/README.md)) |
+| `nvidia-gp102` | **GTX 1080 Ti** | `sm61` | Not yet run on the card: hosts NVIDIA's driver core, no compute | — | **In progress** ([`PORTING_GPU.md`](PORTING_GPU.md)); needs your own `nv-kernel.o`, do not pass the image on |
 | `nvidia-gb20x` | **RTX 5090 / 5090 Laptop / 5080** | `sm120` | Verified (RTX 5090: Qwen3.5-35B-A3B serving, [M5](PORTING_SM120.md)) | Verified (RTX 5090: `asm-llm-gpu`, `qwen35`; RTX 5090 Laptop: `qwen35` with Qwen3.5 and Qwen4) | **Verified on RTX 5090 and 5090 Laptop** ([`PORTING_SM120.md`](PORTING_SM120.md)); bare-metal on the Laptop GPU and the RTX 5080 untested |
 | `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `rdna3` | — | Verified (RX 7900 XTX: dense Qwen3 and Qwen4-35B-A3B, [`kernels/gfx1100/`](kernels/gfx1100/README.md)) | **Bare-metal Help Wanted** |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |

@@ -34,6 +34,10 @@ The guest software-walks the final byte of a synthetic 32 GiB aperture starting 
 
 The frame allocator traverses only type 7 (EfiConventionalMemory) descriptors. The image, page-table arena, memory map, ACPI, runtime services and payload pages retain their firmware allocation types. The firmware rehearsal stores a DMA-address list, constructs Radix3 and walks every frame against the preloaded signed image. It retains its frames for repeat selftests. The finite table arena is 16 MiB. The runtime uses a polled execution loop on the BSP.
 
+## Hosting NVIDIA's driver core
+
+`TARGET=nvidia-gp102` carries `nv-kernel.o` of driver 580.196.11, linked to a fixed address in the last 2 GiB and included in the image. `drivers/nvidia_gp102/` gives it the functions of an operating system that it imports: memory, locks, time, work items, PCI, messages. What it does not need here is a stub that answers a fixed value and prints its name once per run. The core keeps the System V ABI and gets a stack of its own for each concurrent call, as on FreeBSD. Its interrupts, timer and work items each run in a cooperative thread, all on the boot CPU. Before each run `.data` is restored and `.bss` cleared, and page 0 is not mapped. While the core owns the display, messages are kept and shown once the screen is back; a crash in that time is drawn all the same, with the newest of them below it. This has been tested in QEMU only; it has not run on the card. An image with the core in it must not be passed on.
+
 ## GPU data interfaces
 
 The modules below live in `drivers/nvidia_ga10x/`. All addresses passed to these modules are caller-owned values. CPU pointers access ordinary writable memory. DMA addresses, FB offsets and GPU VAs are explicit integer arguments. A pointer-returning decoder returns zero on a rejected span. Fixed-size builders require destination storage of the documented size. Checked parsers return a nonzero success flag. Treat outputs as valid only on success.

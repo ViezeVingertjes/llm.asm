@@ -87,7 +87,15 @@ k_idle_ticks: db ` ticks=`,0
 k_idle_stray: db ` stray=`,0
 k_idle_x2: db ` x2apic=`,0
 prompt: db `m0> `,0
-help_msg: db `help memmap memory maps irqs pci acpi pat payload selftest gpu net idle cpus threads reboot shutdown\r\n`,0
+help_msg: db `help memmap memory maps irqs pci acpi pat payload selftest gpu net idle cpus threads reboot shutdown`
+%ifdef GPU_COMMAND
+%defstr GPU_COMMAND_NAME GPU_COMMAND
+    db ' ',GPU_COMMAND_NAME
+%endif
+    db `\r\n`,0
+%ifdef GPU_COMMAND
+c_gpu_command: db GPU_COMMAND_NAME,0
+%endif
 unknown: db `Unknown command\r\n`,0
 k_s5: db `ACPI S5 shutdown\r\n`,0
 no_s5: db `ACPI S5 unavailable\r\n`,0
@@ -292,6 +300,9 @@ k_m2_exp:   db ` exp=`,0
 %ifdef GPU_TARGET_POLARIS
 %include "drivers/amd_polaris10/pci_ids.inc"
 %include "drivers/amd_polaris10/polaris_data.inc"
+%elifdef GPU_TARGET_GP102
+%include "drivers/nvidia_gp102/pci_ids.inc"
+%include "drivers/nvidia_gp102/nv_data.inc"
 %elifdef GPU_TARGET_AD10X
 %include "drivers/nvidia_ad10x/pci_ids.inc"
 %else

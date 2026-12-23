@@ -108,6 +108,8 @@ have_s5: resb 1
 reset_val: resb 1                       ; the FADT's reset register: write this
 reset_port: resw 1                      ; to this I/O port, 0: none
 draw_enabled: resb 1
+screen_lent: resq 1                     ; 0, or a driver has the display and keeps what is
+                                        ; printed: its function that shows the newest of it
 crash_drawn: resb 1                     ; exception has used the screen
 fb_stream: resb 1                       ; the CPU has MOVNTDQA
 fw_frame_count: resq 1
@@ -399,6 +401,9 @@ q35_menu_key:   resq 1
 reserve_align 4096
 q35_sb_buf:     resb 4096
 %include "net/net_state.inc"
+%ifdef GPU_TARGET_GP102
+%include "drivers/nvidia_gp102/nv_state.inc"
+%endif
 ; --- Real-Hardware Boot & USB xHCI Keyboard State ---
 serial_present:     resb 1
 efi_conout_en:      resb 1

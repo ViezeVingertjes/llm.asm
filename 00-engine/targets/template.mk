@@ -6,4 +6,5 @@ GPU_VENDOR        := custom
 GPU_ISA           := sm86
 GPU_DRIVER        := template
 GSP_FIRMWARE      ?=
+# -DNO_PAYLOADS: the image loads no files. -DGPU_COMMAND=name: a shell command of the driver
 BAREMETAL_DEFINES := -DQWEN35_ENGINE

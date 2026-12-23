@@ -16,6 +16,13 @@
 %define GPU_SM       'SM89'
 %define GPU_COMPUTE  '0xC9C0'
 %define GPU_PCI_ID   '10de:2684'
+%elifdef GPU_TARGET_GP102
+%define GPU_CARD     'GTX 1080 Ti'
+%define GPU_CHIP     'GP102'
+%define GPU_ARCH     'Pascal'
+%define GPU_SM       'SM61'
+%define GPU_COMPUTE  '0xC1C0'
+%define GPU_PCI_ID   '10de:1b06'
 %else
 %define GPU_CARD     'RTX 3090'
 %define GPU_CHIP     'GA102'

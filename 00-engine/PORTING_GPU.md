@@ -79,6 +79,9 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 
 ### NVIDIA Pascal (`SM61` — GTX 1080 Ti)
 - **In progress (Linux driver part and test programs in [`kernels/sm61/dense/`](kernels/sm61/dense/README.md); nothing has run on a card, no inference engine yet):** no GSP, proprietary driver R580, no `nvidia-uvm` needed, no usermode doorbell (`GP_PUT` in USERD starts the work), compute class `0xC1C0`, copy class `0xC1B5`, QMD v02_01, and no Tensor Cores.
+- **Bare metal, not yet run on the card:** `make -C baremetal TARGET=nvidia-gp102 NV_KERNEL=/path/to/nv-kernel.o` builds `BOOTX64.EFI` with [`baremetal/drivers/nvidia_gp102/`](baremetal/drivers/nvidia_gp102/). Pascal has no GSP, so the kernel hosts NVIDIA's own driver core: `nv-kernel.o` from your own download of the FreeBSD driver 580.196.11 (`src/nvidia/`). The shell command `nvidia` starts the core and the card, and ends both again. There is no compute yet.
+- **Do not pass the image on:** it contains NVIDIA's code. Nothing of NVIDIA is in this repository, and without `NV_KERNEL` the build stops.
+- **Test:** `make -C baremetal TARGET=nvidia-gp102 NV_KERNEL=... nvidia-test` runs the core in QEMU, without a card and with one that only has its IDs. Everything after the reading of the VBIOS needs the real card.
 
 ### NVIDIA Blackwell (`SM120` — RTX 5090 / 5080)
 - **Boot & GSP:** Uses **GSP-FMC** (direct RISC-V boot on GSP without SEC2 `BooterLoad`), compute class `0xCEC0` (`BLACKWELL_COMPUTE_B`; `0xCD97` is the 3D class), copy class `0xCAB5`, and QMD v05_00.

@@ -1122,8 +1122,8 @@ report_gop:
     field k_owner,[gop_owner]
     jmp nl
 report_payload:
-%ifdef GPU_TARGET_POLARIS
-    ret                         ; microcode is linked in; no ESP payloads
+%ifdef NO_PAYLOADS
+    ret
 %endif
     lea r12,[payloads]
     mov r13d,2
@@ -1286,7 +1286,7 @@ guest_test:
     mov esi,1
     call pages_free
     int3
-%ifndef GPU_TARGET_POLARIS
+%ifndef NO_PAYLOADS
     call firmware_radix_test
     test eax,eax
     jz .bad
@@ -1382,6 +1382,9 @@ shell:
     command c_pat,report_pat
     command c_selftest,guest_test
     command c_gpu,gpu_probe
+%ifdef GPU_COMMAND
+    command c_gpu_command,gpu_command
+%endif
     command c_net,net_print_status
     command c_idle,idle_status
     command c_cpus,smp_status

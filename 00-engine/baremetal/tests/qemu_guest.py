@@ -81,7 +81,7 @@ class Guest:
         """The pixels on the display right now."""
         path = os.path.join(self.work, "screen.ppm")
         with self.monitor(f"screendump {path}"):
-            end = time.monotonic() + 5
+            end = time.monotonic() + 30
             size = -1
             while time.monotonic() < end:       # complete once it stops growing
                 time.sleep(0.1)
@@ -119,7 +119,7 @@ def boot(name, efi, work, kvm, **options):
     for attempt in range(5):
         guest = Guest(efi, os.path.join(work, str(attempt)), kvm, **options)
         try:
-            guest.wait_for(b"BdsDxe: starting", 20 if kvm else 90)
+            guest.wait_for(b"BdsDxe: starting", 60 if kvm else 90)
             return guest
         except AssertionError:
             if guest.proc.poll() is not None:

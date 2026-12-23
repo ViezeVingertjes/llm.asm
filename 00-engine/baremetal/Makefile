@@ -7,7 +7,7 @@ include ../targets/$(TARGET).mk
 # Ada (AD10x) shares the Ampere driver sources; only its PCI table lives in drivers/nvidia_ad10x.
 GPU_DRIVER_SRC ?= $(GPU_DRIVER)
 GSP_CHIP ?= GA102
-TARGET_DEFINES := $(filter -DGPU_TARGET_%,$(BAREMETAL_DEFINES))
+TARGET_DEFINES := $(filter-out -DQWEN35_ENGINE,$(BAREMETAL_DEFINES))
 DRV_DIR := drivers/$(GPU_DRIVER_SRC)
 # SASS kernel pack directory; Ada (sm89) runs the binary-compatible sm86 pack.
 KERNEL_DIR := $(or $(GPU_KERNEL_DIR),$(GPU_ISA))
@@ -29,6 +29,8 @@ ifeq ($(GPU_DRIVER),amd_polaris10)
 # AMD Polaris: one EFI image with the RLC/MEC/SDMA/SMC microcode linked in, no ESP payloads.
 AMD_FW_DIR ?= /lib/firmware/amdgpu
 POLARIS_FW := $(addprefix build/polaris10_,$(addsuffix .bin,rlc mec ce pfp me sdma sdma1 smc smc_sk k_smc k2_smc))
+
+EFI_PARTS := $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin
 
 all: build/BOOTX64.EFI
 
@@ -59,10 +61,37 @@ loader-test: build/BOOTX64.EFI build/cpu-fault1.EFI build/cpu-fault2.EFI
 # Depends on the plain image, and so on everything that goes into it
 build/cpu-fault%.EFI: build/BOOTX64.EFI
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DCPU_FAULT_TEST=$* -f bin loader.asm -o $@
+else ifeq ($(GPU_DRIVER),nvidia_gp102)
+# NVIDIA Pascal: one EFI image with NVIDIA's driver core linked in, from NV_KERNEL.
+EFI_PARTS := build/nv_core.bin build/nv_core.inc
 
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(POLARIS_FW) build/gfx803_kernels.bin build/gfx803_kernels.inc build/gfx803_tests.bin build/nasm.flags
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+all: build/BOOTX64.EFI
+
+build/nv_near.o: $(DRV_DIR)/nv_near.asm $(DRV_DIR)/nv_imports.inc | build
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) -f elf64 $< -o $@
+
+build/nv_core.elf: $(DRV_DIR)/nv_core.ld build/nv_near.o $(wildcard $(NV_KERNEL))
+	@grep -qs 580.196.11 "$(NV_KERNEL)" || { echo "set NV_KERNEL to the path of nv-kernel.o from NVIDIA-FreeBSD-x86_64-580.196.11"; exit 1; }
+	ld -m elf_x86_64 -static -nostdlib --no-warn-rwx-segments -T $< -o $@ build/nv_near.o "$(NV_KERNEL)"
+
+build/nv_core.bin: build/nv_core.elf
+	objcopy -O binary $< $@
+
+build/nv_core.inc: build/nv_core.elf
+	nm $< | awk '$$3 ~ /^(rm_|NV_)/ { print $$3 " equ 0x" $$1 }' > $@
+
+# Depends on the plain image, and so on everything that goes into it
+build/nv-fake.EFI: build/BOOTX64.EFI
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DNV_FAKE_GPU -f bin loader.asm -o $@
+
+.PHONY: nvidia-test
+# Tests our functions for NVIDIA's core, and starts and ends it, in QEMU without a card.
+# Skipped without NV_KERNEL.
+nvidia-test: $(if $(NV_KERNEL),build/BOOTX64.EFI build/nv-fake.EFI)
+	python3 tests/nvidia_qemu.py build/nvidia.log $^
 else
+EFI_PARTS := build/manifest.inc build/ga102_blobs.inc
+
 all: build/BOOTX64.EFI build/libgpu.so
 endif
 
@@ -90,10 +119,8 @@ build/nasm.flags: build/nasm.flags.force | build
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
 EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
 
-ifneq ($(GPU_DRIVER),amd_polaris10)
-build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc build/nasm.flags
+build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(EFI_PARTS) build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
-endif
 
 qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
 		../../shared/tokenizer.asm ../../shared/constants.inc \

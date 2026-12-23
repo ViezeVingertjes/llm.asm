@@ -108,11 +108,12 @@ exception:
     add rsp,16
     iretq
 .fatal:
-    ; Now on the screen, at its top, if that was in use. Only once: drawing may be
-    ; what crashed.
+    ; Now on the screen, at its top, if that was in use or is lent out. Only once:
+    ; drawing may be what crashed.
     call on_started_cpu
     jc halt
-    test bl,bl
+    movzx eax,bl
+    or rax,[screen_lent]
     jz halt
     cmp byte [crash_drawn],0
     jne halt
@@ -127,7 +128,12 @@ exception:
     mov dword [cursor_x],16
     mov dword [cursor_y],8
     mov rdi,[fb]
-    imul ecx,[stride],8+4*18            ; four lines
+    mov ecx,8+4*18                      ; four lines
+    cmp qword [screen_lent],0
+    je .clear
+    mov ecx,[height]
+.clear:
+    imul ecx,[stride]
     mov eax,[background]
     rep stosd
     mov byte [draw_enabled],1
@@ -141,6 +147,10 @@ exception:
     mov rax,cr2
     call hex
     call nl
+    cmp qword [screen_lent],0
+    je .drawn
+    call [screen_lent]
+.drawn:
     mov byte [draw_enabled],0
     mov [serial_present],bh
     jmp halt

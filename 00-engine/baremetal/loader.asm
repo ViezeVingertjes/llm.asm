@@ -119,9 +119,7 @@ entry:
     checked
 %ifdef QWEN35_ENGINE
     call load_qwen35_payloads
-%elifdef GPU_TARGET_POLARIS
-    ; Polaris M2 needs no ESP payloads: RLC/MEC microcode is linked into the image.
-%else
+%elifndef NO_PAYLOADS
     call find_payload_volume
     lea r12,[manifest]
     lea r13,[payloads]
@@ -647,6 +645,8 @@ check_model:
 %include "drivers/nvidia_ga10x/gmmu_v2.asm"
 %ifdef GPU_TARGET_POLARIS
 %include "drivers/amd_polaris10/polaris_m2.inc"
+%elifdef GPU_TARGET_GP102
+%include "drivers/nvidia_gp102/nv_host.inc"
 %else
 %include "drivers/nvidia_ga10x/ga10x_probe.inc"
 %include "drivers/nvidia_ga10x/ga10x_m1.inc"
@@ -677,13 +677,13 @@ data_page:
     dq PREFERRED_BASE+entry
 align 8,db 0
 manifest:
-%ifndef GPU_TARGET_POLARIS
+%ifndef NO_PAYLOADS
 %ifndef GPU_SIM
 %include "build/manifest.inc"
 %endif
 %endif
 %include "data.inc"
-%ifndef GPU_TARGET_POLARIS
+%ifndef NO_PAYLOADS
 %ifndef GPU_SIM
 %include "build/ga102_blobs.inc"
 %endif
