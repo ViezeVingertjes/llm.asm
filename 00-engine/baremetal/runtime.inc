@@ -14,11 +14,13 @@ install_descriptors:
     add rdi,16
     add rsi,16
     loop .gate
+    mov byte [idt+2*16+4],2             ; an NMI may come during another exception
     lea rdi,[gdt]
     lea rsi,[tss]
     lea rdx,[exception_top]
 ; Load one CPU's descriptors: rdi = its GDT, rsi = its zeroed TSS, rdx = its
-; exception stack top. The IDT is shared.
+; exception stack top, with the stack for NMIs below. The IDT is shared.
+NMI_STACK_OFF   equ 0x1000
 load_descriptors:
     push rdi
     push word 39
@@ -43,6 +45,8 @@ load_descriptors:
     shr rax,16
     mov [rdi+32],eax
     mov [rsi+36],rdx
+    sub rdx,NMI_STACK_OFF
+    mov [rsi+44],rdx
     mov word [rsi+102],104
     mov eax,24
     ltr ax
@@ -60,7 +64,9 @@ vectors:
     push byte 0
 %endif
     push strict dword V
-%if V<32
+%if V==2
+    jmp near nmi
+%elif V<32
     jmp near exception
 %else
     jmp near interrupt
@@ -222,16 +228,11 @@ pte_slot:
     mov r10,rdx
     call pt_alloc
     mov rdi,rax
-    mov rax,r10
-    and rax,-0x200000
-    and r10d,0x101b
-    bt r10d,12
-    setc cl
-    movzx ecx,cl
-    shl ecx,7
-    and r10d,0x1b
-    or r10d,ecx
+    mov rdx,r10
+    call leaf_type
+    and r10,-0x200000
     or rax,r10
+    or al,3
     mov ecx,512
 .split:
     stosq
@@ -258,6 +259,8 @@ pte_slot:
 .done:
     ret
 ; RDI VA, RSI PA, R8 page count, R9 cache flags. Both addresses page aligned.
+; Once other CPUs run: only with the lock of maps.inc, and tlb_flush if something
+; was mapped there.
 map_pages:
     test r8,r8
     jz .done
@@ -279,7 +282,6 @@ map_pages:
     add rax,rsi
     jc fail
 .next:
-    mov r11d,12
     cmp r8,512
     jb .small
     mov rax,rdi
@@ -288,7 +290,11 @@ map_pages:
     jnz .small
     mov r11d,21
     call pte_slot
-    mov rdx,r9
+    mov edx,[rax]
+    and edx,0x81
+    cmp edx,1
+    mov edx,r9d
+    je .small                           ; already in small pages: keep the table
     and edx,0x18
     test r9b,WC_BITS
     jz .large
@@ -303,6 +309,7 @@ map_pages:
     jnz .next
     ret
 .small:
+    mov r11d,12
     call pte_slot
     mov rdx,rsi
     or rdx,r9
@@ -545,4 +552,17 @@ translate_cpu:
     ret
 .missing:
     xor edx,edx
+    ret
+
+; rdx, cl = as translate_cpu leaves them -> eax = 0, UC_BITS or WC_BITS
+leaf_type:
+    mov eax,edx
+    and eax,UC_BITS|WC_BITS
+    cmp cl,12
+    je .ret
+    and eax,UC_BITS                     ; bit 7 says it is a large page
+    bt edx,12
+    jnc .ret
+    or eax,WC_BITS
+.ret:
     ret

@@ -19,6 +19,7 @@ ICR_PENDING     equ 1<<12
 ICR_INIT        equ 0x4500
 ICR_STARTUP     equ 0x4600
 ICR_FIXED       equ 0x4000
+ICR_NMI         equ 0x4400
 MSR_EFER        equ 0xc0000080
 MSR_X2APIC_ID   equ 0x802
 MSR_X2APIC_ICR  equ 0x830
@@ -35,6 +36,7 @@ CPU_ID          equ 192                 ; dd APIC ID
 CPU_STATE       equ 196                 ; dd CPU_*
 CPU_JOB         equ 200                 ; dq function
 CPU_ARG         equ 208                 ; dq argument, then result
+CPU_FLUSH       equ 216                 ; dd 1 until it has flushed its TLB
 CPU_OFFLINE     equ 0
 CPU_STARTING    equ 1
 CPU_READY       equ 2
@@ -129,6 +131,7 @@ cpu_dead:
     jnc .ret
     add rax,[cpu_areas]
     call memory_cpu_dead
+    call maps_cpu_dead
     mov dword [rax+CPU_STATE],CPU_DEAD
     jmp threads_cpu_dead
 .ret:
@@ -217,6 +220,7 @@ smp_prepare:
     add r8,[cpu_areas]
     mov [r8+CPU_ID],eax
     mov dword [r8+CPU_STATE],CPU_OFFLINE
+    mov dword [r8+CPU_FLUSH],0
     inc dword [cpu_count]
 .advance:
     add rbx,rdx
@@ -500,6 +504,9 @@ ap_start:
     call setup_cpu
     call lapic_enable
     mov dword [r12+CPU_STATE],CPU_READY
+    mfence
+    mov rax,cr3                         ; tlb_flush has passed this CPU by until now
+    mov cr3,rax
 .idle:
     cmp dword [r12+CPU_STATE],CPU_BUSY
     je .job

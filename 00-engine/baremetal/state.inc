@@ -49,6 +49,11 @@ madt: resq 1
 ap_boot_page: resq 1
 cpu_areas: resq 1
 boot_cpu_id: resd 1
+boot_flush: resd 1                      ; CPU_FLUSH of the boot CPU
+watch_seen: resd 1                      ; see maps_watch
+watch_at: resq 1
+views_table: resq 1                     ; page table entries of the window
+tables_lock: resb 16                    ; LOCK_SIZE
 threads_cpu: resd 1                     ; APIC ID of the CPU that runs threads, or -1
 threads_rsp: resq 1                     ; its stack outside of them
 threads_ready: resq 2

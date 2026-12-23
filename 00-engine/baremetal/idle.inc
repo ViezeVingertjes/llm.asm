@@ -258,6 +258,7 @@ cpu_idle_ms:
 ; STI takes effect after HLT has started, so none is missed.
 cpu_halt:
     sti
+.hlt:                                   ; see nmi in maps.inc
     hlt
     cli
     ret

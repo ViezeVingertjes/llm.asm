@@ -3,10 +3,11 @@
 usage: loader_qemu.py EFI LOG [--scenario NAME] [--max-idle PERCENT] [--fault-efi EFI EFI] [--tcg]
 
 Scenarios (default: all that this host can run):
-  plain   four CPUs: each must run a job, then sleep; no NIC
+  plain   four CPUs, 6 GiB: each CPU must run a job, then sleep; no NIC
+  tcg     the same without KVM, where a CPU surely keeps a mapping until told not to
   fault1  EFI built with -DCPU_FAULT_TEST=1: the job crashes on one CPU, a thread
-          overruns its stack on the next, and four more misuse the page allocator;
-          the rest must carry on (needs --fault-efi)
+          overruns its stack on the next, four more misuse the page allocator, and one
+          reads past a view of pages; the rest must carry on (needs --fault-efi)
   fault2  the same with -DCPU_FAULT_TEST=2: instead of the overrun, a CPU crashes
           with the scheduler's lock while the boot CPU runs a thread
   net     one CPU, e1000: the cable is plugged in after the prompt appears, and
@@ -33,7 +34,7 @@ import time
 from qemu_guest import boot, kvm_usable
 
 PROMPT = b"m0> "
-SCENARIOS = ("plain", "fault1", "fault2", "net", "lan", "x2apic", "c1e")
+SCENARIOS = ("plain", "tcg", "fault1", "fault2", "net", "lan", "x2apic", "c1e")
 FAULTS = {"fault1": "E", "fault2": "6"}     # and the exception that ends the threads
 ap = argparse.ArgumentParser()
 ap.add_argument("efi")
@@ -81,7 +82,9 @@ def fields(text):
 def run(scenario):
     with tempfile.TemporaryDirectory(prefix="loader-qemu-", dir=os.environ.get("TMPDIR")) as work:
         fault = scenario in FAULTS
-        options = {"cpus": 7 if fault else 4 if scenario in ("plain", "x2apic") else 1, "devices": ["-net", "none"]}
+        options = {"cpus": 9 if fault else 4 if scenario in ("plain", "tcg", "x2apic") else 1, "devices": ["-net", "none"]}
+        if scenario == "plain":
+            options["memory"] = "6G"            # some of it above 4 GiB
         if scenario == "net":
             options.update(http=True, devices=[])
         if scenario == "lan":
@@ -93,7 +96,7 @@ def run(scenario):
             options["devices"] += ["-device", "intel-iommu,intremap=on,eim=on"]
         if scenario == "c1e":
             options["cpu"] = "phenom,vendor=AuthenticAMD"
-        guest = boot(scenario, dict(zip(FAULTS, a.fault_efi))[scenario] if fault else a.efi, work, kvm, **options)
+        guest = boot(scenario, dict(zip(FAULTS, a.fault_efi))[scenario] if fault else a.efi, work, kvm and scenario != "tcg", **options)
         try:
             if scenario == "net":
                 guest.monitor("set_link n0 off").close()
@@ -158,6 +161,10 @@ def run(scenario):
                 memory, _ = command(guest, "memory", 30)
                 free, heap, passed = fields(memory)
                 assert free > 10000 and 0 < heap < 200 and passed == 15, memory
+            maps, _ = command(guest, "maps", 30)
+            want = [15, 15 if guest.cpus > 1 else 0]
+            assert fields(maps)[-2:] == want, f"want all four parts (F) passed: {maps}"
+            assert ("vector=000000000000000E" in maps) == fault, maps
             before = guest.screen()
             command(guest, "help")
             assert guest.screen() != before, "the display no longer shows shell output"
@@ -197,6 +204,9 @@ failed = False
 for name in [a.scenario] if a.scenario else SCENARIOS:
     if name in FAULTS and not a.fault_efi:
         print(f"{name}: SKIP (needs --fault-efi)")
+        continue
+    if name == "tcg" and not kvm and not a.scenario:
+        print("tcg: SKIP (same as plain)")
         continue
     if name == "x2apic" and not kvm:
         print("x2apic: SKIP (needs KVM)")

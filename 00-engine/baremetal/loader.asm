@@ -349,6 +349,7 @@ entry:
     call setup_cpu
     call build_tables
     call threads_init
+    call views_init
     call install_pat
     say survived
     field k_retry,[retry_seen]
@@ -620,6 +621,7 @@ check_model:
 %include "smp.inc"
 %include "threads.inc"
 %include "memory.inc"
+%include "maps.inc"
 %include "console.inc"
 %include "mouse.inc"
 %include "drivers/usb_xhci/xhci_kbd.inc"
