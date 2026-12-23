@@ -18,6 +18,7 @@
 
 %define MAX_WORKERS     62
 %define UNIT_ROWS       64              ; rows per piece of work
+%define OWN_HIDDEN      UNIT_ROWS*8     ; in the frame of do_job: its copy of h, then of the sums
 %define UPLOADS         4               ; experts on their way at the same time
 %define UP_FREE         0
 %define UP_READ         1               ; the uploader copies it from the file
@@ -79,8 +80,8 @@ pair_next:      resd CHUNK * 8          ; -1 ends the list
 group_of:       resd 256                ; 1 + group of an expert, 0 = none
 alignb 64
 x_sums:         resd CHUNK * 4096 / 32
-hidden:         resd CHUNK * 8 * 2048
-hidden_sums:    resd CHUNK * 8 * 2048 / 16
+hidden:         resd CHUNK * 8 * MAX_HIDDEN
+hidden_sums:    resd CHUNK * 8 * MAX_HIDDEN / 16
 
 struc upload
     .state:     resd 1
@@ -419,6 +420,9 @@ uploader:
 
 ; Phase 1, per expert and 64 rows: h = silu(gate . x) * (up . x) * share, for every token that
 ; picked it. Phase 2, per 64 rows of the result: the sum of down . h.
+; Every worker reads all of h then, so it takes a copy first. Without one, Haswell kept losing
+; the shared lines while it read them (machine_clears.memory_ordering): up to 1 ms per token,
+; depending on where h happens to lie.
 do_job:
     push rbx
     push rbp
@@ -427,7 +431,7 @@ do_job:
     push r14
     push r15
     mov rbp,rsp
-    sub rsp,UNIT_ROWS*8 + 64
+    sub rsp,OWN_HIDDEN + MAX_HIDDEN*4 + MAX_HIDDEN/16*4 + 64
     and rsp,-64
 .unit_1:
     mov eax,1
@@ -554,10 +558,19 @@ do_job:
     shl rax,2
     lea rsi,[hidden]
     add rsi,rax
+    lea rdi,[rsp+OWN_HIDDEN]
+    mov ecx,[ffwidth]
+    rep movsd
+    mov rdx,rdi
     mov ecx,[job_sums_shift]
     shr rax,cl
-    lea rdx,[hidden_sums]
-    add rdx,rax
+    lea rsi,[hidden_sums]
+    add rsi,rax
+    mov eax,[ffwidth]
+    shr eax,cl
+    mov ecx,eax
+    rep movsd
+    lea rsi,[rsp+OWN_HIDDEN]
     mov rdi,r13
     mov ecx,UNIT_ROWS
     mov r8,rsp

@@ -209,7 +209,7 @@ def all_cases(p):
     t_argmax(p, 1000, 3, 999)
     tp.t_router_topk(p)
     for kind in ("q4k", "q6k"):
-        for m, k, nb, flags in ((13, 512, 2, 1), (32, 2048, 1, 0), (37, 2048, 1, 0), (19, 2304, 1, 1), (5, 256, 1, 2), (32, 4096, 2, 3)):
+        for m, k, nb, flags in ((13, 512, 2, 1), (32, 512, 2, 3), (32, 2048, 1, 0), (37, 2048, 1, 0), (19, 2304, 1, 1), (5, 256, 1, 2), (32, 4096, 2, 3)):
             tp.t_gemv(p, kind, m, k, nb, flags)
         for m, k, nb, flags in ((13, 512, 6, 1), (9, 3584, 3, 0), (40, 2048, 5, 3)):
             tp.t_gemv(p, kind, m, k, nb, flags, batched=True)

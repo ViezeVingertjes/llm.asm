@@ -142,7 +142,8 @@ build/nasm.flags: build/nasm.flags.force | build
 	@cmp -s $@ $@.tmp 2>/dev/null && rm -f $@.tmp || mv -f $@.tmp $@
 
 # The flat EFI loader uses intentional absolute relocations, including in its PE fixups.
-EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
+# NASM 3.01 does not know the [warning push] of its own struc macro; 3.02 does.
+EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword -w-unknown-warning
 
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(EFI_PARTS) build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@

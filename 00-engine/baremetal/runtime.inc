@@ -63,7 +63,7 @@ vectors:
 %if V!=8 && V!=10 && V!=11 && V!=12 && V!=13 && V!=14 && V!=17 && V!=21 && V!=29 && V!=30
     push byte 0
 %endif
-    push strict dword V
+    push strict qword V                 ; 5 bytes for every V; NASM 3.01 refuses dword
 %if V==2
     jmp near nmi
 %elif V<32

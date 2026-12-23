@@ -8,6 +8,7 @@
 
 %define CHUNK           64              ; most tokens in one pass
 %define MAX_LAYERS      64
+%define MAX_HIDDEN      2048            ; widest expert
 %define SLOT_BYTES      1024            ; of a launch: QMD, then its constant buffer 0
 %define SLOT_CBUF       256
 %define SHADER_ARGS     0x140
@@ -376,6 +377,7 @@ graph_init:
 .moe:
     PARAM ffwidth,'expert_feed_forward_length'
     PARAM sharedwidth,'expert_shared_feed_forward_length'
+    RANGE ffwidth,256,MAX_HIDDEN
     RANGE experts,8,256
     RANGE topk,1,8
     RANGE sharedwidth,256,16384
