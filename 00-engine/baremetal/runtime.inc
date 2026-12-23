@@ -97,7 +97,7 @@ exception:
     field k_error,[rsp+56]
     call nl
     cmp qword [rsp+48],3
-    jne halt
+    jne .fatal
     mov [draw_enabled],bl
     pop rbx
     pop rsi
@@ -107,6 +107,43 @@ exception:
     pop rax
     add rsp,16
     iretq
+.fatal:
+    ; Now on the screen, at its top, if that was in use. Only once: drawing may be
+    ; what crashed.
+    call on_started_cpu
+    jc halt
+    test bl,bl
+    jz halt
+    cmp byte [crash_drawn],0
+    jne halt
+    mov byte [crash_drawn],1
+    cld
+    mov bh,[serial_present]
+    mov byte [serial_present],0         ; it has all this already
+%ifdef QWEN35_ENGINE
+    mov byte [tui_active],0
+%endif
+    mov byte [font_scale],0
+    mov dword [cursor_x],16
+    mov dword [cursor_y],8
+    mov rdi,[fb]
+    imul ecx,[stride],8+4*18            ; four lines
+    mov eax,[background]
+    rep stosd
+    mov byte [draw_enabled],1
+    field k_vector,[rsp+48]
+    call nl
+    field k_error,[rsp+56]
+    call nl
+    field k_rip,[rsp+64]
+    call nl
+    say k_cr2
+    mov rax,cr2
+    call hex
+    call nl
+    mov byte [draw_enabled],0
+    mov [serial_present],bh
+    jmp halt
 
 setup_cpu:
     mov eax,1
