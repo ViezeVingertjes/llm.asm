@@ -28,7 +28,7 @@ all: $(BUILD)/asm-llm-gpu
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/nvrm.o: nvrm.asm nvrm_consts.inc $(BASE)/nvrm_print.inc $(BASE)/pb_sem.inc | $(BUILD)
+$(BUILD)/nvrm.o: nvrm.asm nvrm_rm.inc nvrm_defs.inc nvrm_card.inc nvrm_dma.inc pb.inc nvrm_consts.inc $(BASE)/nvrm_print.inc $(BASE)/pb_sem.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/sampling.o: $(BASE)/sampling.asm | $(BUILD)

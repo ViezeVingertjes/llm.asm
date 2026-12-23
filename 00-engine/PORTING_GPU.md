@@ -77,6 +77,9 @@ make iso MODEL=/path/to/Qwen3.5-0.8B-Q8_0.gguf TARGET=<your-target>
 ### NVIDIA Kepler (`SM37` — Tesla K80)
 - **In progress (`TARGET=nvidia-gk210`: the SM37 kernel pack in [`kernels/sm37/`](kernels/sm37/README.md), checked by `tools/sass-toolchain --arch SM37`, and the host programs built with `SSE2=1`; no driver path yet):** no GSP, driver R470, no usermode doorbell, 64-bit SASS with scheduling control words, and no Tensor Cores; K80 hosts are often pre-AVX Xeons.
 
+### NVIDIA Pascal (`SM61` — GTX 1080 Ti)
+- **In progress (Linux driver part and test programs in [`kernels/sm61/dense/`](kernels/sm61/dense/README.md); nothing has run on a card, no inference engine yet):** no GSP, proprietary driver R580, no `nvidia-uvm` needed, no usermode doorbell (`GP_PUT` in USERD starts the work), compute class `0xC1C0`, copy class `0xC1B5`, QMD v02_01, and no Tensor Cores.
+
 ### NVIDIA Blackwell (`SM120` — RTX 5090 / 5080)
 - **Boot & GSP:** Uses **GSP-FMC** (direct RISC-V boot on GSP without SEC2 `BooterLoad`), compute class `0xCEC0` (`BLACKWELL_COMPUTE_B`; `0xCD97` is the 3D class), copy class `0xCAB5`, and QMD v05_00.
 - **ISA (`SM120`):** New Blackwell SASS encodings + warp-level `mma.sync` FP4/FP6/FP8 Tensor Core instructions (`tcgen05` is `sm_100a`/`sm_103a` only). Linux-static port: [`PORTING_SM120.md`](PORTING_SM120.md).

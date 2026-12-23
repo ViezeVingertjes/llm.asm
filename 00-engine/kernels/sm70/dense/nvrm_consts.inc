@@ -283,6 +283,7 @@
 
 %define NVOS33_FLAGS_WC         0x01000000
 %define NVOS46_FLAGS_MAP        0x00008110
+%define NVOS46_FLAGS_MAP_2M     0x00008400
 
 ; --- GPU Virtual Address Windows ---
 %define GPU_LOW_VA_BASE         0x0000001000000000  ; 64 GB (<40-bit)
