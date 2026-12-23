@@ -846,10 +846,10 @@ ga102_run_qwen35:
     mov eax,Q35_ARENA_VA
     call rax
 
-    ; Unregister HTTP inference callback & restore 1x console mode cleanly
+    ; Unregister HTTP inference callback & restore the log font
     mov qword [http_gen_fn],0
     mov byte [tui_active],0
-    mov byte [font_scale],1
+    mov byte [font_scale],0
     mov dword [scroll_top],0
     mov dword [background],0x000a0f18
     mov dword [foreground],0x00ffffff

@@ -276,8 +276,8 @@ fb_copy:
     ret
 
 glyph:
-    cmp byte [font_scale],2
-    je .glyph_2x
+    cmp byte [font_scale],1
+    jne .glyph_2x
     cmp al,13
     je .cr
     cmp al,10
@@ -343,6 +343,9 @@ CHAT_FONT_SMALL  equ 0                 ; 8x8 cell, 10 px lines (default)
 CHAT_FONT_MEDIUM equ 1                 ; 8x16 cell, 18 px lines
 CHAT_FONT_LARGE  equ 2                 ; 16x16 cell, 18 px lines (the old chat font)
 
+LOG_SCROLL       equ 16*18             ; px: the log scrolls 16 lines at a time
+
+; Log font (font_scale = 0): CHAT_FONT_MEDIUM.
 ; Chat font (font_scale = 2): the 8x8 font drawn at the size chosen by
 ; [chat_font] (CHAT_FONT_*; /font small|medium|large). chat_font_tab holds
 ; per size: x scale, y scale, cell width, line pitch. Left margin 16 px.
@@ -445,6 +448,10 @@ CHAT_FONT_LARGE  equ 2                 ; 16x16 cell, 18 px lines (the old chat f
     sub eax,6
     cmp [cursor_y],eax
     jbe .done
+    cmp byte [font_scale],0
+    jne .scroll2
+    mov edx,LOG_SCROLL                  ; reading the screen back takes long: do it less often
+.scroll2:
     push rdx
     call scroll_up_px
     pop rdx
@@ -527,19 +534,20 @@ chat_font_cell:
     movzx edx,byte [rax+3]
     movzx eax,byte [rax+2]
     ret
-; chat_font_entry -> rax = &chat_font_tab[min(chat_font, CHAT_FONT_LARGE)]
+; chat_font_entry -> rax = &chat_font_tab[min(chat_font, CHAT_FONT_LARGE)], or the log's
 ; Legacy (non-QWEN35_ENGINE) builds have no /font selector and stay on CHAT_FONT_LARGE.
 chat_font_entry:
     push rcx
+    mov ecx,CHAT_FONT_MEDIUM
+    cmp byte [font_scale],2
+    jne .ok
 %ifdef QWEN35_ENGINE
     movzx ecx,byte [chat_font]
     cmp ecx,CHAT_FONT_LARGE
     jbe .ok
+%endif
     mov ecx,CHAT_FONT_LARGE
 .ok:
-%else
-    mov ecx,CHAT_FONT_LARGE
-%endif
     lea rax,[chat_font_tab]
     lea rax,[rax+rcx*4]
     pop rcx
@@ -1383,9 +1391,10 @@ clear_screen:
     mov rcx,[fb_size]
     shr rcx,2
     mov eax,0x000a0f18
+    mov [background],eax
     rep stosd
-    mov dword [cursor_x],0
-    mov dword [cursor_y],0
+    mov dword [cursor_x],16
+    mov dword [cursor_y],8
     ret
 show_help:
     say help_msg
