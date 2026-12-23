@@ -111,6 +111,132 @@ engine_fail:
 .ret:
     ret
 
+%ifdef GPU_TARGET_GP102
+; The engine's workers: CPUs that run one function for good. Those whose core does
+; nothing else go first.
+
+; r8 = CPU_AREA -> CF = 1 if it is ready, and its core has no other work: not the boot
+; CPU's, the engine's or a worker's. Preserves all but rax, rcx, rdx, r9-r11.
+core_free:
+    cmp dword [r8+CPU_STATE],CPU_READY
+    jne .no
+    mov cl,[core_shift]
+    mov r9d,[r8+CPU_ID]
+    shr r9d,cl
+    mov eax,[boot_cpu_id]
+    shr eax,cl
+    cmp eax,r9d
+    je .no
+    mov r10,[cpu_areas]
+    mov r11d,[cpu_count]
+.next:
+    sub r11d,1
+    jb .yes
+    mov eax,[r10+CPU_ID]
+    shr eax,cl
+    cmp eax,r9d
+    jne .other
+    cmp r10,[engine_area]
+    je .no
+    cmp dword [r10+CPU_STATE],CPU_BUSY
+    je .no
+.other:
+    add r10,CPU_AREA
+    jmp .next
+.yes:
+    stc
+    ret
+.no:
+    clc
+    ret
+
+; -> eax = number of cores that are free
+engine_free_cores:
+    push rbx
+    push r12
+    push r13
+    mov byte [core_shift],0             ; bits of the APIC ID that tell its threads apart
+    xor eax,eax
+    cpuid
+    cmp eax,11
+    jb .count
+    mov eax,11
+    xor ecx,ecx
+    cpuid
+    test ebx,ebx
+    jz .count
+    and al,31
+    mov [core_shift],al
+.count:
+    xor r12d,r12d
+    mov r8,[cpu_areas]
+    mov ebx,[cpu_count]
+.next:
+    sub ebx,1
+    jb .ret
+    call core_free
+    jnc .skip
+    mov r13,[cpu_areas]                 ; count each core once: at its first CPU
+.first:
+    cmp r13,r8
+    je .new
+    mov eax,[r13+CPU_ID]
+    xor eax,[r8+CPU_ID]
+    mov cl,[core_shift]
+    shr eax,cl
+    jz .skip
+    add r13,CPU_AREA
+    jmp .first
+.new:
+    inc r12d
+.skip:
+    add r8,CPU_AREA
+    jmp .next
+.ret:
+    mov eax,r12d
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; rdi = function, rsi = its argument -> eax = 1, or 0: no CPU is left for it
+engine_cpu_start:
+    push rbx
+    mov r8,[cpu_areas]
+    mov ebx,[cpu_count]
+.core:
+    sub ebx,1
+    jb .any
+    call core_free
+    jc .found
+    add r8,CPU_AREA
+    jmp .core
+.any:
+    mov r8,[cpu_areas]
+    mov ebx,[cpu_count]
+.next:
+    sub ebx,1
+    jb .none
+    cmp r8,[engine_area]
+    je .skip
+    cmp dword [r8+CPU_STATE],CPU_READY
+    je .found
+.skip:
+    add r8,CPU_AREA
+    jmp .next
+.found:
+    mov rdx,rsi
+    mov rsi,rdi
+    mov rdi,r8
+    call cpu_run
+    mov eax,1
+    pop rbx
+    ret
+.none:
+    xor eax,eax
+    pop rbx
+    ret
+%else
 ; Wait for the GPU or copy with it, see m2_wait_u64 and m2_dma_copy. The engine
 ; ignores the results and would go on with whatever is in memory, so a timeout
 ; ends it here.
@@ -131,6 +257,7 @@ engine_gpu_wait:
     jnz engine_fail.ret
     say k_engine_gpu
     jmp engine_fail
+%endif
 
 ; The engine calls this between two chunks of a prompt, edi = tokens left
 ; -> eax = 1 to skip the rest
@@ -163,6 +290,9 @@ engine_show:
 ; One round of everything else, on the boot CPU while the engine works. Sets
 ; engine_stop, for the rest of the reply, once nobody wants it any more.
 engine_serve:
+%ifdef GPU_TARGET_GP102
+    call gpu_sample
+%endif
     call net_poll
     cmp dword [q35_hud_metrics+HM_INFERRING],0
     je .ret                             ; no reply to stop: leave the keys for the prompt

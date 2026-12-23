@@ -16,7 +16,7 @@ def kvm_usable():
 
 
 class Guest:
-    def __init__(self, efi, work, kvm, cpus=1, machine="q35", smp=None, cpu=None, memory="2G", http=False, devices=()):
+    def __init__(self, efi, work, kvm, cpus=1, machine="q35", smp=None, cpu=None, memory="2G", http=False, vga="std", devices=()):
         code, vars_template = resolve_ovmf(None, None)
         esp = os.path.join(work, "esp/EFI/BOOT")
         os.makedirs(esp)
@@ -33,7 +33,7 @@ class Guest:
         self.log = b""
         self.proc = subprocess.Popen(
             ["qemu-system-x86_64", "-machine", f"{machine},accel={'kvm' if kvm else 'tcg'}",
-             "-cpu", cpu or ("host" if kvm else "max"), "-m", memory, "-smp", smp or str(cpus), "-vga", "std",
+             "-cpu", cpu or ("host" if kvm else "max"), "-m", memory, "-smp", smp or str(cpus), "-vga", vga,
              "-display", "none", "-serial", "stdio",
              "-monitor", f"unix:{work}/monitor,server,nowait", "-no-reboot", *devices,
              "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code}",

@@ -12,6 +12,8 @@ global _start
 %define HM_CTX_POS          8
 %define HM_CTX_MAX          16
 %define HM_INFERRING        24
+VEC_IRQ_FIRST equ 0                    ; for state.inc
+VEC_IRQ_LAST  equ 0
 %include "net/tcp_layout.inc"
 %include "hal/llm_ops.inc"
 %include "os/chat_families.inc"
@@ -31,6 +33,7 @@ fb_box:
 fb_glyph1x:
 fb_text1x:
 fb_text1x_clip:
+fb_text1x_width:
 fb_text2x:
 glyph:
 emit:

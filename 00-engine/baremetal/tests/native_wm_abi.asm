@@ -2,6 +2,8 @@
 ; across wm_draw_focus_borders and wm_render_right_pane (.show_web_info).
 bits 64
 default rel
+VEC_IRQ_FIRST equ 0                    ; for state.inc
+VEC_IRQ_LAST  equ 0
 global _start
 
 %define QWEN35_ENGINE
@@ -28,6 +30,7 @@ fb_glyph1x:
 fb_rect:
 fb_text1x:
 fb_text1x_clip:
+fb_text1x_width:
 fb_text2x:
 glyph:
 chat_font_cell:

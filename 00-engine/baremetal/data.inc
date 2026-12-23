@@ -18,6 +18,7 @@ align 8,db 0
 gdt: dq 0,0x00af9a000000ffff,0x00cf92000000ffff,0,0
 font:
 %include "font8x8.inc"
+k_no_screen:  db `No screen: continuing without\r\n`,0
 welcome: db `M0 EFI x64 / boot-device filesystem\r\n`,0
 failure: db `M0 ERROR `,0
 survived: db `ExitBootServices OK / private stack GDT IDT CR3 active`,0
@@ -359,14 +360,14 @@ k_st_prefill:  db `PREFILL `,0
 k_st_decode:   db `INFERRING `,0
 k_hud_c1:      db ` GPU 0 :: `, GPU_CARD, ` `, GPU_CHIP, ` `,0
 k_hud_c2:      db ` GPU COMPUTE UTIL (NVTOP) `,0
-k_hud_c3:      db ` GDDR6X MEMORY (24 GB) `,0
+k_hud_c3:      db ` `, GPU_MEM_TEXT, ` `,0
 k_hud_c4:      db ` INFERENCE & CONTEXT `,0
 k_hud_c5:      db ` RING-0 RUNTIME `,0
 k_hud_pcie:    db `PCIe : Gen`,0
 k_hud_x:       db ` x`,0
-k_hud_arch:    db `ARCH : `, GPU_ARCH, ` `, GPU_SM, ` | GSP R610`,0
+k_hud_arch:    db `ARCH : `, GPU_ARCH, ` `, GPU_SM, ` | `, GPU_FW_TEXT,0
 k_hud_pstat:   db `PSTAT: P`,0
-k_hud_boost:   db `(BOOST 2X | 350W)`,0
+k_hud_boost:   db GPU_POWER_TEXT,0
 k_hud_temp:    db `TEMP : `,0
 k_hud_degc:    db `C`,0
 k_hud_95c:     db `95C`,0
@@ -375,8 +376,8 @@ k_hud_pct:     db `%`,0
 k_ax_100:      db `100`,0
 k_ax_50:       db ` 50`,0
 k_ax_0:        db `  0`,0
-k_ax_250:      db `250`,0
-k_ax_125:      db `125`,0
+k_ax_250:      db GPU_TPS_TOP,0
+k_ax_125:      db GPU_TPS_HALF,0
 k_hud_gr_idle: db `GR: IDLE     |  `, GPU_COMPUTE, ` `, GPU_SM, ` SASS  `,0
 k_hud_gr_busy: db `GR: ACTIVE   |  QMD TENSOR GRAPH  `,0
 k_hud_vram:    db `VRAM `,0
@@ -385,9 +386,9 @@ k_hud_slash:   db `/ `,0
 k_hud_mib:     db `MiB`,0
 k_hud_free:    db `FREE : `,0
 k_hud_huge:    db `MiB (2M HUGE PAGES)`,0
-k_leg_wts:     db `WTS 20.5G`,0
-k_leg_kv:      db `KV 64K`,0
-k_leg_imma:    db `IMMA+ACT+GSP`,0
+k_leg_wts:     db GPU_WTS_TEXT,0
+k_leg_kv:      db `KV `, GPU_CTX_TEXT,0
+k_leg_imma:    db GPU_ACT_TEXT,0
 k_hud_tps:     db `tok/s`,0
 k_hud_peak:    db `PEAK `,0
 k_hud_ctx:     db `CTX  `,0
@@ -397,13 +398,13 @@ k_hud_gen:     db `GEN  : `,0
 k_hud_turns:   db `tok  | TURNS:`,0
 k_hud_host:    db `HOST : x86-64 Ring0 (ZERO OS)`,0
 k_hud_uptm:    db `UPTM : `,0
-k_hud_64k:     db `| 64K NATIVE`,0
+k_hud_64k:     db `| `, GPU_CTX_TEXT, ` NATIVE`,0
 k_hud_kvarch:  db `KV   : 10L FP16 + 30L DeltaNet`,0
-k_hud_io:      db `I/O  : 1280x800 GOP + COM1/PS2`,0
+k_hud_io:      db `I/O  : GOP + COM1 + USB/PS2`,0
 %include "os/os_data.inc"
 align 256, db 0
 q35_engine_bin:
-    incbin "qwen35/build/qwen35_bm.bin"
+    incbin QWEN35_BIN
 q35_engine_bin_end:
 Q35_ENGINE_BIN_SIZE equ (q35_engine_bin_end - q35_engine_bin)
 %else

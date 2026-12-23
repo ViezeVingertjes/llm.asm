@@ -85,11 +85,14 @@ engine_args: resq 2
 engine_rsp: resq 1                      ; stack to unwind to while a call runs, or 0
 engine_dead: resb 1
 engine_stop: resb 1
+core_shift: resb 1                      ; see engine_free_cores
+resb 7
 prompt_tokens: resd 1                   ; in the prompt being read
 prompt_left: resd 1                     ; and those not read yet
 engine_shown_ms: resq 1
 resb 6
 %endif
+no_screen: resb 40+40
 cpu_count: resd 1                       ; the boot CPU not included
 lapic_base: resq 1
 idle_ticks: resq 1
@@ -373,7 +376,7 @@ bm_sys_cur:     resq 1
 bm_sys_end:     resq 1
 bm_vram_va_cur: resq 1
 bm_vram_va_mapped: resq 1
-q35_env:        resq 32
+q35_env:        resq 40
 ; --- llm.asm Split-Pane TUI & Live nvtop GPU HUD State ---
 vp_x0:          resd 1
 vp_x1:          resd 1

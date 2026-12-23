@@ -34,8 +34,19 @@ gpu_probe:
     mov eax,[rax]
     call hex
     call nl
+%ifdef QWEN35_ENGINE
+    call nv_load
+    test eax,eax
+    jz .ret
+    lea rdi,[nv_session]
+    mov rsi,[gpu_pci_record]
+    call threads_run
+.ret:
+    ret
+%else
     say k_nv_hint
     ret
+%endif
 .none:
     say k_no_gpu
     ret
@@ -188,10 +199,21 @@ nv_gpu_run:
     jz .timer
     or dword [rbx+NV_FLAGS],NV_OPEN
     mov rdi,r13
+%ifdef QWEN35_ENGINE
+    mov rax,[rbx+NV_BARS]
+    mov [nv_regs],rax
+    mov eax,[r15]
+    mov [gpu_pci_id],eax
+    call nv_engine_run
+    xor eax,eax
+    mov [nv_regs],rax
+    mov [nv_pstate_fn],rax
+%else
     call nv_progs_run
     mov edx,eax
     mov ecx,(nv_progs_end-nv_progs)/8
     nv_say k_nv_passed
+%endif
 
     nv_say k_nv_stopping
     card_call rm_disable_adapter

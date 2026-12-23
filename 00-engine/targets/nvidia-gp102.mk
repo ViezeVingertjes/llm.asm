@@ -1,7 +1,7 @@
 # Target profile: NVIDIA Pascal GP102 (SM61)
 # Target SKUs: GeForce GTX 1080 Ti (1B06)
-# Status: BARE-METAL BRING-UP (UEFI), NOT RUN ON THE CARD YET. The image hosts NVIDIA's
-#   own driver core; its start and end are tested in QEMU. No kernels and no engine yet.
+# Status: runs Qwen3.5-MoE models (Q4_K_M) on the card, with baremetal/qwen35 and under
+#   Linux with kernels/sm61/qwen35. The image hosts NVIDIA's own driver core.
 # Notes:
 #   - Pascal has no GSP, so the driver has to run on the CPU. NV_KERNEL is the path of
 #     src/nvidia/nv-kernel.o in NVIDIA's own download, NVIDIA-FreeBSD-x86_64-580.196.11.

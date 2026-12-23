@@ -23,7 +23,7 @@ truncate -s 100M "$TMPDIR_ISO/optical/esp.img"
 mkfs.fat -F 32 -n QWEN35EFI "$TMPDIR_ISO/optical/esp.img" >/dev/null
 mmd -i "$TMPDIR_ISO/optical/esp.img" ::/EFI ::/EFI/BOOT
 mcopy -i "$TMPDIR_ISO/optical/esp.img" "$EFI_BIN" ::/EFI/BOOT/BOOTX64.EFI
-mcopy -i "$TMPDIR_ISO/optical/esp.img" "$GSP_BIN" ::/GSP.DAT
+[[ "$GSP_BIN" == none ]] || mcopy -i "$TMPDIR_ISO/optical/esp.img" "$GSP_BIN" ::/GSP.DAT
 
 xorriso -as mkisofs -quiet -V QWEN35BM -e esp.img -no-emul-boot -o "$OUT_ISO" "$TMPDIR_ISO/optical"
 

@@ -723,6 +723,9 @@ net_poll_rx_only:
 ; net_poll() - Full network stack tick (RX drain + TCP timers + HTTP dispatch)
 ; ----------------------------------------------------------------------------
 net_poll:
+%ifdef HAVE_THREADS
+    call thread_yield_if                ; a driver's threads may have work
+%endif
     cmp byte [net_up],0
     je .ret
     push rbx

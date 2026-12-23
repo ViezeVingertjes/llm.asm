@@ -11,6 +11,7 @@ k_nv_xid:       db `NVIDIA: error of the GPU, Xid %u: `,0
 k_nv_bug:       db `NVIDIA: bug check %#x %s\n`,0
 k_nv_stub:      db `NVIDIA: stub %s\n`,0
 k_nv_no_memory: db `NVIDIA: out of memory\n`,0
+k_nv_again:     db `The engine can start only once: type reboot\r\n`,0
 k_nv_name:      db `%s\n`,0
 k_nv_no_bar:    db `NVIDIA: the firmware gave BAR %u no address\n`,0
 k_nv_no_length: db `NVIDIA: the firmware does not tell the length of BAR %u, it has %u MiB\n`,0

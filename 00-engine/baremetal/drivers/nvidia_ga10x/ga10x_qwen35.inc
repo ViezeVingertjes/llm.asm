@@ -155,7 +155,7 @@ q35_pick_model:
 load_qwen35_payloads:
 %ifdef GPU_SIM
     call sim_reserve
-%else
+%elifndef GPU_TARGET_GP102              ; no GSP
     ; 1. Load GSP.DAT (manifest entry #1) into payloads[1] using existing load_file
     lea r12,[manifest]
     ; Skip entry #0 (MODEL.DAT)
@@ -184,6 +184,7 @@ load_qwen35_payloads:
     boot_call 40
     checked
 
+%ifndef GPU_TARGET_GP102                ; NVIDIA's core allocates for the engine there
     ; 3. Allocate 32 MiB identity-mapped coherent sysmem pool (<40-bit PA == GPU VA!)
     xor edi,edi
     mov esi,2
@@ -191,6 +192,7 @@ load_qwen35_payloads:
     lea rcx,[q35_syspool_pa]
     boot_call 40
     checked
+%endif
 
     ; 4. Scan all EFI_BLOCK_IO_PROTOCOL handles for our "ASMLGGUF" superblock at 104 MiB
     mov edi,2                           ; ByProtocol
@@ -626,6 +628,7 @@ q35_report_free_ram:
     pop rbx
     ret
 
+%ifndef GPU_TARGET_GP102
 ; ----------------------------------------------------------------------------
 ; bm_gpu_alloc(rdi=size, rsi=flags) -> rax=gpu_va (0 on failure)
 ;   flags & 2 (GPU_ALLOC_CPU): identity-mapped coherent sysmem (<40-bit VA==PA)
@@ -727,6 +730,7 @@ bm_gpu_alloc:
     pop rbx
     ret
 
+%endif
 ; ----------------------------------------------------------------------------
 ; ga102_run_qwen35() -> copies 337 KB qwen35_bm.bin to mapped VA 0x400000,
 ;                       initializes bm_env, and launches Qwen3.5 bare-metal!
@@ -736,6 +740,7 @@ ga102_run_qwen35:
     push r12
     push r13
 
+%ifndef GPU_TARGET_GP102
     ; Initialize sysmem & VRAM allocators
     mov rax,[q35_syspool_pa]
     mov [bm_sys_cur],rax
@@ -745,6 +750,7 @@ ga102_run_qwen35:
     mov rax,0x0000002100000000
     mov [bm_vram_va_cur],rax
     mov [bm_vram_va_mapped],rax
+%endif
 
     ; Zero 32 MiB mapped engine arena
     mov edi,Q35_ARENA_VA
@@ -777,6 +783,20 @@ ga102_run_qwen35:
     mov [rbx+0],rax
     mov rax,[q35_gguf_size]
     mov [rbx+8],rax
+%ifdef GPU_TARGET_GP102
+    lea rax,[nv_syscall]
+    mov [rbx+248],rax                   ; ENV_SYSCALL
+    lea rax,[engine_free_cores]
+    mov [rbx+256],rax                   ; ENV_FREE_CORES
+    lea rax,[engine_cpu_start]
+    mov [rbx+264],rax                   ; ENV_CPU_START
+    lea rax,[m2_vram_limit]
+    mov [rbx+272],rax                   ; ENV_VRAM_LEFT
+    lea rax,[nv_pstate_fn]
+    mov [rbx+280],rax                   ; ENV_PSTATE
+    mov rax,11<<30
+    mov [m1_usable_fb],rax              ; for the panels
+%else
     lea rax,[bm_gpu_alloc]
     mov [rbx+16],rax
     lea rax,[engine_gpu_copy]
@@ -790,6 +810,7 @@ ga102_run_qwen35:
 %endif
     lea rax,[m2_fill_qmd_base]
     mov [rbx+48],rax
+%endif
     lea rax,[emit]
     mov [rbx+56],rax
     lea rax,[emit_serial_only]
@@ -814,9 +835,11 @@ ga102_run_qwen35:
     mov [rbx+136],rax
     lea rax,[q35_hud_metrics]
     mov [rbx+144],rax
+%ifndef GPU_TARGET_GP102
     mov rax,[m2_vram_limit]
     sub rax,[m2_vram_cur]
     mov [rbx+152],rax                   ; ENV_VRAM_FREE: exact usable GDDR6X bytes!
+%endif
     lea rax,[net_poll]
     mov [rbx+160],rax                   ; ENV_NET_POLL
     lea rax,[http_register_engine]

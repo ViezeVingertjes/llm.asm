@@ -23,6 +23,16 @@
 %define GPU_SM       'SM61'
 %define GPU_COMPUTE  '0xC1C0'
 %define GPU_PCI_ID   '10de:1b06'
+%define GPU_MEM_TEXT   'GDDR5X MEMORY (11 GB)'
+%define GPU_FW_TEXT    'RM 580'
+%define GPU_POWER_TEXT '(250W)'
+%define GPU_WTS_TEXT   'WTS+EXPERTS'
+%define GPU_ACT_TEXT   'ACT'
+%define GPU_CTX_TEXT   '32K'
+%define GPU_MAX_SEQ    32768
+%define GPU_TPS_MAX    100              ; of the graph
+%define GPU_TPS_TOP    '100'
+%define GPU_TPS_HALF   ' 50'
 %else
 %define GPU_CARD     'RTX 3090'
 %define GPU_CHIP     'GA102'
@@ -30,6 +40,18 @@
 %define GPU_SM       'SM86'
 %define GPU_COMPUTE  '0xC7C0'
 %define GPU_PCI_ID   '10de:2204'
+%endif
+
+%ifndef GPU_MEM_TEXT
+%define GPU_MEM_TEXT   'GDDR6X MEMORY (24 GB)'
+%define GPU_FW_TEXT    'GSP R610'
+%define GPU_POWER_TEXT '(BOOST 2X | 350W)'
+%define GPU_WTS_TEXT   'WTS 20.5G'
+%define GPU_ACT_TEXT   'IMMA+ACT+GSP'
+%define GPU_CTX_TEXT   '64K'
+%define GPU_TPS_MAX    250
+%define GPU_TPS_TOP    '250'
+%define GPU_TPS_HALF   '125'
 %endif
 
 %endif

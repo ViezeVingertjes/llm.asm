@@ -7,6 +7,11 @@
 %define WC_BITS 0x80
 %define HIGH_TEST 0x0000123400000000
 %define HIGH_FB 0x0000222200000000
+; In place of the firmware's EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE when there is none
+NO_SCREEN_WIDTH  equ 1280
+NO_SCREEN_HEIGHT equ 800
+NO_SCREEN_FB     equ 24                 ; its frame buffer's address
+NO_SCREEN_INFO   equ 40                 ; and then its mode information
 %define Q35_ARENA_VA 0x400000           ; the engine's memory is mapped here
 %define Q35_ARENA_PAGES 8192            ; 32 MiB
 %define Q35_ARENA_END (Q35_ARENA_VA+Q35_ARENA_PAGES*4096)
@@ -151,7 +156,25 @@ entry:
     xor esi,esi
     lea rdx,[protocol]
     boot_call 320
+    test rax,rax
+    jns .have_gop
+    ; No screen, as when no monitor is connected: draw in memory instead, so that the
+    ; network and the serial port still work
+    say k_no_screen
+    mov edx,NO_SCREEN_WIDTH*NO_SCREEN_HEIGHT*4/4096
+    lea rdi,[no_screen+NO_SCREEN_FB]
+    call boot_pages
     checked
+    lea rax,[no_screen]
+    lea rcx,[no_screen+NO_SCREEN_INFO]
+    mov [rax+8],rcx
+    mov qword [rax+32],NO_SCREEN_WIDTH*NO_SCREEN_HEIGHT*4
+    mov dword [rcx+4],NO_SCREEN_WIDTH
+    mov dword [rcx+8],NO_SCREEN_HEIGHT
+    mov dword [rcx+12],1                ; blue, green, red, unused
+    mov dword [rcx+32],NO_SCREEN_WIDTH
+    jmp .have_mode
+.have_gop:
 %ifdef QWEN35_ENGINE
     ; Split-pane Zero-App OS needs >= 1280x800; real AMI UEFI often boots in
     ; 1024x768 or 800x600. Pick the smallest GOP mode >= 1280x800 with valid FB.
@@ -215,6 +238,7 @@ entry:
 %endif
     mov rax,[protocol]
     mov rax,[rax+24]
+.have_mode:
     mov rdx,[rax+24]
     mov [fb],rdx
     mov rcx,[rax+32]
@@ -651,6 +675,10 @@ check_model:
 %include "drivers/nvidia_ga10x/ga10x_probe.inc"
 %include "drivers/nvidia_ga10x/ga10x_m1.inc"
 %include "drivers/nvidia_ga10x/ga10x_m2.inc"
+%ifndef QWEN35_ENGINE
+%include "drivers/nvidia_ga10x/ga10x_m3.inc"
+%endif
+%endif
 %ifdef QWEN35_ENGINE
 %include "ui/tui_hud.inc"
 %include "os/chat_families.inc"
@@ -662,9 +690,6 @@ check_model:
 %include "drivers/nvidia_ga10x/ga10x_qwen35.inc"
 %ifdef GPU_SIM
 %include "tests/sim_gpu.inc"
-%endif
-%else
-%include "drivers/nvidia_ga10x/ga10x_m3.inc"
 %endif
 %endif
 %include "tests/shared.inc"

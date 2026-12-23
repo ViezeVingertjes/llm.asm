@@ -16,6 +16,7 @@
 
 ; Each THREAD_AREA is an unmapped page, which an overrun of the stack hits, then
 ; the stack, then these T_SIZE bytes. A thread is known by their address.
+%define HAVE_THREADS 1
 T_SIZE          equ 64
 T_NEXT          equ 0                   ; dq next in the queue it is on
 T_RSP           equ 8                   ; dq while it does not run
@@ -62,6 +63,7 @@ sched_acquire:
     cmp eax,[threads_cpu]
     jne .ret
     mov dword [threads_cpu],-1
+    mov qword [thread_cur],0
     mov rsp,[threads_rsp]
     stc
     jmp threads_run.restore
@@ -170,6 +172,7 @@ threads_run:
     jmp .restore
 .switched:                              ; the thread called thread_switch
     mov rax,[thread_cur]
+    mov qword [thread_cur],0
     cmp dword [rax+T_STATE],THREAD_ENDED
     jne .next
     dec dword [threads_live]            ; off its stack now: others may have it
@@ -314,6 +317,15 @@ thread_yield:
     call threadq_push
     call sched_release
     jmp thread_switch
+
+; The same for code that also runs outside a thread, where it does nothing
+thread_yield_if:
+    call on_started_cpu
+    jc .ret                             ; threads run on the boot CPU only
+    cmp qword [thread_cur],0
+    jne thread_yield
+.ret:
+    ret
 
 ; edi = ms to sleep, at least
 thread_sleep:

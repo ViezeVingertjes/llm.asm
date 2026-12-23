@@ -152,10 +152,156 @@ wm_chat_log_push:
 wm_chat_emit:
     ; al = ch (emits to COM1 + GOP + logs into chat_log_buf). While the chat is
     ; scrolled back it is logged and sent to COM1 only; it shows on return to live.
-    call wm_chat_log_push
     cmp dword [chat_view_off],0
-    jne emit_serial_only
+    jne .hidden
+    cmp al,32
+    jb .show
+    cmp byte [draw_enabled],0
+    je .show
+    cmp dword [cursor_x],WM_CHAT_X0
+    jne .show
+    call wm_chat_wrap_word
+    jc emit_serial_only                 ; a space where the line broke
+.show:
+    call wm_chat_log_push
     jmp emit
+
+wm_chat_emit_key:                       ; what is typed stays as it is: backspace must find it
+    cmp dword [chat_view_off],0
+    je wm_chat_emit.show
+wm_chat_emit.hidden:
+    call wm_chat_log_push
+    jmp emit_serial_only
+
+; al = the first character of a line. If the line before was full, take the start of
+; the word that al goes on with from it to this line. The space where the line now ends
+; becomes a CHAT_BREAK in the log, with the columns as its tag: see wm_chat_break.
+; -> CF = 1 if al was that space, and is in the log. Preserves rax.
+CHAT_BREAK      equ 11
+wm_chat_wrap_word:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    mov r12d,eax
+    call wm_chat_geom                   ; eax = columns, ecx = line pitch
+    mov r13d,eax
+    mov ebp,ecx
+    mov ebx,[chat_log_head]
+    lea r14,[chat_log_buf]
+    xor esi,esi                         ; characters of the word
+.back:
+    cmp esi,[chat_log_count]
+    jae .stay
+    cmp esi,r13d
+    jae .stay                           ; longer than a line
+    dec ebx
+    and ebx,CHAT_LOG_MASK
+    mov al,[r14+rbx*2]
+    cmp al,10
+    je .stay
+    cmp al,CHAT_BREAK
+    je .stay
+    cmp r12b,' '
+    je .space
+    cmp al,' '
+    je .found
+    inc esi
+    jmp .back
+.found:
+    test esi,esi
+    jz .stay
+    lea eax,[rsi+1]
+    cmp eax,r13d
+    jae .stay                           ; it would leave an empty line
+    mov byte [r14+rbx*2],CHAT_BREAK
+    mov [r14+rbx*2+1],r13b
+    push rsi
+    call chat_font_cell                 ; eax = cell width
+    mov edx,esi
+    imul edx,eax
+    sub r13d,esi
+    imul r13d,eax
+    lea edi,[r13+WM_CHAT_X0]
+    mov esi,[cursor_y]
+    sub esi,ebp
+    mov ecx,ebp
+    mov r8d,[background]
+    call fb_rect
+    pop r12
+    mov r13d,[foreground]
+.move:
+    inc ebx
+    and ebx,CHAT_LOG_MASK
+    movzx edi,byte [r14+rbx*2+1]
+    call os_theme_tag_color
+    mov [foreground],eax
+    mov al,[r14+rbx*2]
+    call glyph
+    dec r12d
+    jnz .move
+    mov [foreground],r13d
+.stay:
+    clc
+    jmp .ret
+.space:
+    mov bl,[wm_cur_ctag]
+    mov [wm_cur_ctag],r13b
+    mov al,CHAT_BREAK
+    call wm_chat_log_push
+    mov [wm_cur_ctag],bl
+    stc
+.ret:
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+; What a CHAT_BREAK is with esi columns, at column edx: al = its tag -> al = 10, or 0 for
+; nothing, as the line is full, or a space, as the columns have changed since
+wm_chat_break:
+    cmp al,sil
+    mov al,' '
+    jne .ret
+    mov al,10
+    test edx,edx
+    jnz .ret
+    xor eax,eax
+.ret:
+    ret
+
+; fb_text1x_clip in the middle between edi and r9d
+wm_text_mid:
+    call fb_text1x_width
+    neg eax
+    add eax,r9d
+    sub eax,edi
+    jle .go                             ; does not fit
+    shr eax,1
+    add edi,eax
+.go:
+    jmp fb_text1x_clip
 
 wm_chat_nl:
     mov al,13
@@ -298,6 +444,8 @@ wm_chat_replay:
     inc ebx
     and ebx,CHAT_LOG_MASK
     dec r15d
+    call .load_break
+    jz .rp_lp
     cmp cl,10
     je .rp_nl
     cmp [chat_sb_line],ebp
@@ -335,6 +483,20 @@ wm_chat_replay:
     pop r12
     pop rbp
     pop rbx
+    ret
+
+; cl = character, edi = tag, r12d = columns -> ZF = 1 to skip it. A CHAT_BREAK is replaced.
+.load_break:
+    cmp cl,CHAT_BREAK
+    jne .plain
+    mov eax,edi
+    mov esi,r12d
+    mov edx,[chat_sb_col]
+    call wm_chat_break
+    mov ecx,eax
+    movzx edi,byte [wm_cur_ctag]
+.plain:
+    test cl,cl
     ret
 
 ; ----------------------------------------------------------------------------
@@ -386,11 +548,16 @@ wm_chat_count_lines:
     test ecx,ecx
     jz .end
     mov r9b,[r8+rbx*2]
+    cmp r9b,CHAT_BREAK
+    je .break
+.next:
     inc ebx
     and ebx,CHAT_LOG_MASK
     dec ecx
     cmp r9b,10
     je .nl
+    test r9b,r9b
+    jz .lp
     inc edx
     cmp edx,esi
     jb .lp
@@ -398,6 +565,13 @@ wm_chat_count_lines:
     inc eax
     xor edx,edx
     jmp .lp
+.break:
+    push rax
+    mov al,[r8+rbx*2+1]
+    call wm_chat_break
+    mov r9b,al
+    pop rax
+    jmp .next
 .end:
     inc eax
     pop r9
@@ -452,11 +626,16 @@ wm_chat_anchor_line:
     test rcx,rcx
     jz .end
     mov r9b,[r8+rbx*2]
+    cmp r9b,CHAT_BREAK
+    je .break
+.next:
     inc ebx
     and ebx,CHAT_LOG_MASK
     dec rcx
     cmp r9b,10
     je .nl
+    test r9b,r9b
+    jz .lp
     inc edx
     cmp edx,esi
     jb .lp
@@ -464,6 +643,13 @@ wm_chat_anchor_line:
     inc eax
     xor edx,edx
     jmp .lp
+.break:
+    push rax
+    mov al,[r8+rbx*2+1]
+    call wm_chat_break
+    mov r9b,al
+    pop rax
+    jmp .next
 .at_top:
     xor eax,eax
 .end:
@@ -510,9 +696,9 @@ wm_chat_render_at:
     push r15
     mov ebp,edi
     mov edi,WM_LEFT_X+2
-    mov esi,WM_LEFT_Y+2
+    mov esi,WM_CHAT_Y0-8                ; below the title in the border
     mov edx,WM_LEFT_W-4
-    mov ecx,WM_LEFT_H-4
+    mov ecx,WM_LEFT_Y+WM_LEFT_H-2-(WM_CHAT_Y0-8)
     add ecx,[wm_extra_h]
     mov r8d,[os_theme+TH_BG_CHAT]
     call fb_rect
@@ -575,6 +761,8 @@ wm_chat_render_at:
     inc ebx
     and ebx,CHAT_LOG_MASK
     dec r15d
+    call wm_chat_replay.load_break
+    jz .lp
     cmp cl,10
     je .nl
     cmp [chat_sb_line],ebp
@@ -696,9 +884,9 @@ wm_chat_go_live:
     push r11
     mov dword [chat_view_off],0
     mov edi,WM_LEFT_X+2
-    mov esi,WM_LEFT_Y+2
+    mov esi,WM_CHAT_Y0-8                ; below the title in the border
     mov edx,WM_LEFT_W-4
-    mov ecx,WM_LEFT_H-4
+    mov ecx,WM_LEFT_Y+WM_LEFT_H-2-(WM_CHAT_Y0-8)
     add ecx,[wm_extra_h]
     mov r8d,[os_theme+TH_BG_CHAT]
     call fb_rect
@@ -1108,11 +1296,12 @@ wm_draw_topbar:
     mov ecx,26
     call fb_box
     pop r8
-    mov edi,686
+    mov edi,674
     mov esi,19
     lea rdx,[k_tab_f1]
     mov ecx,r12d
-    call fb_text1x
+    mov r9d,674+80
+    call wm_text_mid
 
     ; Tab 2: [F2:APPS] (x=760, w=88, h=26)
     mov r8d,[os_theme+TH_BG_PANEL]
@@ -1131,11 +1320,12 @@ wm_draw_topbar:
     mov ecx,26
     call fb_box
     pop r8
-    mov edi,772
+    mov edi,760
     mov esi,19
     lea rdx,[k_tab_f2]
     mov ecx,r12d
-    call fb_text1x
+    mov r9d,760+88
+    call wm_text_mid
 
     ; Tab 3: [F3:<AppName>] (x=854, w=156, h=26)
     mov r8d,[os_theme+TH_BG_PANEL]
@@ -1178,8 +1368,8 @@ wm_draw_topbar:
     mov esi,19
     lea rdx,[wm_str_buf]
     mov ecx,r12d
-    mov r9d,1004
-    call fb_text1x_clip
+    mov r9d,1000
+    call wm_text_mid
 
     ; 5. Focus Indicator Pill (x=1018, w=122, h=26)
     mov r9d,[os_theme+TH_ACCENT]
@@ -1197,11 +1387,12 @@ wm_draw_topbar:
     mov r8d,[os_theme+TH_PILL_BG]
     call fb_box
     pop rcx
-    mov edi,1030
+    mov edi,1018
     mov esi,19
     mov rdx,r13
     mov r8d,[os_theme+TH_PILL_BG]
-    call fb_text1x
+    mov r9d,1018+122
+    call wm_text_mid
 
     ; 6. GPU Status Pill (x=1148, w=120, h=26)
     mov eax,[q35_hud_metrics+HM_INFERRING]
@@ -1680,7 +1871,7 @@ wm_draw_bottom_bar:
     mov r8d,[os_theme+TH_BG_BAR]
     call fb_text1x
 
-    mov edi,836
+    mov edi,1280-16-K_WM_FOOT_R_LEN*8
     mov esi,781
     add esi,[wm_extra_h]
     lea rdx,[k_wm_foot_r]
@@ -1709,7 +1900,7 @@ wm_redraw_all:
     ; 2. Top Bar
     call wm_draw_topbar
 
-    ; 3. Left Pane Chat interior fill
+    ; 3. Left Pane Chat interior fill; the title is drawn after it
     mov edi,WM_LEFT_X+2
     mov esi,WM_LEFT_Y+2
     mov edx,WM_LEFT_W-4
@@ -1743,9 +1934,9 @@ wm_clear_chat:
     mov qword [chat_log_seq],0
     mov qword [chat_view_anchor],0
     mov edi,WM_LEFT_X+2
-    mov esi,WM_LEFT_Y+2
+    mov esi,WM_CHAT_Y0-8                ; below the title in the border
     mov edx,WM_LEFT_W-4
-    mov ecx,WM_LEFT_H-4
+    mov ecx,WM_LEFT_Y+WM_LEFT_H-2-(WM_CHAT_Y0-8)
     add ecx,[wm_extra_h]
     mov r8d,[os_theme+TH_BG_CHAT]
     call fb_rect
@@ -1898,7 +2089,7 @@ wm_read_chat_line:
     jae .rd
     mov [r12+rbx],al
     inc ebx
-    call wm_chat_emit
+    call wm_chat_emit_key
     jmp .rd
 
 .back:

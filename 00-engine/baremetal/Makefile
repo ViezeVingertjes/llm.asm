@@ -147,16 +147,28 @@ EFI_RELOC_FLAGS := -w-reloc-abs-dword -w-reloc-abs-qword
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* drivers/nvidia_ga10x/*.asm tests/*.inc) $(NET_DEPS) $(EFI_PARTS) build/nasm.flags
 	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(TARGET_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
-qwen35/build/qwen35_bm.bin: qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
+ifeq ($(GPU_DRIVER),nvidia_gp102)
+QWEN35_BIN := qwen35/build/sm61/qwen35_bm.bin
+QWEN35_KERNELS := $(wildcard ../kernels/sm61/qwen35/*.asm ../kernels/sm61/qwen35/*.inc ../kernels/sm86/qwen35-moe/host_*.asm) $(SM61)/nvrm.asm $(SM61_PARTS)
+QWEN35_DEFINES := $(BAREMETAL_DEFINES) -DQWEN35_ENGINE
+QWEN35_GSP := none
+else
+QWEN35_BIN := qwen35/build/qwen35_bm.bin
+QWEN35_DEFINES := $(BAREMETAL_DEFINES)
+QWEN35_GSP := build/GSP.DAT
+QWEN35_KERNELS := $(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
+endif
+
+$(QWEN35_BIN): qwen35/Makefile qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld \
 		../../shared/tokenizer.asm ../../shared/constants.inc \
 		gpu_strings.inc build/.gsp-chip-$(GSP_CHIP) \
-		$(wildcard ../kernels/$(KERNEL_DIR)/qwen35-moe/*.asm ../kernels/$(KERNEL_DIR)/qwen35-moe/*.inc)
+		$(QWEN35_KERNELS)
 	$(MAKE) -C qwen35 GPU_ISA=$(KERNEL_DIR) TARGET_DEFINES="$(TARGET_DEFINES)"
 
-QWEN35_EFI_DEPS := loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/nasm.flags
+QWEN35_EFI_DEPS := loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* drivers/$(GPU_DRIVER)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) $(QWEN35_BIN) build/nasm.flags
 
-build/BOOTX64_QWEN35.EFI: $(QWEN35_EFI_DEPS) build/manifest.inc build/ga102_blobs.inc
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+build/BOOTX64_QWEN35.EFI: $(QWEN35_EFI_DEPS) $(EFI_PARTS)
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(QWEN35_DEFINES) -DQWEN35_BIN='"$(QWEN35_BIN)"' $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
 
@@ -169,15 +181,15 @@ build/engine-sim-slow.EFI: SIM_DEFINES := -DSIM_FAULT=1
 build/engine-sim-crash.EFI: SIM_DEFINES := -DSIM_FAULT=2
 build/engine-sim-hang.EFI: SIM_DEFINES := -DSIM_FAULT=3
 build/engine-sim%EFI: $(QWEN35_EFI_DEPS)
-	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -DGPU_SIM $(SIM_DEFINES) -f bin $< -o $@
+	nasm -Wall -Werror $(EFI_RELOC_FLAGS) $(BAREMETAL_DEFINES) -DQWEN35_BIN='"$(QWEN35_BIN)"' $(NASMFLAGS) -DGPU_SIM $(SIM_DEFINES) -f bin $< -o $@
 
 iso: build/BOOTX64_QWEN35.EFI
 	@if [ -z "$(GGUF)" ]; then echo "Usage: make iso GGUF=/path/to/model.gguf [PLE_GGUF=/path/to/ple.gguf] [TARGET=nvidia-ga10x] [ISO_OUT=out.iso]"; exit 1; fi
-	bash qwen35/pack_iso.sh "$(GGUF)" "$(ISO_OUT)" build/BOOTX64_QWEN35.EFI build/GSP.DAT "$(PLE_GGUF)"
+	bash qwen35/pack_iso.sh "$(GGUF)" "$(ISO_OUT)" build/BOOTX64_QWEN35.EFI $(QWEN35_GSP) "$(PLE_GGUF)"
 
 usb-img: build/BOOTX64_QWEN35.EFI
 	@if [ -z "$(GGUF)" ]; then echo "Usage: make usb-img GGUF=/path/to/model.gguf [PLE_GGUF=/path/to/ple.gguf] [TARGET=nvidia-ga10x] [USB_OUT=out-usb.img]"; exit 1; fi
-	bash qwen35/pack_usb.sh "$(GGUF)" "$(USB_OUT)" build/BOOTX64_QWEN35.EFI build/GSP.DAT "$(PLE_GGUF)"
+	bash qwen35/pack_usb.sh "$(GGUF)" "$(USB_OUT)" build/BOOTX64_QWEN35.EFI $(QWEN35_GSP) "$(PLE_GGUF)"
 
 # TARGET_DEFINES selects the target's GSP signature section in radix3.asm; the chip stamp
 # rebuilds these objects when TARGET switches between GA102 and AD102.

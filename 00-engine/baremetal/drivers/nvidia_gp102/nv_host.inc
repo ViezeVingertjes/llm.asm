@@ -141,6 +141,12 @@ nv_stub:
 ; Map the core where it is linked to, once -> eax = 1, or 0: something is there, or
 ; there is no memory
 nv_load:
+    cmp byte [nv_engine_ran],0
+    je .first
+    say k_nv_again                      ; other CPUs still run the engine's workers
+    xor eax,eax
+    ret
+.first:
     cmp byte [nv_loaded],0
     jne .loaded
     mov edi,NV_DATA_END-NV_DATA

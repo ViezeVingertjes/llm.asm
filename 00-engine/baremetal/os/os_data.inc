@@ -262,7 +262,7 @@ k_nc_drk:  db 'dark',0
 k_wm_chat_pre:   db ' CHAT :: ',0
 k_wm_def_model:  db 'llm.asm',0
 k_wm_sp:         db ' ',0
-k_wm_chip_pre:   db ' 64K | EFF:',0
+k_wm_chip_pre:   db ' ',GPU_CTX_TEXT,' | EFF:',0
 k_wm_chip_mid:   db ' | TOOLS:',0
 k_wm_on:         db 'ON',0
 k_wm_off:        db 'OFF',0
@@ -307,6 +307,7 @@ k_web_app_url1:  db ':8080/apps/',0
 k_app_flt_hdr:   db 'APP SANDBOX FAULT (OS SAFE):',0
 k_wm_foot_l:     db 'TAB:Switch Focus  F1:HUD  F2:Apps  F3:App  ESC:Chat',0
 k_wm_foot_r:     db '/reset /clear /effort /tools /apps /net /help',0
+K_WM_FOOT_R_LEN  equ $-k_wm_foot_r-1
 
 ; ============================================================================
 ; 4. App-FS Diagnostics & Starter Built-In C App ("sysmon")
@@ -497,7 +498,7 @@ k_io_port:         db '","port":8080,"apps":[',0
 ; TUI OS interactive strings & commands
 k_os_ban0:         db 'llm.asm OS :: ',0
 k_os_ban1:         db ' Online (', GPU_CARD, ')',10,0
-k_os_ban2:         db 'Self-Evolving Ring-0 OS | 64K FP16 KV | C Compiler | TAB:Focus F1-F3:Pane',10,0
+k_os_ban2:         db 'Self-Evolving Ring-0 OS | ',GPU_CTX_TEXT,' FP16 KV | C Compiler | TAB:Focus F1-F3:Pane',10,0
 k_os_smoke:        db 'Explain in two short sentences what a GPU is.',0
 k_os_you:          db 'You> ',0
 k_os_gt_sp:        db '> ',0

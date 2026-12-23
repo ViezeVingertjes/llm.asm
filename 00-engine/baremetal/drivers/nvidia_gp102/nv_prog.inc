@@ -51,6 +51,60 @@ nv_progs_run:
     pop rbx
     ret
 
+%ifdef QWEN35_ENGINE
+; rdi = stack for the core: run the engine and all that uses it, in this thread. It is a
+; program like the others, but it is linked to its place in low memory (ga102_run_qwen35).
+ENGINE_STACK    equ 32                  ; pages
+nv_engine_run:
+    push rbx
+    push rbp
+    mov byte [nv_engine_ran],1
+    mov [nv_prog_stack],rdi
+    mov edi,ENGINE_STACK
+    mov rsi,-1
+    call pages_alloc
+    test rax,rax
+    jz .no_memory
+    mov rbx,rax
+    mov dword [nv_prog_root],0
+    mov rax,GPU_LOW_VA_BASE
+    mov [nv_prog_top],rax
+    mov rbp,rsp
+    lea rsp,[rbx+ENGINE_STACK*4096]
+    call os_enable_console_access       ; the core has done so already, if all went well
+    call ga102_run_qwen35
+    mov rsp,rbp
+    call nv_prog_clean
+    mov rdi,rbx
+    mov esi,ENGINE_STACK
+    call pages_free
+.ret:
+    pop rbp
+    pop rbx
+    ret
+.no_memory:
+    nv_say k_nv_no_memory
+    jmp .ret
+%endif
+
+; The program has ended: undo its mappings, and free all that the core has for it
+nv_prog_clean:
+    mov rdi,GPU_LOW_VA_BASE             ; the program takes addresses in ascending order
+    mov rsi,[nv_prog_top]
+    call also_unmap
+    mov eax,[nv_prog_root]
+    test eax,eax
+    jz .ret
+    lea rdi,[nv_ops]
+    mov dword [rdi],NV_OP_FREE
+    mov [rdi+8],eax
+    mov dword [rdi+12],0
+    mov [rdi+16],eax
+    mov dword [rdi+20],0
+    call nv_op
+.ret:
+    ret
+
 ; rdi = program, esi = its bytes -> eax = what it ended with, or -1: could not start
 nv_prog_run:
     push rbx
@@ -102,20 +156,7 @@ nv_prog_run:
     pop r14
     pop rbx
     mov r15d,edi
-    mov rdi,GPU_LOW_VA_BASE             ; the program takes addresses in ascending order
-    mov rsi,[nv_prog_top]
-    call also_unmap
-    mov eax,[nv_prog_root]
-    test eax,eax
-    jz .unmap
-    lea rdi,[nv_ops]                    ; and with it all that it has
-    mov dword [rdi],NV_OP_FREE
-    mov [rdi+8],eax
-    mov dword [rdi+12],0
-    mov [rdi+16],eax
-    mov dword [rdi+20],0
-    call nv_op
-.unmap:
+    call nv_prog_clean
     mov rdi,[r14+PROG_BASE]
     mov rdx,rbx
     call pages_unmap
@@ -202,7 +243,7 @@ nv_syscall:
 
 .clock:                                 ; (which, seconds and nanoseconds *)
     push rsi
-    call thread_yield                   ; it may be waiting: let the others run
+    call thread_yield_if                ; it may be waiting: let the others run
     call nv_now_ns
     pop rsi
     xor edx,edx
@@ -234,6 +275,8 @@ nv_syscall:
     jmp .ret
 
 .ioctl:                                 ; (file, request, parameters *)
+    call on_started_cpu                 ; the core and its threads are the boot CPU's
+    jc .wrong_cpu
     cmp esi,IOCTL_NV_RM_ALLOC
     je .alloc
     cmp esi,IOCTL_NV_CARD_INFO
@@ -249,6 +292,9 @@ nv_syscall:
     cmp r8,rax
     jb .find
     mov rax,-25                         ; ENOTTY
+    jmp .ret
+.wrong_cpu:
+    mov rax,-1                          ; EPERM
     jmp .ret
 .found:                                 ; the core takes the same structure
     mov eax,[r8+4]

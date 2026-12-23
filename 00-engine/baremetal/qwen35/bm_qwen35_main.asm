@@ -13,6 +13,26 @@ default rel
 
 %include "../gpu_strings.inc"   ; GPU_CARD etc., per TARGET_DEFINES
 
+%ifdef GPU_TARGET_GP102
+; The Pascal engine, with its own driver: kernels/sm61
+%include "nvrm_consts.inc"
+%include "nvrm_consts_sm61.inc"
+%include "nvrm_defs.inc"
+%include "pb_sm61.inc"
+extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_submit_copy,gpu_wait_u64,gpu_dma_copy,g_gpu,rm_control
+extern sys_write_str,sys_print_u64,exp_f64
+global bm_linux_syscall
+%define CHUNK 64
+%define BM_PREFILL_STEP CHUNK
+BM_MAX_SEQ equ GPU_MAX_SEQ              ; 640 MiB for a 35B; more takes room from the experts
+
+; What a worker does when it has had nothing to do for a while: see bm_rest
+%macro SPIN_IDLE 2
+    lea rax,[%1]
+    mov edx,%2
+    call bm_rest
+%endmacro
+%else
 %define CHUNK 512
 ; Prefill runs in steps of at most BM_PREFILL_STEP tokens (buffers stay CHUNK
 ; sized). The SM86 prefill kernels give run-to-run different (wrong) results when
@@ -62,6 +82,7 @@ extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gem
 %ifndef NO_DELTA_WY
 extern k_delta_gates_log_precompute,k_delta_chunk_prep,k_delta_chunk_state
 %endif
+%endif
 
 ; Bare-metal environment table passed by BOOTX64.EFI in RDI
 %define ENV_GGUF_BASE       0
@@ -95,6 +116,12 @@ extern k_delta_gates_log_precompute,k_delta_chunk_prep,k_delta_chunk_state
 %define ENV_PLE_BASE        224
 %define ENV_PLE_SIZE        232
 %define ENV_FATAL           240
+; Only with NVIDIA's driver core (GP102)
+%define ENV_SYSCALL         248
+%define ENV_FREE_CORES      256
+%define ENV_CPU_START       264
+%define ENV_VRAM_LEFT       272         ; qword: free bytes, for the panels
+%define ENV_PSTATE          280         ; qword: pstate_mask, for the panels
 
 ; Shared HUD metrics struct offsets (matches ui/tui_hud.inc)
 %define HM_CTX_POS          0
@@ -165,10 +192,14 @@ bm_qwen35_entry:
     fninit
 
     ; Default engine configuration (auto-sized FP16 KV up to 64K, IMMA Tensor Cores)
+%ifdef GPU_TARGET_GP102
+    mov qword [max_seq],BM_MAX_SEQ
+%else
     mov byte [use_imma],1
     mov byte [kv_half],1
-    mov dword [device],0
     mov qword [max_seq],8192
+%endif
+    mov dword [device],0
     mov qword [gen_count],192
     mov byte [no_think],1
     mov byte [raw_mode],0
@@ -192,6 +223,7 @@ bm_qwen35_entry:
     call sys_write_str
     lea rdi,[k_dummy_path]
     call gg_open
+%ifndef GPU_TARGET_GP102
     mov rax,[bm_env_ptr]
     mov rdi,[rax+ENV_PLE_BASE]
     mov rsi,[rax+ENV_PLE_SIZE]
@@ -201,12 +233,14 @@ bm_qwen35_entry:
     jz .bm_no_ple
     call gg_parse_ple_mem
 .bm_no_ple:
+%endif
 
     lea rdi,[k_bm_init]
     call sys_write_str
     call graph_init
     call bm_extract_gguf_meta
 
+%ifndef GPU_TARGET_GP102
     ; Auto-size max_seq (64K -> 32K -> 16K -> 8K -> 4K -> 2K) to exact free VRAM!
     mov rax,[bm_env_ptr]
     mov rbx,[rax+ENV_VRAM_FREE]
@@ -253,6 +287,7 @@ bm_qwen35_entry:
     imul rax,rcx
     shl rax,1                           ; FP16 KV bytes per K or V buffer
     mov [kv_bytes],rax
+%endif
 
     call tokenizer_init
     ; Optional non-fatal lookup of native <tool_response> / </tool_response> special IDs
@@ -282,7 +317,22 @@ bm_qwen35_entry:
 
     lea rdi,[k_bm_alloc]
     call sys_write_str
+%ifdef GPU_TARGET_GP102
+    mov rax,[bm_env_ptr]                ; the experts that are not on the card
+    call [rax+ENV_FREE_CORES]
+    mov [worker_count],rax
+%endif
     call graph_alloc
+%ifdef GPU_TARGET_GP102
+    call vram_free
+    mov rcx,[bm_env_ptr]
+    mov rcx,[rcx+ENV_VRAM_LEFT]
+    mov [rcx],rax
+    mov rcx,[bm_env_ptr]
+    mov rcx,[rcx+ENV_PSTATE]
+    lea rax,[pstate_mask]
+    mov [rcx],rax
+%endif
 
     lea rdi,[k_bm_ready]
     call sys_write_str
@@ -301,7 +351,11 @@ bm_qwen35_entry:
     test rcx,rcx
     setnz dl
     mov [rbx+HM_IS_35B],edx
+%ifdef GPU_TARGET_GP102
+    mov rax,[weight_bytes]
+%else
     mov rax,[data_bytes]
+%endif
     shr rax,20
     mov [rbx+HM_WTS_MB],rax
     mov [bm_wts_mb],rax
@@ -883,6 +937,87 @@ bm_prefill_ids:
 ; ============================================================================
 ; Bare-Metal Shims replacing nvrm.o & syscalls.o (ZERO Linux syscalls!)
 ; ============================================================================
+%ifdef GPU_TARGET_GP102
+; The driver makes Linux system calls: all registers but rax, rcx and r11 stay
+bm_linux_syscall:
+    mov r11,[bm_env_ptr]
+    jmp [r11+ENV_SYSCALL]
+
+sys_clock_ns:                           ; only for statistics that nobody prints here
+    xor eax,eax
+    ret
+
+; -> eax = 1 << the P-state of the card, or 0. For the boot CPU only, as all of rm_control.
+pstate_mask:
+    push 0
+    mov edi,[g_gpu+GPU_HSUBDEV]
+    mov esi,0x20802068                  ; NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE
+    mov rdx,rsp
+    mov ecx,4
+    call rm_control
+    pop rcx
+    test eax,eax
+    mov eax,0
+    cmovz eax,ecx
+    ret
+
+; workers_start(rdi = function, esi = n): it runs on n CPUs, for good, with edi = 0 .. n-1.
+; The first ones get a core of their own.
+workers_start:
+    push rbx
+    push rbp
+    push r12
+    mov r12,rdi
+    mov ebp,esi
+    xor ebx,ebx
+.next:
+    cmp ebx,ebp
+    jae .done
+    mov rdi,r12
+    mov esi,ebx
+    mov rax,[bm_env_ptr]
+    call [rax+ENV_CPU_START]
+    test eax,eax
+    jz .done                            ; without an uploader the cache stays as it is
+    inc ebx
+    jmp .next
+.done:
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; Sleep until the dword at rax is no longer edx, or for less long; preserves rbx, rbp, r12-r15
+bm_rest:
+    push rbx
+    push rax
+    push rdx
+    mov eax,1
+    cpuid
+    bt ecx,3                            ; MONITOR and MWAIT
+    pop rsi
+    pop rdi
+    jnc .spin
+    mov rax,rdi
+    xor ecx,ecx
+    xor edx,edx
+    monitor
+    cmp [rdi],esi
+    jne .ret
+    xor eax,eax
+    mwait
+.ret:
+    pop rbx
+    ret
+.spin:
+    mov ecx,1000
+.pause:
+    pause
+    dec ecx
+    jnz .pause
+    pop rbx
+    ret
+%else
 gpu_init:
     xor eax,eax
     ret
@@ -907,6 +1042,7 @@ gpu_fill_qmd_base:
     mov r10,rcx
     mov rax,[bm_env_ptr]
     jmp [rax+ENV_GPU_FILL_QMD]
+%endif
 
 bm_emit:
     push rcx
@@ -986,6 +1122,7 @@ sys_write_all:
     pop rbx
     ret
 
+%ifndef GPU_TARGET_GP102
 sys_write_str:
     push rdi
     call str_len
@@ -1025,6 +1162,7 @@ sys_print_u64:
     pop rcx
     pop rbx
     ret
+%endif
 
 str_len:
     xor eax,eax
@@ -1066,8 +1204,13 @@ k_tok_tr_close: db '</tool_response>'
 newline:        db 10,0
 k_bm_open:      db 'M3-Engine: Parsing GGUF v3 header in RAM...',10,0
 k_bm_init:      db 'M3-Engine: Building graph geometry & BPE tokenizer...',10,0
+%ifdef GPU_TARGET_GP102
+k_bm_upload:    db 'Engine: copying the weights to the ', GPU_CARD, '...',10,0
+k_bm_alloc:     db 'Engine: filling the rest of its memory with experts...',10,0
+%else
 k_bm_upload:    db 'M3-Engine: Uploading weights -> ', GPU_CARD, ' GDDR6X via 0xC7B5 DMA...',10,0
 k_bm_alloc:     db 'M3-Engine: Packing IMMA Q8 views, DeltaNet/KV states & decode graph...',10,0
+%endif
 k_bm_ready:     db '*** BARE-METAL LLM ENGINE READY ON REAL ', GPU_CARD, ' (ZERO LINUX!) ***',10,0
 
 section .bss
@@ -1109,8 +1252,12 @@ section .bss
 
 ; Include the EXACT unmodified battle-tested Qwen3.5/3.6 MoE engine modules!
 %include "gguf_qwen35.asm"
+%ifdef GPU_TARGET_GP102
+%include "graph.asm"
+%else
 %include "host_device.asm"
 %include "host_graph.asm"
+%endif
 %include "host_tokenizer.asm"
 %include "host_sampling.asm"
 section .bss

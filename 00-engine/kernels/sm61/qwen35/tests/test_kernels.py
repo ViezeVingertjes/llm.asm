@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Run the Pascal kernels of the Qwen3.5 engine on the card, under Linux, against a
+float64 reference in plain Python.
+
+usage: test_kernels.py KERNELS.cubin KERNELS.inc [name part]
+
+Needs NVIDIA's driver (libcuda.so.1) and an sm_61 card, nothing else. A float matches
+when |gpu - ref| / (|ref| + 1) <= tol.
+"""
+import ctypes as C
+import math
+import re
+import struct
+import sys
+
+import reference as tp
+
+ALL = 0xFFFFFFFF
+
+
+class Card:
+    def __init__(self, cubin):
+        self.l = C.CDLL("libcuda.so.1")
+        self.ck(self.l.cuInit(0))
+        dev, ctx, self.mod = C.c_int(), C.c_void_p(), C.c_void_p()
+        self.ck(self.l.cuDeviceGet(C.byref(dev), 0))
+        self.ck(self.l.cuCtxCreate_v2(C.byref(ctx), 4, dev))       # block on wait
+        with open(cubin, "rb") as f:
+            self.image = f.read()
+        self.ck(self.l.cuModuleLoadData(C.byref(self.mod), self.image))
+
+    @staticmethod
+    def ck(r):
+        if r:
+            raise RuntimeError(f"CUDA error {r}")
+
+    def alloc(self, size):
+        p = C.c_uint64()
+        self.ck(self.l.cuMemAlloc_v2(C.byref(p), C.c_size_t(size)))
+        return p.value
+
+    def free(self, p):
+        self.ck(self.l.cuMemFree_v2(C.c_uint64(p)))
+
+    def put(self, p, data):
+        self.ck(self.l.cuMemcpyHtoD_v2(C.c_uint64(p), bytes(data), C.c_size_t(len(data))))
+
+    def get(self, p, size):
+        b = C.create_string_buffer(size)
+        self.ck(self.l.cuMemcpyDtoH_v2(b, C.c_uint64(p), C.c_size_t(size)))
+        return b.raw
+
+    def launch(self, name, grid, block, args, wait=True):
+        fn = C.c_void_p()
+        self.ck(self.l.cuModuleGetFunction(C.byref(fn), self.mod, name.encode()))
+        buf, size = C.create_string_buffer(bytes(args), len(args)), C.c_size_t(len(args))
+        extra = (C.c_void_p * 5)(1, C.cast(buf, C.c_void_p), 2, C.cast(C.byref(size), C.c_void_p), 0)
+        self.ck(self.l.cuLaunchKernel(fn, *grid, block, 1, 1, 0, None, None, extra))
+        if wait:
+            self.ck(self.l.cuCtxSynchronize())
+
+
+class Cases(tp.Pack):
+    """Collects cases; the generators ask k for the kernels that exist."""
+    def __init__(self, inc):
+        super().__init__()
+        for m in re.finditer(r"^(k_\w+)_(BLOCK|PARAMS) equ (\d+)", open(inc).read(), re.M):
+            self.k.setdefault(m[1], {})[m[2]] = int(m[3])
+
+
+def run(card, case):
+    name, k, grid, tol, args, bufs = case
+    args, mem = bytearray(args), []
+    kernel = k["name"]
+    grid = (*grid, 1, 1)[:3]
+    for b in bufs:
+        init, exp = b.get("init"), b.get("expect")
+        size = b.get("size") or len(init if init is not None else exp)
+        at = card.alloc(size + 256)
+        card.put(at, (init if init is not None else bytes(size)) + b"\xee" * 256)
+        mem.append((at, size))
+        for key in ("arg", "arg2"):
+            if b.get(key) is not None:
+                struct.pack_into("<Q", args, b[key], at)
+        for off, target, delta in b.get("points", ()):      # an address inside this buffer
+            card.put(at + off, struct.pack("<Q", mem[target][0] + delta))
+    card.launch(kernel, grid, k["BLOCK"], args[:k["PARAMS"]])
+    worst = 0.0
+    for b, (at, size) in zip(bufs, mem):
+        got = card.get(at, size + 256)
+        if got[size:] != b"\xee" * 256:
+            worst = math.inf
+        exp = b.get("expect")
+        if exp is not None:
+            fmt = {tp.CMP_F32: "f", tp.CMP_F16: "e", tp.CMP_U32: "I"}[b.get("flags", 0) & 0x30]
+            for g, e in zip(struct.iter_unpack("<" + fmt, got[:len(exp)]), struct.iter_unpack("<" + fmt, exp)):
+                d = abs(g[0] - e[0]) / (abs(e[0]) + 1)
+                worst = max(worst, d) if d == d else math.inf
+        elif b.get("init") is not None and got[:size] != b["init"] and not b.get("points"):
+            worst = math.inf            # an input was written
+        card.free(at)
+    return worst, tol
+
+
+# ---- cases that the shared pack does not have
+def t_rms(p, dim, nb):
+    eps = 1e-6
+    x, w = p.u(nb * dim, -2, 2), p.u(dim, 0.5, 1.5)
+    exp = []
+    for t in range(nb):
+        s = x[t * dim:(t + 1) * dim]
+        r = 1 / math.sqrt(sum(v * v for v in s) / dim + eps)
+        exp += [v * r * c for v, c in zip(s, w)]
+    p.case(f"k_rmsnorm_256 {dim}", "k_rmsnorm_256", (nb, 1), [(0x18, "I", dim), (0x1c, "f", eps), (0x20, "f", 1 / dim)],
+           [dict(init=tp.pf(x), arg=0), dict(init=tp.pf(w), arg=8), dict(expect=tp.pf(exp), arg=0x10)])
+
+
+def t_add(p, n):
+    a, b = p.u(n), p.u(n)
+    p.case("k_vec_add_128", "k_vec_add_128", ((n + 511) // 512, 1), [(0x18, "I", n)],
+           [dict(init=tp.pf(a), arg=0), dict(init=tp.pf(b), arg=8), dict(expect=tp.pf([x + y for x, y in zip(a, b)]), arg=0x10)])
+
+
+def t_to_host(p, n, m):
+    x, ids, prob = p.u(n), [p.rng.randrange(256) for _ in range(m)], p.u(m)
+    p.case("k_to_host", "k_to_host", ((n + 1023) // 1024, 1), [(0x30, "I", n), (0x34, "I", m)],
+           [dict(init=tp.pf(x), arg=0), dict(init=tp.pu(ids), arg=8), dict(init=tp.pf(prob), arg=0x10), dict(expect=tp.pf(x), arg=0x18),
+            dict(expect=tp.pu(ids), arg=0x20, flags=tp.CMP_U32), dict(expect=tp.pf(prob), arg=0x28)], tol=0)
+
+
+def t_f32(p, m, k, nb, extra):
+    w, x, w1 = p.u(m * k), p.u(nb * k), p.u(k)
+    rows = [w[r * k:(r + 1) * k] for r in range(m)]
+    exp = [v for t in range(nb) for v in tp.gemv_ref(rows, x[t * k:(t + 1) * k])]
+    bufs = [dict(init=tp.pf(w), arg=0), dict(init=tp.pf(x), arg=8), dict(expect=tp.pf(exp), arg=0x10)]
+    if extra:
+        bufs += [dict(init=tp.pf(w1), arg=0x28),
+                 dict(expect=tp.pf([tp.gemv_ref([w1], x[t * k:(t + 1) * k])[0] for t in range(nb)]), arg=0x30)]
+    p.case(f"k_gemv_f32_4w {m}x{k} +{extra}", "k_gemv_f32_4w", (m + extra, nb), [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", 4 * k)], bufs)
+
+
+def t_argmax(p, vocab, win, later):
+    v = p.u(vocab, -5, 5)
+    v[win] = v[later] = 9.0
+    pairs = []
+    for g in range(128):
+        ids = [i for i in range(vocab) if (i >> 8) % 128 == g]
+        b = max(ids, key=lambda i: (v[i], -i)) if ids else ALL
+        pairs.append((v[b] if ids else -math.inf, b))
+    scratch = b"".join(struct.pack("<fI", *q) for q in pairs)
+    p.case(f"k_argmax_fast_p1 {vocab}", "k_argmax_fast_p1", (128, 1), [(0x10, "I", vocab)],
+           [dict(init=tp.pf(v), arg=0), dict(expect=scratch, arg=8, flags=tp.CMP_U32)], tol=0)
+    p.case("k_argmax_fast_p2", "k_argmax_fast_p2", (1, 1), [(0x10, "I", 128)],
+           [dict(init=scratch, arg=0), dict(expect=tp.pu([win]), arg=8, flags=tp.CMP_U32)], tol=0)
+
+
+def t_experts(p, down, n, k_in, nb, topk, missing):
+    """gate_up and down of one layer; the table leads from an expert to its place."""
+    ne = 9
+    size = n * k_in // 256 * 144
+    up, dn = size, 2 * size
+    ids = [i for t in range(nb) for i in p.rng.sample(range(ne), topk)]
+    slots = list(range(ne))
+    p.rng.shuffle(slots)
+    exp, blob = {}, {}
+    for e in range(ne):
+        g, wg = tp.kq_rows(p, "q4k", n, k_in)
+        u, wu = tp.kq_rows(p, "q4k", n, k_in)
+        d, wd = tp.kq_rows(p, down, k_in, n)
+        blob[slots[e]], exp[e] = g + u + d, (wg, wu, wd)
+    esize = len(blob[0])
+    raw = b"".join(blob[s] for s in range(ne))
+    table = dict(init=bytes(8 * ne), arg=0, points=[(8 * e, 0, slots[e] * esize) for e in range(ne) if e not in missing])
+    x, prob, h = p.u(nb * k_in), p.u(nb * topk, 0.05, 0.6), p.u(nb * topk * n)
+    y0, y, out = p.u(nb * k_in), [], []
+    old = p.u(nb * topk * n)
+    for t in range(nb):
+        s = [0.0] * k_in
+        for z in range(topk):
+            e, at = ids[t * topk + z], (t * topk + z) * n
+            if e in missing:
+                y += old[at:at + n]
+                continue
+            wg, wu, wd = exp[e]
+            xs = x[t * k_in:(t + 1) * k_in]
+            y += [tp.silu(a) * b for a, b in zip(tp.gemv_ref(wg, xs), tp.gemv_ref(wu, xs))]
+            pr = prob[t * topk + z]
+            s = [a + pr * b for a, b in zip(s, tp.gemv_ref(wd, h[at:at + n]))]
+        out += [a + b for a, b in zip(s, y0[t * k_in:])]
+    tag = f"n={n} miss={len(missing)}"
+    p.case(f"k_moe_gate_up_q4k {tag}", "k_moe_gate_up_q4k", ((n + 15) // 16, topk, nb),
+           [(0x20, "I", n), (0x24, "I", k_in), (0x28, "I", k_in // 256 * 144), (0x2c, "I", topk), (0x30, "I", up)],
+           [dict(init=raw), table, dict(init=tp.pf(x), arg=8), dict(init=tp.pf(old), expect=tp.pf(y), arg=0x10),
+            dict(init=tp.pu(ids), arg=0x18)], tol=2e-4)
+    p.case(f"k_moe_down_{down} {tag}", f"k_moe_down_{down}", ((k_in + 15) // 16, nb),
+           [(0x28, "I", k_in), (0x2c, "I", n), (0x30, "I", n // 256 * tp.KQ[down][0]), (0x34, "I", topk), (0x38, "I", 1), (0x3c, "I", dn)],
+           [dict(init=raw), table, dict(init=tp.pf(h), arg=8), dict(init=tp.pf(y0), expect=tp.pf(out), arg=0x10),
+            dict(init=tp.pu(ids), arg=0x18), dict(init=tp.pf(prob), arg=0x20)], tol=2e-4)
+
+
+def all_cases(p):
+    t_rms(p, 2048, 2)
+    t_rms(p, 1000, 1)
+    t_add(p, 2048)
+    t_to_host(p, 6144, 24)
+    t_f32(p, 40, 2048, 2, 1)
+    t_f32(p, 3, 1024, 1, 0)
+    t_argmax(p, 50000, 31337, 44000)
+    t_argmax(p, 1000, 3, 999)
+    tp.t_router_topk(p)
+    for kind in ("q4k", "q6k"):
+        for m, k, nb, flags in ((13, 512, 2, 1), (32, 2048, 1, 0), (37, 2048, 1, 0), (19, 2304, 1, 1), (5, 256, 1, 2), (32, 4096, 2, 3)):
+            tp.t_gemv(p, kind, m, k, nb, flags)
+        for m, k, nb, flags in ((13, 512, 6, 1), (9, 3584, 3, 0), (40, 2048, 5, 3)):
+            tp.t_gemv(p, kind, m, k, nb, flags, batched=True)
+        t_experts(p, kind, 256, 512, 1, 8, ())
+        t_experts(p, kind, 256, 512, 2, 3, (1, 4))
+        t_experts(p, kind, 512, 512, 1, 8, (0, 2, 5))
+    tp.t_vec_gate(p, "k_swiglu", 70, 2)
+    tp.t_vec_gate(p, "k_shared_gate", 45, 2)
+    tp.t_embed_q4k(p, 4096)
+    tp.t_embed_q4k(p, 256)
+    tp.t_rms_swiglu(p)
+    tp.t_conv4(p, 1)
+    tp.t_conv4(p, 20)
+    tp.t_delta(p)
+    tp.t_qk(p, True, 4, 2, 256, 64, 2, 5)
+    tp.t_attn(p, True, 4, 2, 256, 2, 300)
+    tp.t_attn(p, True, 2, 1, 256, 1, 2)
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    p = Cases(sys.argv[2])
+    for n, v in p.k.items():
+        v["name"] = n
+    all_cases(p)
+    part = sys.argv[3] if len(sys.argv) > 3 else ""
+    card, bad, tested = Card(sys.argv[1]), 0, set()
+    for case in p.cases:
+        if part not in case[0]:
+            continue
+        worst, tol = run(card, case)
+        tested.add(case[1]["name"])
+        ok = worst <= tol
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {case[0]:34} worst {worst:.2e}  limit {tol:.0e}", flush=True)
+    left = sorted(set(p.k) - tested)
+    if left and not part:
+        print("FAIL no case for:", *left)
+        bad += 1
+    print(f"{len(p.cases)} cases, {bad} bad")
+    return bad != 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -7,9 +7,16 @@
 ; All colors are read live from `os_theme` in RAM (os/theme.inc)!
 ; ============================================================================
 
+%include "gpu_strings.inc"
+
 ; GA102 BAR0 & R610 GSP-RM live telemetry constants
 %define NV_THERM_TSENSOR    0x00020460
 %define NV_PGRAPH_STATUS    0x00400700
+%ifdef GPU_TARGET_GP102
+%define HUD_REGS            nv_regs     ; gpu_bar0 is for our own drivers
+%else
+%define HUD_REGS            gpu_bar0
+%endif
 %define M2_CTRL_PERF_PSTATE 0x20802068
 %define M2_CTRL_THERM_EXEC2 0x20808513
 %define THERM_OP_READ_SENS  0x00001500
@@ -328,6 +335,17 @@ fb_text1x_clip:
     pop r13
     pop r12
     pop rbx
+    ret
+
+fb_text1x_width:                        ; rdx = zstr -> eax = pixels
+    xor eax,eax
+.next:
+    cmp byte [rdx+rax],0
+    je .end
+    inc eax
+    jmp .next
+.end:
+    shl eax,3
     ret
 
 ; ----------------------------------------------------------------------------
@@ -703,8 +721,12 @@ tui_draw_spark:
     call fb_text1x
 
     xor r12d,r12d
+    mov eax,[rsp+24]                    ; up to the right edge
+    imul eax,r14d
     mov r13d,[rsp+0]
-    add r13d,30
+    add r13d,[rsp+8]
+    sub r13d,2
+    sub r13d,eax
 .bar:
     cmp r12d,[rsp+24]
     jae .done
@@ -816,6 +838,39 @@ tui_probe_hw_info:
     pop rbx
     ret
 
+%ifdef GPU_TARGET_GP102
+; The P-state, of NVIDIA's core through the engine. tui_push_gpu_sample has the rest.
+tui_query_hw:
+    mov rax,[nv_pstate_fn]
+    test rax,rax
+    jz .ret
+    cmp byte [engine_dead],0            ; the card may not answer
+    jne .ret
+    push rbx
+    mov bl,[draw_enabled]
+    mov byte [draw_enabled],0
+    call rax                            ; -> eax = 1 << P-state, or 0
+    mov [draw_enabled],bl
+    pop rbx
+    bsf ecx,eax
+    jz .ret
+    mov [hud_pstate_num],ecx
+.ret:
+    ret
+
+; Count whether the GPU is busy at this moment: engine_serve calls this all the time
+; while the engine works
+gpu_sample:
+    mov rax,[nv_regs]
+    test rax,rax
+    jz .ret
+    inc qword [hud_wait_tot]
+    mov eax,[rax+NV_PGRAPH_STATUS]
+    and eax,1
+    add [hud_wait_busy],rax
+.ret:
+    ret
+%else
 tui_query_hw:
     cmp qword [gpu_bar0],0              ; no GPU to ask
     je .ret
@@ -893,6 +948,8 @@ tui_query_pstate:
     pop rbx
     ret
 
+%endif
+
 tui_tick_uptime:
     push rdx
     mov dx,[timer_port]
@@ -915,7 +972,7 @@ tui_push_gpu_sample:
     push rdx
     push rdi
     push rsi
-    mov rbx,[gpu_bar0]
+    mov rbx,[HUD_REGS]
     test rbx,rbx
     jz .no_t
     mov eax,[rbx+NV_THERM_TSENSOR]
@@ -967,7 +1024,7 @@ tui_push_tps_sample:
     mov eax,edi
     imul eax,100
     xor edx,edx
-    mov ecx,2500
+    mov ecx,GPU_TPS_MAX*10
     div ecx
     cmp eax,100
     jbe .ok
@@ -1171,6 +1228,27 @@ tui_draw_hud_cards:
 ; tui_hud_refresh_cards() - Redraws dynamic metrics inside Right-Pane HUD cards
 ; (Only called when wm_right_mode == WM_MODE_HUD!)
 ; ----------------------------------------------------------------------------
+tui_draw_pct:                           ; "NNN%" at the right edge: edi = value, esi = y, ecx = colour
+    push rsi
+    push rcx
+    mov esi,edi
+    lea rdi,[hud_str_buf]
+    mov edx,3
+    mov cl,' '
+    call tui_fmt_u64
+    pop rcx
+    mov esi,[rsp]
+    mov edi,HUD_IN_X+HUD_IN_W-4*8
+    lea rdx,[hud_str_buf]
+    mov r8d,[os_theme+TH_BG_PANEL]
+    call fb_text1x
+    pop rsi
+    mov edi,HUD_IN_X+HUD_IN_W-8
+    lea rdx,[k_hud_pct]
+    mov ecx,[os_theme+TH_MUTED]
+    mov r8d,[os_theme+TH_BG_PANEL]
+    jmp fb_text1x
+
 tui_hud_refresh_cards:
     push rbx
     push rbp
@@ -1235,7 +1313,7 @@ tui_hud_refresh_cards:
     mov ecx,ebx
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
-    mov edi,886
+    mov edi,882
     mov esi,168
     lea rdx,[k_hud_degc]
     mov ecx,ebx
@@ -1254,7 +1332,7 @@ tui_hud_refresh_cards:
     mov ecx,12
     mov r9d,ebx
     call tui_draw_seg_bar
-    mov edi,1216
+    mov edi,1222
     mov esi,168
     lea rdx,[k_hud_95c]
     mov ecx,[os_theme+TH_DIM]
@@ -1286,23 +1364,10 @@ tui_hud_refresh_cards:
     mov r9d,ebx
     call tui_draw_seg_bar
 
-    lea rdi,[hud_str_buf]
-    movzx esi,byte [hud_cur_gpu_pct]
-    mov edx,3
-    mov cl,' '
-    call tui_fmt_u64
-    mov edi,1204
+    movzx edi,byte [hud_cur_gpu_pct]
     mov esi,221
-    lea rdx,[hud_str_buf]
     mov ecx,ebx
-    mov r8d,[os_theme+TH_BG_PANEL]
-    call fb_text1x
-    mov edi,1230
-    mov esi,221
-    lea rdx,[k_hud_pct]
-    mov ecx,[os_theme+TH_MUTED]
-    mov r8d,[os_theme+TH_BG_PANEL]
-    call fb_text1x
+    call tui_draw_pct
 
     mov edi,HUD_IN_X
     mov esi,239
@@ -1366,25 +1431,12 @@ tui_hud_refresh_cards:
     mov ecx,13
     mov r8d,ebx
     call tui_draw_seg_bar
-    pop r9
+    pop rbp
 
-    lea rdi,[hud_str_buf]
-    mov esi,ebx
-    mov edx,3
-    mov cl,' '
-    call tui_fmt_u64
-    mov edi,1204
+    mov edi,ebx
     mov esi,386
-    lea rdx,[hud_str_buf]
-    mov ecx,r9d
-    mov r8d,[os_theme+TH_BG_PANEL]
-    call fb_text1x
-    mov edi,1230
-    mov esi,386
-    lea rdx,[k_hud_pct]
-    mov ecx,[os_theme+TH_MUTED]
-    mov r8d,[os_theme+TH_BG_PANEL]
-    call fb_text1x
+    mov ecx,ebp
+    call tui_draw_pct
 
     mov edi,HUD_IN_X
     mov esi,406
@@ -1461,7 +1513,7 @@ tui_hud_refresh_cards:
     call fb_box
 
     mov ebp,HUD_IN_X+1
-    mov rax,[q35_hud_metrics+HM_WTS_MB]
+    mov rax,[q35_hud_metrics+HM_WTS_MB] ; on the card
     imul rax,434
     xor edx,edx
     div r13
@@ -1569,7 +1621,7 @@ tui_hud_refresh_cards:
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
 
-    mov edi,1112
+    mov edi,1158
     mov esi,515
     lea rdx,[k_hud_peak]
     mov ecx,[os_theme+TH_DIM]
@@ -1578,9 +1630,11 @@ tui_hud_refresh_cards:
     lea rdi,[hud_str_buf]
     mov rsi,[q35_hud_metrics+HM_PEAK_TPS10]
     call tui_fmt_fixed1
-    mov edi,1160
-    mov esi,515
     lea rdx,[hud_str_buf]
+    call fb_text1x_width
+    mov edi,HUD_IN_X+HUD_IN_W           ; up to the edge
+    sub edi,eax
+    mov esi,515
     mov ecx,[os_theme+TH_AMBER]
     mov r8d,[os_theme+TH_BG_PANEL]
     call fb_text1x
@@ -1621,23 +1675,10 @@ tui_hud_refresh_cards:
     mov r9d,[os_theme+TH_TEAL]
     call tui_draw_seg_bar
 
-    lea rdi,[hud_str_buf]
-    mov esi,ebx
-    mov edx,3
-    mov cl,' '
-    call tui_fmt_u64
-    mov edi,1204
+    mov edi,ebx
     mov esi,590
-    lea rdx,[hud_str_buf]
     mov ecx,[os_theme+TH_TEAL]
-    mov r8d,[os_theme+TH_BG_PANEL]
-    call fb_text1x
-    mov edi,1230
-    mov esi,590
-    lea rdx,[k_hud_pct]
-    mov ecx,[os_theme+TH_MUTED]
-    mov r8d,[os_theme+TH_BG_PANEL]
-    call fb_text1x
+    call tui_draw_pct
 
     mov edi,HUD_IN_X
     mov esi,610

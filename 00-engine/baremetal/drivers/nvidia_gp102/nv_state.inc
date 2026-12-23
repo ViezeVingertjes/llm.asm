@@ -9,6 +9,10 @@ nv_data:        resq 1                  ; .data of the core as it was at first
 nv_rsdp:        resd 1                  ; copy of the ACPI RSDP, below 4 GiB
 nv_run:         resd 1                  ; number of the session
 nv_loaded:      resb 1
+nv_engine_ran:  resb 1
+reserve_align 8
+nv_regs:        resq 1                  ; BAR 0 while the engine runs: the panels only read
+nv_pstate_fn:   resq 1                  ; set by the engine
 reserve_align 8
 nv_session_state:                       ; nv_reset clears the below
 nv_ctl:         resb NV_STATE_SIZE      ; the control device: no card
