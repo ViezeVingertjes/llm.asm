@@ -21,6 +21,9 @@ tables_acquire:
     ret
 
 tables_release:
+    ; A CPU that looks in the tables does not see its own stores that are still on their
+    ; way, and Haswell then reports a page that is not mapped
+    mfence
     spin_release tables_lock
 .ret:
     ret
