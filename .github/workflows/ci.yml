@@ -258,11 +258,11 @@ jobs:
         working-directory: 00-engine/kernels/sm86/dense
         run: make -j2 BUILD=build/sm120 SASS_DEFINES=-DSASS_SM120 verify-sse2
 
-  # Check the SM37 (Tesla K80) SASS toolchain against a pinned CUDA 11.4
-  # nvdisasm and ptxas. Archive checksums come from NVIDIA's
+  # Check the SM37 (Tesla K80) SASS toolchain and the SM61 (GTX 1080 Ti) macros
+  # against a pinned CUDA 11.4 nvdisasm and ptxas. Archive checksums come from NVIDIA's
   # redistrib_11.4.4.json. These tools are test-only; no GPU is needed.
-  engine-sm37:
-    name: 00-engine SM37 toolchain vs CUDA 11.4 nvdisasm and ptxas
+  engine-sm37-sm61:
+    name: 00-engine SM37 and SM61 toolchains vs CUDA 11.4 nvdisasm and ptxas
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -295,6 +295,8 @@ jobs:
           make -C 00-engine TARGET=nvidia-gk210 verify-static verify-sse2
           make -C 00-engine/kernels/sm37 test
           make -C 00-engine TARGET=nvidia-gk210 verify-sass NVDISASM="$RUNNER_TEMP/cuda114/nvdisasm"
+      - name: Test the SM61 macros and kernels against nvdisasm and ptxas
+        run: make -C 00-engine/kernels/sm61 test CUDA_BIN="$RUNNER_TEMP/cuda114"
       - name: Test the SM37 codec against nvdisasm, and the reference kernels against ptxas
         working-directory: 00-engine/tools/sass-toolchain
         env:

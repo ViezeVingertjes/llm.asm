@@ -134,7 +134,7 @@ The toolchain stores each schedule byte exactly as written and does not interpre
 NVDISASM_SM37=/path/to/nvdisasm PTXAS_SM37=/path/to/ptxas python3 -B -m unittest -v test_toolchain.KeplerTests
 ```
 
-The CI job `engine-sm37` runs these tests. It downloads `nvdisasm` and `ptxas` 11.4.152 from NVIDIA's redistributable archives (`cuda_nvdisasm`, `cuda_nvcc`), checked against the SHA-256 that NVIDIA publishes in `redistrib_11.4.4.json`. Neither tool is committed, linked or shipped.
+The CI job `engine-sm37-sm61` runs these tests. It downloads `nvdisasm` and `ptxas` 11.4.152 from NVIDIA's redistributable archives (`cuda_nvdisasm`, `cuda_nvcc`), checked against the SHA-256 that NVIDIA publishes in `redistrib_11.4.4.json`. Neither tool is committed, linked or shipped.
 
 The field positions started from the GK110 tables in [envytools](https://github.com/envytools/envytools) (`envydis/gk110.c`, MIT). Each was then confirmed by flipping every bit of `ptxas`-compiled instructions and reading `nvdisasm`'s text. [KeplerAs](https://github.com/xiuxiazhang/KeplerAs) (MIT) was read only for its notation of the schedule bytes. No code was copied from either.
 

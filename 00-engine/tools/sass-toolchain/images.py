@@ -1,7 +1,8 @@
-"""Read raw SASS images and the NASM host objects that embed them."""
+"""Read raw SASS images and the NASM host objects that embed them, and cubins."""
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 
@@ -50,6 +51,21 @@ def read_image(path):
         if addr % 16 or addr >= end or (i and addr == entries[i-1][0]):
             raise ValueError(f"invalid SASS entry {name} at {addr:#x}")
     return Image(path, data[start:end], [(a-start,n) for a,n in entries], False)
+
+
+def cubin_text_sections(data):
+    """The code of each kernel in an ELF64 cubin: {name: .text.name bytes}."""
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    entsize, count, names = struct.unpack_from("<HHH", data, 0x3a)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * entsize)
+                for i in range(count)]
+    strtab = sections[names][4]
+    out = {}
+    for name_off, _, _, _, offset, size, *_ in sections:
+        name = data[strtab + name_off:data.index(b"\0", strtab + name_off)].decode()
+        if name.startswith(".text."):
+            out[name[6:]] = data[offset:offset + size]
+    return out
 
 
 def inventory(paths):

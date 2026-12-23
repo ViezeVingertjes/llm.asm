@@ -4,7 +4,6 @@ and ptxas."""
 import os
 from pathlib import Path
 import random
-import struct
 import subprocess
 import sys
 import tempfile
@@ -12,7 +11,7 @@ import unittest
 
 from codec import Control, assemble, instructions
 from hazards import audit
-from images import Image, read_image
+from images import Image, cubin_text_sections, read_image
 from isa import FORMS, SPECIAL
 import kepler
 from sass import differential
@@ -278,21 +277,6 @@ PTXAS_DECODE_SET = [
 
 def code_bytes(words):
     return b"".join(w.to_bytes(8, "little") for w in words)
-
-
-def cubin_text_sections(data):
-    """The code of each kernel in an ELF64 cubin: {name: .text.name bytes}."""
-    shoff, = struct.unpack_from("<Q", data, 0x28)
-    entsize, count, names = struct.unpack_from("<HHH", data, 0x3a)
-    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * entsize)
-                for i in range(count)]
-    strtab = sections[names][4]
-    out = {}
-    for name_off, _, _, _, offset, size, *_ in sections:
-        name = data[strtab + name_off:data.index(b"\0", strtab + name_off)].decode()
-        if name.startswith(".text."):
-            out[name[6:]] = data[offset:offset + size]
-    return out
 
 
 def without_uncontrolled_tail(code):
