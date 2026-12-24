@@ -463,6 +463,7 @@ draft_alloc:
     xor ebx,ebx
     lea rbp,[each_draft_weight.place]
     call each_draft_weight
+    mov dword [pause_next],PAUSE_LEAST
     add [weight_bytes],rbx
     mov rdi,rbx
     xor esi,esi
@@ -957,7 +958,6 @@ draft_lists:
     inc ebx
     cmp ebx,SPEC_LISTS
     jb .list
-    mov dword [pause_next],PAUSE_LEAST
     pop rbx
     ret
 

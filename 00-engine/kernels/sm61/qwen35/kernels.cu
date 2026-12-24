@@ -33,6 +33,7 @@ __device__ __forceinline__ u32 load_4(const u8 *p) { u32 v; asm("ld.global.u32 %
 __device__ __forceinline__ u16 load_2(const u8 *p) { u16 v; asm("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(p)); return v; }
 __device__ __forceinline__ float load_s8(const u8 *p) { short v; asm("ld.global.s8 %0, [%1];" : "=h"(v) : "l"(p)); return (float)v; }
 __device__ __forceinline__ float byte_to_float(u32 v) { float f; asm("cvt.rn.f32.u8 %0, %1;" : "=f"(f) : "r"(v)); return f; }     // the low 8 bits
+__device__ __forceinline__ float exp2_approx(float v) { float f; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(f) : "f"(v)); return f; }
 __device__ __forceinline__ float sigmoid(float v) { return 1.0f / (1.0f + expf(-v)); }
 __device__ __forceinline__ float silu(float v) { return v * sigmoid(v); }
 __device__ __forceinline__ float warp_sum(float v)
@@ -807,6 +808,123 @@ KERNEL(k_attn_gate_256_half, 512, AttnArgs)
         num += w * so[i][threadIdx.x];
     }
     a.out[head * 256 + threadIdx.x] = num / den * sigmoid(a.sqkv[head * 512 + 256 + threadIdx.x]);
+}
+
+// The same in two steps, for a long conversation. The heads of a kv head share its keys and values:
+// a warp follows four queries at once through two positions at a time, so each read serves four.
+// A block has a kv head, its eight heads and two tokens (or the last one), so 4 or 2 warps share
+// the positions out as 4 or 8 parts; `slices` blocks do that together. Per query, a part keeps a
+// reference m, the sum l of exp(s - m) and the weighted sum O of the values. m only moves when a
+// score is 40 above it: until then nothing needs a new scale. Grid (slices, kvheads, ceil(T / 2)).
+struct AttnReadArgs {
+    const float *sq;        // 00 [T, heads, 256]
+    const u16 *kc, *vc;     // 08, 10
+    float *part;            // 18 [T, heads, slices * parts, ATTN_PART]: O, m, l
+    const u32 *state;       // 20
+    u32 heads, kvheads;     // 28, 2c: eight heads per kv head
+    float scale;            // 30 1/sqrt(256)
+    u32 t, slices;          // 34, 38
+};
+#define ATTN_PART 258
+// The parts of token t: 8 if it is alone in its block, the last one. attn_part: where those of a
+// head start; the tokens before have 4.
+__device__ __forceinline__ u32 attn_parts(u32 t, u32 count) { return (t | 1) < count ? 4 : 8; }
+__device__ __forceinline__ float *attn_part(float *part, u32 heads, u32 slices, u32 parts, u32 t, u32 h) { return part + (u64)(t * heads * 4 + h * parts) * slices * ATTN_PART; }
+
+KERNEL(k_attn_read, 512, AttnReadArgs)
+{
+    __shared__ float ws[16][8];
+    const u32 g = blockIdx.y, t0 = blockIdx.z * 2, parts = attn_parts(t0, a.t), sets = 16 / parts, set = WARP % sets, sub = WARP / sets;
+    const u32 t = t0 + set / 2, h = g * 8 + set % 2 * 4, kvw = a.kvheads * 256, end = a.state[1] + t + 1;
+    float q[4][8], O[4][8], m[4];
+    UNROLL for (int n = 0; n < 4; n++) {
+        const float *qp = a.sq + ((u64)t * a.heads + h + n) * 256 + 8 * LANE;
+        UNROLL for (int i = 0; i < 8; i++) { q[n][i] = qp[i] * a.scale; O[n][i] = 0; }
+        m[n] = -1e30f;
+    }
+    float mine = -1e30f, l = 0;         // of the query and position of this lane: LANE / 2 % 4 and LANE % 2
+    u32 p = (blockIdx.x * parts + sub) * 2;
+    const u32 step = a.slices * parts * 2;
+    const u64 skip = (u64)step * kvw, start = (u64)p * kvw + g * 256 + 8 * LANE;
+    const u16 *kp = a.kc + start, *vp = a.vc + start;
+    for (; p < end; p += step, kp += skip, vp += skip) {
+        uint4 v[2];
+        float s[8];
+        UNROLL for (int j = 0; j < 2; j++) {                    // a position past the end: the last again, with weight 0
+            const u32 o = j && p + 1 < end ? kvw : 0;
+            const uint4 k = *(const uint4 *)(kp + o);
+            v[j] = *(const uint4 *)(vp + o);
+            const float4 x = halves(make_uint2(k.x, k.y)), y = halves(make_uint2(k.z, k.w));
+            UNROLL for (int n = 0; n < 4; n++)
+                s[2 * n + j] = q[n][0] * x.x + q[n][1] * x.y + q[n][2] * x.z + q[n][3] * x.w + q[n][4] * y.x + q[n][5] * y.y + q[n][6] * y.z + q[n][7] * y.w;
+        }
+        UNROLL for (int k = 4; k; k >>= 1) {                    // lane i ends with sum i % 8
+            const bool up = LANE & k;
+            UNROLL for (int i = 0; i < k; i++) s[i] = (up ? s[i + k] : s[i]) + __shfl_xor_sync(~0u, up ? s[i] : s[i + k], k);
+        }
+        s[0] += __shfl_xor_sync(~0u, s[0], 8);
+        s[0] += __shfl_xor_sync(~0u, s[0], 16);
+        const float score = p + LANE % 2 < end ? s[0] : -2e30f;
+        if (__any_sync(~0u, score - mine > 40.0f)) {
+            float top = fmaxf(score, mine);
+            top = fmaxf(top, __shfl_xor_sync(~0u, top, 1));
+            l *= expf(mine - top);
+            mine = top;
+            UNROLL for (int n = 0; n < 4; n++) {
+                const float to = __shfl_sync(~0u, top, 2 * n), old = expf(m[n] - to);
+                m[n] = to;
+                UNROLL for (int i = 0; i < 8; i++) O[n][i] *= old;
+            }
+        }
+        const float w = exp2_approx((score - mine) * 1.44269504f);
+        l += w;
+        if (LANE < 8) ws[WARP][LANE] = w;
+        __shfl_sync(~0u, 0, 0);                                 // the warp waits for its lanes
+        float w2[4][2];
+        UNROLL for (int n = 0; n < 4; n++) { const float2 z = *(const float2 *)&ws[WARP][2 * n]; w2[n][0] = z.x; w2[n][1] = z.y; }
+        UNROLL for (int j = 0; j < 2; j++) {
+            const float4 x = halves(make_uint2(v[j].x, v[j].y)), y = halves(make_uint2(v[j].z, v[j].w));
+            UNROLL for (int n = 0; n < 4; n++) {
+                O[n][0] += w2[n][j] * x.x; O[n][1] += w2[n][j] * x.y; O[n][2] += w2[n][j] * x.z; O[n][3] += w2[n][j] * x.w;
+                O[n][4] += w2[n][j] * y.x; O[n][5] += w2[n][j] * y.y; O[n][6] += w2[n][j] * y.z; O[n][7] += w2[n][j] * y.w;
+            }
+        }
+    }
+    l += __shfl_xor_sync(~0u, l, 1);
+    float *out = attn_part(a.part, a.heads, a.slices, parts, t, h) + (blockIdx.x * parts + sub) * ATTN_PART;
+    UNROLL for (int n = 0; n < 4; n++, out += (u64)a.slices * parts * ATTN_PART) {
+        UNROLL for (int i = 0; i < 8; i++) out[8 * LANE + i] = O[n][i];
+        if (LANE == 2 * n) { out[256] = m[n]; out[257] = l; }
+    }
+}
+
+struct AttnJoinArgs {
+    float *part;            // 00 up to 128 per head
+    const float *sqkv;      // 08 the gates, as above
+    float *out;             // 10 [T, heads, 256]
+    u32 heads, t, slices;   // 18 .. 20
+};
+// The parts of a head together, times sigmoid(gate). Grid (heads, T).
+KERNEL(k_attn_join, 256, AttnJoinArgs)
+{
+    __shared__ float w[128], s[8];
+    const u32 h = blockIdx.x, t = blockIdx.y, i = threadIdx.x, parts = attn_parts(t, a.t), count = a.slices * parts;
+    const u64 head = (u64)t * a.heads + h;
+    const float *p = attn_part(a.part, a.heads, a.slices, parts, t, h);
+    float m = -1e30f, l = 0;
+    if (i < count) { m = p[i * ATTN_PART + 256]; l = p[i * ATTN_PART + 257]; }
+    float top = m;
+    UNROLL for (int b = 16; b; b >>= 1) top = fmaxf(top, __shfl_xor_sync(~0u, top, b));
+    if (LANE == 0) s[WARP] = top;
+    __syncthreads();
+    UNROLL for (int j = 0; j < 8; j++) top = fmaxf(top, s[j]);
+    const float share = l > 0 ? expf(m - top) : 0.0f;           // a part without positions counts for nothing
+    if (i < count) w[i] = share;
+    __syncthreads();
+    const float den = block_sum(l * share, s, 8);
+    float num = 0;
+    for (u32 j = 0; j < count; j++) num += w[j] * p[j * ATTN_PART + i];
+    a.out[head * 256 + i] = num / den * sigmoid(a.sqkv[head * 512 + 256 + i]);
 }
 
 // ---------------------------------------------------------------- the draft model (draft.inc)

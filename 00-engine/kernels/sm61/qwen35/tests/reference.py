@@ -198,7 +198,8 @@ def t_qk(p, half, nhead, nkv, hd, rope, t, start):
            tol=2e-3 if half else 1e-4)
 
 
-def t_attn(p, half, nhead, nkv, hd, t, start):
+def attn_ref(p, half, nhead, nkv, hd, t, start, size=0.5):
+    """-> the inputs and the output of attention as buffers without their places; size = of the queries"""
     gqa = (nhead // nkv).bit_length() - 1
     seq = start + t
     kvw = nkv * hd
@@ -206,7 +207,7 @@ def t_attn(p, half, nhead, nkv, hd, t, start):
     conv = f16 if half else (lambda v: v)
     kc = [conv(v) for v in p.u(seq * kvw)]
     vc = [conv(v) for v in p.u(seq * kvw)]
-    sq = p.u(t * nhead * hd, -0.5, 0.5)
+    sq = p.u(t * nhead * hd, -size, size)
     sqkv = p.u(t * nhead * 2 * hd, -3, 3)
     out = []
     for b in range(t):
@@ -223,12 +224,16 @@ def t_attn(p, half, nhead, nkv, hd, t, start):
                 o = sum(pr[tt] * vc[tt * kvw + kh * hd + e] for tt in range(len(pr))) / tot
                 out.append(o * sigmoid(g[e]))
     pc = ph if half else pf
+    return (dict(init=pf(sq)), dict(init=pc(kc), flags=VRAM), dict(init=pc(vc), flags=VRAM), dict(init=pf(sqkv)),
+            dict(expect=pf(out)), dict(init=pu([0, start, 0, 0])))
+
+
+def t_attn(p, half, nhead, nkv, hd, t, start):
+    bufs = attn_ref(p, half, nhead, nkv, hd, t, start)
     name = f"k_attn_gate_{hd}" + ("_half" if half else "")
     p.case(f"{name} pos={start}", name, (nhead, t),
-           [(0x30, "I", nhead), (0x34, "I", nkv), (0x38, "I", gqa), (0x3c, "f", scale)],
-           [dict(init=pf(sq), arg=0x0), dict(init=pc(kc), arg=0x8, flags=VRAM),
-            dict(init=pc(vc), arg=0x10, flags=VRAM), dict(init=pf(sqkv), arg=0x18),
-            dict(expect=pf(out), arg=0x20), dict(init=pu([0, start, 0, 0]), arg=0x28)])
+           [(0x30, "I", nhead), (0x34, "I", nkv), (0x38, "I", (nhead // nkv).bit_length() - 1), (0x3c, "f", 1 / math.sqrt(hd))],
+           [dict(b, arg=8 * i) for i, b in enumerate(bufs)])
 
 
 def t_router_topk(p):

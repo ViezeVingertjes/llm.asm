@@ -30,7 +30,7 @@
 
 section .rodata
 align 32
-score_fade:     times 8 dd 0.98
+score_fade:     dd 0.98
 score_margin:   dd 1.0                  ; a newcomer must lead by this much
 
 section .bss
@@ -843,7 +843,13 @@ tend_cache:
     add rdi,rax
     mov ecx,32
     mov rdx,rdi
-    vmovaps ymm1,[score_fade]
+    vmovss xmm1,[one]                   ; a pass over a prompt has many tokens
+    mov eax,[batch]
+.power:
+    vmulss xmm1,xmm1,[score_fade]
+    dec eax
+    jnz .power
+    vbroadcastss ymm1,xmm1
 .fade:
     vmulps ymm0,ymm1,[rdx]
     vmovaps [rdx],ymm0

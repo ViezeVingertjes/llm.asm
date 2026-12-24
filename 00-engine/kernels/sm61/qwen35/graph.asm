@@ -16,6 +16,10 @@
 %define MAX_LAUNCHES    2048            ; in one pass
 %define PB_BYTES        0x10000
 %define STAGE_BYTES     (32 << 20)
+%define ATTN_LONG       2048            ; positions: see attention_slices
+%define ATTN_LONGER     4096
+%define ATTN_MOST       70              ; most (tokens + 1) * slices, each with 4 parts of 258 floats
+%define ATTN_PARTS      (ATTN_MOST * 4 * 258 * 4) ; bytes per head
 %define ROPE_MAX        256
 %define SEM_ACQUIRE_GEQ 4               ; NVC06F_SEMAPHORED_OPERATION_ACQ_GEQ
 %define T_F16           1
@@ -68,6 +72,8 @@ KDEF k_delta128_fast
 KDEF k_rmsnorm_swiglu_heads
 KDEF k_qk_norm_rope_kv_half
 KDEF k_attn_gate_256_half
+KDEF k_attn_read
+KDEF k_attn_join
 KDEF k_swiglu
 KDEF k_vec_add_128
 KDEF k_moe_router_topk_256
@@ -206,6 +212,7 @@ token_ids_va: resq 1
 rope_va: resq 1
 dec_pool: resq 1
 run_pool: resq 1
+attn_parts: resq 1                      ; from k_attn_read to k_attn_join
 ; system memory that the card sees
 stage: resq 1
 dec_pb: resq 1
@@ -228,6 +235,7 @@ pool_end: resq 1
 pb_base: resq 1
 pb_count: resd 1
 dec_count: resd 1
+attn_long: resd 1                       ; what the lists are for: 1 from ATTN_LONG on, 2 from ATTN_LONGER
 pick_value: resd 1
 held: resd 1                            ; 1 = the states stay as they are, 2 = only they change (draft.inc)
 mtp_ready: resb 1                       ; always 0; the front ends read it
@@ -775,6 +783,8 @@ graph_alloc:
     ACTIVATION sk,rbx
     ACTIVATION sv,rbx
     ACTIVATION snorm,rbx
+    imul rax,[nhead],ATTN_PARTS
+    BUFFER attn_parts,rax
     mov rcx,[topk]                      ; also the hidden values of the picked experts
     imul rcx,[ffwidth]
     cmp rbx,rcx
@@ -795,7 +805,7 @@ graph_alloc:
     mov rdi,r12
     xor esi,esi
     call alloc_checked
-    REBASE sx,sx_norm,sqkv,sz,sa,sb,sq,sk,sv,sout,snorm,sgate,sup,sroute,ssroute,sids,sprob,logits
+    REBASE sx,sx_norm,sqkv,sz,sa,sb,sq,sk,sv,sout,snorm,attn_parts,sgate,sup,sroute,ssroute,sids,sprob,logits
     mov rax,[logits]
     mov [logits_own],rax
 
@@ -871,26 +881,55 @@ graph_alloc:
     je .no_experts
     call experts_init
 .no_experts:
-    mov qword [batch],1                 ; the graph of one token never changes
+    call write_lists
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; The lists for a conversation of [attn_long]: of one token, and those with the draft model
+write_lists:
+    mov qword [batch],1
     mov rdi,[dec_pool]
     mov rsi,[dec_pb]
     call begin_graph
     call emit_layers
     mov rdi,[sx]
     call emit_head
-    mov rsi,[logits]
+    mov rsi,[logits_own]
     mov edi,1
     call emit_argmax
     call end_graph
     mov [dec_count],eax
     cmp qword [draft_layers],0
-    je .no_lists
-    call draft_lists
-.no_lists:
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
+    jne draft_lists
+    ret
+
+; Other attention kernels win once the conversation is longer: write the lists again when
+; [position] gets there or is back at the start. Between passes only. Preserves rsi and [batch].
+fit_lists:
+    xor eax,eax
+    cmp qword [position],ATTN_LONG
+    cmc
+    adc eax,0
+    cmp qword [position],ATTN_LONGER
+    cmc
+    adc eax,0
+    cmp eax,[attn_long]
+    je .ret
+    mov [attn_long],eax
+    push rsi
+    push qword [batch]
+    mov rdi,[run_pool]                  ; a commit may still be under way: wait for an empty list
+    mov rsi,[run_pb]
+    call begin_graph
+    call flush_graph
+    mov qword [run_batch],0
+    call write_lists
+    pop qword [batch]
+    pop rsi
+.ret:
     ret
 
 ; theta^(-2i/dims) for i < dims/2: rdi = to, rsi = theta (f32), rdx = dims
@@ -1368,6 +1407,9 @@ emit_attention:
     add r8d,r8d
     add r8d,[nhead]
     LAUNCH k_qk_norm_rope_kv_half,r8d,[batch],1,L_WAIT
+    call attention_slices
+    test eax,eax
+    jnz .in_two
     ARGQ 0,[sq]
     ARGQ 8,[r14]
     ARGQ 0x10,[r14+8]
@@ -1379,8 +1421,69 @@ emit_attention:
     ARGD 0x38,[gqa_shift]
     ARGD 0x3c,__?float32?__(0.0625)     ; 1 / sqrt(256)
     LAUNCH k_attn_gate_256_half,[nhead],[batch],1,L_WAIT
+    jmp .out
+.in_two:
+    push rax
+    mov [args+0x38],eax                 ; slices
+    mov r8d,eax
+    ARGQ 0,[sq]
+    ARGQ 8,[r14]
+    ARGQ 0x10,[r14+8]
+    ARGQ 0x18,[attn_parts]
+    ARGQ 0x20,[state_va]
+    ARGD 0x28,[nhead]
+    ARGD 0x2c,[nkv]
+    ARGD 0x30,__?float32?__(0.0625)
+    ARGD 0x34,[batch]
+    mov r10d,[batch]
+    inc r10d
+    shr r10d,1                          ; a block has two tokens
+    LAUNCH k_attn_read,r8d,[nkv],r10d,L_WAIT
+    pop rax
+    mov [args+0x20],eax
+    ARGQ 0,[attn_parts]
+    ARGQ 8,[sqkv]
+    ARGQ 0x10,[snorm]
+    ARGD 0x18,[nhead]
+    ARGD 0x1c,[batch]
+    LAUNCH k_attn_join,[nhead],[batch],1,L_WAIT
+.out:
     GEMV [r12+WO],[snorm],[sx],L_WAIT,1
     ret
+
+; -> eax = blocks per kv head and two tokens for k_attn_read, or 0 where k_attn_gate_256_half is
+; faster.
+attention_slices:
+    xor eax,eax
+    cmp qword [gqa_shift],3
+    jne .ret
+    lea rcx,[slices_for-4]
+.row:
+    add rcx,4
+    movzx eax,byte [rcx]
+    cmp rax,[batch]
+    jb .row
+    mov eax,[attn_long]
+    movzx eax,byte [rcx+rax+1]
+.ret:
+    ret
+
+section .rodata
+; Measured. SLICES up to this many tokens, slices when [attn_long] is 0, 1, 2
+%macro SLICES 4
+%if (%1+1)*%2 > ATTN_MOST || (%1+1)*%3 > ATTN_MOST || (%1+1)*%4 > ATTN_MOST
+%error attn_parts is too small for this
+%endif
+    db %1,%2,%3,%4
+%endmacro
+slices_for:
+    SLICES 1, 0,0,14
+    SLICES 4, 0,7,14
+    SLICES 8, 0,7,7
+    SLICES 15, 0,4,4
+    SLICES 31, 0,2,2
+    SLICES CHUNK, 1,1,1
+section .text
 
 emit_moe:                               ; r12 = layer, r13 = its number
     WEIGHT 0,ROUTER
@@ -1487,10 +1590,10 @@ emit_moe:                               ; r12 = layer, r13 = its number
     LAUNCH k_vec_add_128,r8d,1,1,L_WAIT
     ret
 
-emit_head:                              ; rdi = one hidden vector -> [logits]
+emit_head:                              ; rdi = one hidden vector -> [logits_own]
     push qword [batch]
     mov qword [batch],1
-    mov rsi,[logits]
+    mov rsi,[logits_own]
     call emit_logits
     pop qword [batch]
     ret
@@ -1549,7 +1652,8 @@ emit_argmax:                            ; rsi = logits after edi tokens -> [out_
 
 ; ---------------------------------------------------------------- passes
 ; Ids at rsi and [batch] tokens from [position]: what the card reads
-write_inputs:
+write_inputs:                           ; rsi = [batch] tokens. Every pass over the layers starts here
+    call fit_lists
     mov rdi,[token_ids_va]
     mov ecx,[batch]
 .id:
@@ -1665,7 +1769,7 @@ forward:
     mov [batch],rdx
     call write_inputs
     mov rdx,[batch]
-    cmp rdx,[run_batch]                 ; the list depends on nothing else
+    cmp rdx,[run_batch]                 ; the list depends on that and on [attn_long]
     je .same
     mov rdi,[run_pool]
     mov rsi,[run_pb]

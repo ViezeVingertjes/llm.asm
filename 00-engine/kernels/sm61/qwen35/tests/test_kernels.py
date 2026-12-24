@@ -69,22 +69,25 @@ class Cases(tp.Pack):
 
 
 def run(card, case):
-    name, k, grid, tol, args, bufs = case
+    name, k, grid, tol, args, bufs, *then = case            # then: (kernel, grid, args) that runs after it
     args, mem = bytearray(args), []
-    kernel = k["name"]
-    grid = (*grid, 1, 1)[:3]
+    then = [(k2, grid2, bytearray(args2)) for k2, grid2, args2 in then]
     for b in bufs:
         init, exp = b.get("init"), b.get("expect")
         size = b.get("size") or len(init if init is not None else exp)
         at = card.alloc(size + 256)
-        card.put(at, (init if init is not None else bytes(size)) + b"\xee" * 256)
+        card.put(at, (init if init is not None else bytes([b.get("fill", 0)]) * size) + b"\xee" * 256)
         mem.append((at, size))
         for key in ("arg", "arg2"):
             if b.get(key) is not None:
                 struct.pack_into("<Q", args, b[key], at)
+        for _, _, args2 in then:
+            if b.get("then") is not None:
+                struct.pack_into("<Q", args2, b["then"], at)
         for off, target, delta in b.get("points", ()):      # an address inside this buffer
             card.put(at + off, struct.pack("<Q", mem[target][0] + delta))
-    card.launch(kernel, grid, k["BLOCK"], args[:k["PARAMS"]])
+    for k, grid, args in [(k, grid, args), *then]:
+        card.launch(k["name"], (*grid, 1, 1)[:3], k["BLOCK"], args[:k["PARAMS"]])
     worst = 0.0
     for b, (at, size) in zip(bufs, mem):
         got = card.get(at, size + 256)
@@ -279,6 +282,16 @@ def t_draft_attn(p, heads, kv, t, start, ring, window):
             dict(expect=tp.pf(out), arg=0x18), dict(init=tp.pu([0, start]), arg=0x20)])
 
 
+def t_attn_two(p, heads, kv, t, start, slices, size=1):
+    """k_attn_read, then k_attn_join; large queries make the scores jump"""
+    sq, kc, vc, gates, out, state = tp.attn_ref(p, True, heads, kv, 256, t, start, size)
+    p.case(f"k_attn_read, k_attn_join {t} {start} {slices} {size}", "k_attn_read", (slices, kv, (t + 1) // 2),
+           [(0x28, "I", heads), (0x2c, "I", kv), (0x30, "f", 1 / 16), (0x34, "I", t), (0x38, "I", slices)],
+           [dict(sq, arg=0), dict(kc, arg=8), dict(vc, arg=0x10), dict(size=heads * slices * 4 * (t + 1) * 258 * 4, fill=0xff, arg=0x18, then=0),
+            dict(state, arg=0x20), dict(gates, then=8), dict(out, then=0x10)], tol=2e-5)
+    p.cases[-1] += ((p.k["k_attn_join"], (heads, t), struct.pack("<24x3I", heads, t, slices).ljust(256, b"\0")),)
+
+
 def t_top16(p, n, t):
     def best(pairs):
         top = sorted((q for q in pairs if q[1] != ALL), key=lambda q: (-q[0], q[1]))[:16]
@@ -334,6 +347,11 @@ def all_cases(p):
     tp.t_qk(p, True, 4, 2, 256, 64, 2, 5)
     tp.t_attn(p, True, 4, 2, 256, 2, 300)
     tp.t_attn(p, True, 2, 1, 256, 1, 2)
+    t_attn_two(p, 16, 2, 1, 0, 14)
+    t_attn_two(p, 16, 2, 3, 300, 7)
+    t_attn_two(p, 8, 1, 4, 129, 14)
+    t_attn_two(p, 16, 2, 2, 90, 1, 60)
+    t_attn_two(p, 8, 1, 1, 200, 14, 60)
     for m, k, nb in ((13, 512, 6), (40, 2048, 4), (9, 4096, 1), (16, 6144, 4), (16, 16384, 4)):
         tp.t_gemv(p, "q40", m, k, nb, 0, "bt")
     t_f16(p, 5, 2048, 3)
@@ -365,7 +383,7 @@ def main():
         if part not in case[0]:
             continue
         worst, tol = run(card, case)
-        tested.add(case[1]["name"])
+        tested |= {case[1]["name"], *(then[0]["name"] for then in case[6:])}
         ok = worst <= tol
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {case[0]:34} worst {worst:.2e}  limit {tol:.0e}", flush=True)
