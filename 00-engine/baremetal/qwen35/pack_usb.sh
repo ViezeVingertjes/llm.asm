@@ -12,6 +12,9 @@ set -euo pipefail
 #   128  count entries of 128 bytes: gguf_size, gguf_off, ple_size, ple_off, name[96] (NUL-terminated)
 # Entry 0 repeats the first model, so a loader that knows only the first 40 bytes still boots it.
 #
+# On the GTX 1080 Ti (TARGET=nvidia-gp102, GSP.DAT none) the PLE place is for a draft model:
+# a DFlash2 GGUF made for the model before it.
+#
 # Write directly to a physical USB flash drive or SSD:
 #   sudo dd if=llm-asm-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
 

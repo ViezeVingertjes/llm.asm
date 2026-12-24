@@ -337,13 +337,18 @@ k_q35_menu_go:   db `Starting `,0
 k_q35_loaded:  db `GGUF v3 loaded into RAM OK!\r\n`,0
 ; GGUF scalar sizes by type id 0..12 (u8 i8 u16 i16 u32 i32 f32 bool string array u64 i64 f64)
 q35_gguf_tsize: db 1,1,2,2,4,4,4,1,0,0,8,8,8
-k_q35_ple_load: db `Loading PLE N-gram shard via UEFI BlockIO: `,0
-k_q35_ple_ok:   db `PLE N-gram shard loaded into RAM OK!\r\n`,0
-k_q35_ple_segs: db `PLE N-gram shard: no single free block is big enough, loading it in `,0
+%ifdef GPU_TARGET_GP102
+%define Q35_SECOND "draft model"
+%else
+%define Q35_SECOND "PLE N-gram shard"
+%endif
+k_q35_ple_load: db `Loading `,Q35_SECOND,` via UEFI BlockIO: `,0
+k_q35_ple_ok:   db Q35_SECOND,` loaded into RAM OK!\r\n`,0
+k_q35_ple_segs: db Q35_SECOND,`: no single free block is big enough, loading it in `,0
 k_q35_pieces:   db ` pieces\r\n`,0
 k_q35_noram:    db `\r\n*** NOT ENOUGH SYSTEM RAM ***\r\n`,0
 k_q35_nr_gguf:  db `The model GGUF needs one contiguous block of `,0
-k_q35_nr_ple:   db `The PLE N-gram shard needs `,0
+k_q35_nr_ple:   db `The `,Q35_SECOND,` needs `,0
 k_q35_nr_ple2:  db `more, but only `,0
 k_q35_nr_ple3:  db ` is left (the model already holds `,0
 k_q35_nr_mib:   db ` MiB`,0
@@ -351,7 +356,7 @@ k_q35_nr_close: db `)`,0
 k_q35_nr_free:  db `Free system RAM: `,0
 k_q35_nr_big:   db ` MiB, largest free block: `,0
 k_q35_nr_total: db `This image needs about `,0
-k_q35_nr_hint:  db ` MiB of free system RAM in total (model plus PLE shard).\r\n`
+k_q35_nr_hint:  db ` MiB of free system RAM in total (model plus `,Q35_SECOND,`).\r\n`
                 db `Stopped before the long model read. Add RAM or use a smaller model.\r\n`,0
 ; --- llm.asm TUI & nvtop GPU HUD Strings ---
 k_tui_brand:   db `llm.asm`,0

@@ -81,6 +81,11 @@ def t_rms_swiglu(p):
             dict(init=pf(z), arg=0x10), dict(expect=pf(out), arg=0x18)])
 
 
+def result(vals, hold, arg):
+    """What a kernel computes beside a state; hold = 2 leaves it alone."""
+    return dict(init=pf([7.0] * len(vals)), expect=pf([7.0] * len(vals)), arg=arg) if hold == 2 else dict(expect=pf(vals), arg=arg)
+
+
 def t_conv4(p, t, hold=0):
     hkey, eps = 2, 1e-6
     kw, vw = hkey * 128, 512
@@ -109,8 +114,8 @@ def t_conv4(p, t, hold=0):
            [(0x30, "I", cw), (0x34, "I", kw), (0x38, "I", vw), (0x3c, "I", hkey),
             (0x40, "I", t), (0x44, "f", eps), (0x48, "I", hold)],
            [dict(init=pf(x), arg=0x0), dict(init=pf(taps), arg=0x8),
-            dict(init=pf(hist), expect=pf(hist if hold else nh), arg=0x10), dict(expect=pf(sq), arg=0x18),
-            dict(expect=pf(sk), arg=0x20), dict(expect=pf(sv), arg=0x28)])
+            dict(init=pf(hist), expect=pf(hist if hold == 1 else nh), arg=0x10), result(sq, hold, 0x18),
+            result(sk, hold, 0x20), result(sv, hold, 0x28)])
 
 
 def t_delta(p, hold=0):
@@ -143,7 +148,7 @@ def t_delta(p, hold=0):
            [dict(init=pf(q), arg=0x0), dict(init=pf(k), arg=0x8), dict(init=pf(v), arg=0x10),
             dict(init=pf(a), arg=0x18), dict(init=pf(bb), arg=0x20),
             dict(init=pf(acoef), arg=0x28), dict(init=pf(dt), arg=0x30),
-            dict(init=pf(st), expect=pf(st if hold else nst), arg=0x38), dict(expect=pf(out), arg=0x40)],
+            dict(init=pf(st), expect=pf(st if hold == 1 else nst), arg=0x38), result(out, hold, 0x40)],
            tol=2e-4)
 
 

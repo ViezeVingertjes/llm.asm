@@ -24,6 +24,7 @@ typedef unsigned long long u64;
 #define UNROLL _Pragma("unroll")
 
 __device__ __forceinline__ float half_to_float(u16 h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f; }
+__device__ __forceinline__ float4 halves(uint2 p) { return make_float4(half_to_float((u16)p.x), half_to_float((u16)(p.x >> 16)), half_to_float((u16)p.y), half_to_float((u16)(p.y >> 16))); }
 __device__ __forceinline__ u16 float_to_half(float f) { u16 h; asm("cvt.f16.rn.f32 %0, %1;" : "=h"(h) : "f"(f)); return h; }
 // Loads from global memory. A pointer that was itself loaded, such as that of an expert, is a
 // generic one to nvcc: each load through it then costs a range check of 13 cycles.
@@ -76,7 +77,7 @@ __device__ __forceinline__ u32 and_or(u32 a, u32 b, u32 c) { u32 r; asm("lop3.b3
 __device__ __forceinline__ u32 select(u32 mask, u32 a, u32 b) { u32 r; asm("lop3.b32 %0, %1, %2, %3, 0xE2;" : "=r"(r) : "r"(a), "r"(mask), "r"(b)); return r; }
 
 struct Q4K {
-    static const int BYTES = 144, ALSO_K = 512;     // a width that is worth code of its own
+    static const int BYTES = 144, ALSO_K = 512, WIDE_K = 0;     // widths that are worth code of their own
     static constexpr float XA = 256, XB = 16, CA = 256, CB = 16;
     static __device__ __forceinline__ int at_a() { return 64 * (LANE >> 3) + 4 * (LANE & 7); }
     static __device__ __forceinline__ int at_b() { return at_a() + 32; }
@@ -131,7 +132,7 @@ struct Q4K {
 // eight scales (f16), then the weights in the order of Q4_K. So the nibbles are read as there,
 // and taking 8 from each only changes the surplus.
 struct Q40 {
-    static const int BYTES = 144, ALSO_K = 6144;
+    static const int BYTES = 144, ALSO_K = 6144, WIDE_K = 16384;    // 8 taps of 2048
     static constexpr float XA = 256, XB = 16, CA = 256 + 8, CB = 16 + 8;
     static __device__ __forceinline__ int at_a() { return Q4K::at_a(); }
     static __device__ __forceinline__ int at_b() { return Q4K::at_b(); }
@@ -162,7 +163,7 @@ struct Q40 {
 };
 
 struct Q6K {
-    static const int BYTES = 210, ALSO_K = 512;
+    static const int BYTES = 210, ALSO_K = 512, WIDE_K = 0;
     static constexpr float XA = 1024, XB = 64, CA = 1024 + 32, CB = 64 + 32;
     static __device__ __forceinline__ int at_a() { return 128 * (LANE >> 4) + 32 * ((LANE >> 3) & 1) + 4 * (LANE & 7); }
     static __device__ __forceinline__ int at_b() { return at_a() + 64; }
@@ -356,6 +357,7 @@ template <class Q, int R, int T> __device__ __forceinline__ void gemv_bt(const G
     if (a.k == 2048 && whole) add_rows<Q, R, T, 8 * Q::BYTES>(b4, acc);
     else if (a.k == 4096 && whole) add_rows<Q, R, T, 16 * Q::BYTES>(b4, acc);
     else if (a.k == Q::ALSO_K && whole) add_rows<Q, R, T, Q::ALSO_K / 256 * Q::BYTES>(b4, acc);
+    else if (Q::WIDE_K && a.k == Q::WIDE_K && whole) add_rows<Q, R, T, Q::WIDE_K / 256 * Q::BYTES>(b4, acc);
     else add_rows_any<Q, R, T>(b4, acc);
     float v = reduce_rows<32>(acc, s);
     const u32 r = blockIdx.x * R + threadIdx.x / T, t = blockIdx.y * T + threadIdx.x % T;
@@ -372,21 +374,26 @@ KERNEL_MIN(k_gemv_q4k_bt, 256, 2, GemvBtArgs) { gemv_bt<Q4K, 8, 4>(a); }
 KERNEL_MIN(k_gemv_q6k_bt, 256, 2, GemvBtArgs) { gemv_bt<Q6K, 8, 4>(a); }
 KERNEL_MIN(k_gemv_q40_bt, 256, 2, GemvBtArgs) { gemv_bt<Q40, 8, 4>(a); }
 
-// f16 weights; flags as above are not supported. Grid (M, T): one row per block.
-KERNEL(k_gemv_f16, 128, GemvArgs)
+// f16 weights; flags as above are not supported. Grid (M, ceil(T/4)): one row and four tokens per block.
+KERNEL(k_gemv_f16, 128, GemvBtArgs)
 {
-    __shared__ float s[4];
-    const u32 r = blockIdx.x, t = blockIdx.y;
-    const u8 *w = a.w + (u64)r * a.row;
-    const float *x = a.x + (u64)t * a.k;
-    float v = 0;
-    for (u32 k = threadIdx.x * 4; k < a.k; k += 512) {
-        const uint2 p = *(const uint2 *)(w + 2 * k);
-        const float4 q = *(const float4 *)(x + k);
-        v += half_to_float((u16)p.x) * q.x + half_to_float((u16)(p.x >> 16)) * q.y + half_to_float((u16)p.y) * q.z + half_to_float((u16)(p.y >> 16)) * q.w;
+    __shared__ float s[4 * 4];
+    const u32 r = blockIdx.x, t0 = blockIdx.y * 4;
+    const u8 *w = a.g.w + (u64)r * a.g.row;
+    float v[4] = { 0, 0, 0, 0 };
+    const float *x[4];
+    UNROLL for (u32 t = 0; t < 4; t++) x[t] = a.g.x + (u64)(t0 + t < a.t ? t0 + t : t0) * a.g.k;
+    for (u32 k = threadIdx.x * 4; k < a.g.k; k += 512) {
+        const float4 p = halves(*(const uint2 *)(w + 2 * k));
+        UNROLL for (int t = 0; t < 4; t++) {
+            const float4 q = *(const float4 *)(x[t] + k);
+            v[t] += p.x * q.x + p.y * q.y + p.z * q.z + p.w * q.w;
+        }
     }
-    v = block_sum(v, s, 4);
-    if (threadIdx.x == 0) a.y[(u64)t * a.m + r] = v;
+    UNROLL for (int t = 0; t < 4; t++) { v[t] = warp_sum(v[t]); if (LANE == 0) s[4 * WARP + t] = v[t]; }
+    __syncthreads();
+    const u32 t = threadIdx.x;
+    if (t < 4 && t0 + t < a.t) a.g.y[(u64)(t0 + t) * a.g.m + r] = s[t] + s[4 + t] + s[8 + t] + s[12 + t];
 }
 
 struct GemvF32Args {
@@ -630,7 +637,7 @@ struct ConvArgs {
     float *sq, *sk, *sv;    // 18, 20 [T, keywidth], 28 [T, valuewidth]
     u32 convwidth, keywidth, valuewidth, hk, t;     // 30 .. 40
     float eps;              // 44
-    u32 hold;               // 48: 1 = leave the history as it is
+    u32 hold;               // 48: 1 = leave the history as it is, 2 = change only that
 };
 // Causal convolution of 4 taps per channel, silu, then q and k to length 1 per head of 128.
 // One block walks all tokens, so the history has one reader and writer. Grid (convwidth/128).
@@ -645,12 +652,14 @@ KERNEL(k_conv4_l2_fused, 128, ConvArgs)
     const u32 width = key ? a.keywidth : a.valuewidth;
     for (u32 t = 0; t < a.t; t++) {
         const float h3 = a.x[(u64)t * a.convwidth + c];
-        float y = silu(w.x * h0 + w.y * h1 + w.z * h2 + w.w * h3);
-        if (key) y *= rsqrtf(block_sum(y * y, s, 4) + a.eps);
-        out[(u64)t * width] = y;
+        if (a.hold != 2) {
+            float y = silu(w.x * h0 + w.y * h1 + w.z * h2 + w.w * h3);
+            if (key) y *= rsqrtf(block_sum(y * y, s, 4) + a.eps);
+            out[(u64)t * width] = y;
+        }
         h0 = h1; h1 = h2; h2 = h3;
     }
-    if (a.hold) return;
+    if (a.hold == 1) return;
     a.hist[3 * c] = h0; a.hist[3 * c + 1] = h1; a.hist[3 * c + 2] = h2;
 }
 
@@ -659,7 +668,7 @@ struct DeltaArgs {
     const float *A, *dt;    // 28, 30 [Hv]
     float *S, *out;         // 38 [Hv, 128 value columns, 128 keys], 40 [T, valuewidth]
     u32 hk, hv, v_stride, t;    // 48 .. 54
-    u32 hold;               // 58: 1 = leave S as it is
+    u32 hold;               // 58: 1 = leave S as it is, 2 = change only that
 };
 // The gated delta rule, a warp per value column. Grid (valuewidth/4).
 KERNEL(k_delta128_fast, 128, DeltaArgs)
@@ -676,10 +685,11 @@ KERNEL(k_delta128_fast, 128, DeltaArgs)
         const float dot = warp_sum(S.x * k.x + S.y * k.y + S.z * k.z + S.w * k.w);
         const float e = sigmoid(a.sb[t * a.hv + h]) * (a.sv[(u64)t * a.v_stride + col] - g * dot);
         S.x = g * S.x + k.x * e; S.y = g * S.y + k.y * e; S.z = g * S.z + k.z * e; S.w = g * S.w + k.w * e;
+        if (a.hold == 2) continue;
         const float o = warp_sum(S.x * q.x + S.y * q.y + S.z * q.z + S.w * q.w);
         if (LANE == 0) a.out[(u64)t * a.hv * 128 + col] = o * 0.0883883461356163f;     // 1/sqrt(128)
     }
-    if (!a.hold) *sp = S;
+    if (a.hold != 1) *sp = S;
 }
 
 struct HeadNormArgs { const float *x, *w, *z; float *y; u32 width; float eps; };
@@ -800,19 +810,19 @@ KERNEL(k_attn_gate_256_half, 512, AttnArgs)
 }
 
 // ---------------------------------------------------------------- the draft model (draft.inc)
-struct CopyArgs { const uint4 *x; uint4 *y; u32 n, x_row, y_row; };     // in units of 16 bytes
-// T rows of n. Grid (ceil(n/128), T).
+struct CopyArgs { const uint4 *x; uint4 *y; u32 n, y_row; };            // in units of 16 bytes
+// T rows of n, each y_row after the one before in y. Grid (ceil(n/128), T).
 KERNEL(k_copy_rows, 128, CopyArgs)
 {
     const u32 i = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y;
-    if (i < a.n) a.y[t * a.y_row + i] = a.x[t * a.x_row + i];
+    if (i < a.n) a.y[t * a.y_row + i] = a.x[t * a.n + i];
 }
 
 struct BlockConvArgs {
     const float *x, *dyn;   // 00 [T, dim], 08 [T, 2 sides, 2 taps, dim/16]
     const float *base;      // 10 [2 sides, 2 taps, dim]
     float *y;               // 18 [T, dim]
-    u32 dim, side, add;     // 20, 24, 28: 1 = add to y
+    u32 dim, side;          // 20, 24: side 1 is added to y
 };
 // Each token plus the one before it in the block, with weights per channel. Grid (ceil(dim/256), T).
 KERNEL(k_block_conv, 256, BlockConvArgs)
@@ -825,7 +835,7 @@ KERNEL(k_block_conv, 256, BlockConvArgs)
         v += (a.dyn[(4 * t + at) * g + i / 16] + a.base[at * a.dim + i]) * a.x[(t - tap) * a.dim + i];
     }
     float *y = a.y + t * a.dim + i;
-    *y = a.add ? *y + v : v;
+    *y = a.side ? *y + v : v;
 }
 
 struct DraftQkArgs {
@@ -884,13 +894,12 @@ KERNEL(k_draft_attn, 512, DraftAttnArgs)
         u32 p = lo_at + j;
         if (p >= a.ring) p -= a.ring;
         const u64 o = (u64)p * a.kvheads * 128 + at;
-        const uint2 k = *(const uint2 *)(a.kc + o), v = *(const uint2 *)(a.vc + o);
-        const float s = warp_sum(q.x * half_to_float((u16)k.x) + q.y * half_to_float((u16)(k.x >> 16)) + q.z * half_to_float((u16)k.y) + q.w * half_to_float((u16)(k.y >> 16))) * 0.0883883476483184f;    // 1/sqrt(128)
+        const float4 k = halves(*(const uint2 *)(a.kc + o)), v = halves(*(const uint2 *)(a.vc + o));
+        const float s = warp_sum(q.x * k.x + q.y * k.y + q.z * k.z + q.w * k.w) * 0.0883883476483184f;    // 1/sqrt(128)
         const float top = fmaxf(m, s), old = expf(m - top), w = expf(s - top);
         m = top;
         l = l * old + w;
-        O.x = O.x * old + w * half_to_float((u16)v.x); O.y = O.y * old + w * half_to_float((u16)(v.x >> 16));
-        O.z = O.z * old + w * half_to_float((u16)v.y); O.w = O.w * old + w * half_to_float((u16)(v.y >> 16));
+        O.x = O.x * old + w * v.x; O.y = O.y * old + w * v.y; O.z = O.z * old + w * v.z; O.w = O.w * old + w * v.w;
     }
     *(float4 *)&so[WARP][4 * LANE] = O;
     if (LANE == 0) { sm[WARP] = m; sl[WARP] = l; }

@@ -182,7 +182,7 @@ keybuf: resb 256
 code_va: resq 1
 sx: resq 1
 sx_norm: resq 1
-sqkv: resq 1
+sqkv: resq 1                            ; up to sv: swap_delta_buffers moves them together
 sz: resq 1
 sa: resq 1
 sb: resq 1
@@ -229,7 +229,7 @@ pb_base: resq 1
 pb_count: resd 1
 dec_count: resd 1
 pick_value: resd 1
-held: resd 1                            ; 1 = emit_delta leaves the states as they are (draft.inc)
+held: resd 1                            ; 1 = the states stay as they are, 2 = only they change (draft.inc)
 mtp_ready: resb 1                       ; always 0; the front ends read it
 alignb 64
 args: resb ARGS_BYTES
@@ -290,11 +290,11 @@ section .text
     call parameter
     mov [%1],rax
 %endmacro
-%macro RANGE 3
+%macro RANGE 3-4 bad_shape              ; variable, least, most
     cmp qword [%1],%2
-    jb bad_shape
+    jb %4
     cmp qword [%1],%3
-    ja bad_shape
+    ja %4
 %endmacro
 %macro REQUIRED 2
     lea rdi,[%2]
@@ -303,20 +303,24 @@ section .text
     jz bad_shape
     mov [%1],rax
 %endmacro
+; SIZES k, n, experts, where to go if tensor rdi has others
+%macro SIZES 4
+    mov rax,%1
+    cmp [rdi+tensor.k],eax
+    jne %4
+    mov rax,%2
+    cmp [rdi+tensor.n],eax
+    jne %4
+    mov rax,%3
+    cmp [rdi+tensor.experts],eax
+    jne %4
+%endmacro
 ; SHAPE tensor, k, n, experts, F or K: F32, or Q4_K / Q6_K
 %macro SHAPE 5
     mov rdi,%1
     test rdi,rdi
     jz bad_shape
-    mov rax,%2
-    cmp [rdi+tensor.k],eax
-    jne bad_shape
-    mov rax,%3
-    cmp [rdi+tensor.n],eax
-    jne bad_shape
-    mov rax,%4
-    cmp [rdi+tensor.experts],eax
-    jne bad_shape
+    SIZES %2,%3,%4,bad_shape
     mov eax,[rdi+tensor.type]
 %ifidn %5,F
     test eax,eax
@@ -585,22 +589,27 @@ stream_to_gpu:                          ; rdi, rsi, rdx bytes
 
 ; copy_in(rdi = video memory, rsi = anywhere, rdx = bytes), through [stage]
 copy_in:
+    lea rax,[.bytes]
+; The same, and rax fills the stage: rdi = to, rsi = from, rcx = bytes, whole blocks of 144
+copy_in_by:
     push rbx
     push r12
     push r13
+    push r14
+    mov r14,rax
     mov rbx,rdi
     mov r12,rsi
     mov r13,rdx
 .piece:
     test r13,r13
     jz .done
-    mov ecx,STAGE_BYTES
+    mov ecx,STAGE_BYTES/144*144
     cmp rcx,r13
     cmova rcx,r13
     push rcx
     mov rdi,[stage]
     mov rsi,r12
-    rep movsb
+    call r14
     mov rdi,rbx
     mov rsi,[stage]
     mov rdx,[rsp]
@@ -613,9 +622,13 @@ copy_in:
     sub r13,rcx
     jmp .piece
 .done:
+    pop r14
     pop r13
     pop r12
     pop rbx
+    ret
+copy_in.bytes:
+    rep movsb
     ret
 
 ; For every tensor of the layers and the ends that is no expert: rdi = tensor, call rbp
@@ -711,10 +724,10 @@ device_init:
     mov [%1],r12
     add r12,rax
 %endmacro
-%macro ACTIVATION 2                     ; name, floats per token
+%macro ACTIVATION 2-3 CHUNK             ; name, floats per token, tokens
     mov rax,%2
     shl rax,2
-    imul rax,CHUNK
+    imul rax,%3
     BUFFER %1,rax
 %endmacro
 %macro REBASE 1-*                       ; rax = the allocation
@@ -850,6 +863,8 @@ graph_alloc:
     call emit_layers
     mov rdi,[sx]
     call emit_head
+    mov rsi,[logits]
+    mov edi,1
     call emit_argmax
     call end_graph
     mov [dec_count],eax
@@ -1169,19 +1184,24 @@ emit_norm:
     LAUNCH k_rmsnorm_256,[batch],1,1,L_WAIT
     ret
 
+emit_embed:                             ; rdx = where the vectors of [batch] tokens go
+    mov rdi,[embed]
+    mov [args+0x10],rdx
+    ARGQ 0,[rdi+tensor.imma]
+    ARGQ 0x18,[token_ids_va]
+    ARGQ 0x20,[dim]
+    ARGQ 0x28,[rdi+tensor.row]
+    LAUNCH k_embed_q4k,1,[batch],1,L_WAIT
+    ret
+
 ; Embedding and all layers for [batch] tokens
 emit_layers:
     push rbx
     push r12
     push r13
     push r14
-    mov rdi,[embed]
-    ARGQ 0,[rdi+tensor.imma]
-    ARGQ 0x10,[sx]
-    ARGQ 0x18,[token_ids_va]
-    ARGQ 0x20,[dim]
-    ARGQ 0x28,[rdi+tensor.row]
-    LAUNCH k_embed_q4k,1,[batch],1,L_WAIT
+    mov rdx,[sx]
+    call emit_embed
     xor r13d,r13d
     lea r12,[layers]
     lea r14,[state_ptrs]
@@ -1210,6 +1230,8 @@ emit_layers:
     GEMV [r12+DG],[sx_norm],[sgate],L_WAIT
     GEMV [r12+DU],[sx_norm],[sup],0
     mov eax,[ffwidth]
+    mov rsi,[sup]
+    mov rdx,[sgate]
     call emit_swiglu
     GEMV [r12+DDW],[sup],[sx],L_WAIT,1
 .next:
@@ -1230,14 +1252,14 @@ emit_layers:
     pop rbx
     ret
 
-emit_swiglu:                            ; sup *= silu(sgate), eax wide
+emit_swiglu:                            ; rsi[] *= silu(rdx[]), eax wide
     mov [args+0x18],eax
     mov [args+0x20],eax
     lea r8d,[rax+31]
     shr r8d,5
-    ARGQ 0,[sup]
-    ARGQ 8,[sgate]
-    ARGQ 0x10,[sup]
+    mov [args],rsi
+    mov [args+8],rdx
+    mov [args+0x10],rsi
     LAUNCH k_swiglu,r8d,[batch],1,L_WAIT
     ret
 
@@ -1404,6 +1426,8 @@ emit_moe:                               ; r12 = layer, r13 = its number
     GEMV [r12+SG],[sx_norm],[sgate],0
     GEMV [r12+SU],[sx_norm],[sup],0
     mov eax,[sharedwidth]
+    mov rsi,[sup]
+    mov rdx,[sgate]
     call emit_swiglu
     ARGQ 0,rbx
     ARGQ 8,[sout]
@@ -1451,22 +1475,61 @@ emit_moe:                               ; r12 = layer, r13 = its number
 emit_head:                              ; rdi = one hidden vector -> [logits]
     push qword [batch]
     mov qword [batch],1
-    mov rsi,[final_norm]
-    mov rdx,[snorm]
-    call emit_norm
-    GEMV [lm_head],[snorm],[logits],L_WAIT
+    mov rsi,[logits]
+    call emit_logits
     pop qword [batch]
     ret
 
-emit_argmax:                            ; [logits] -> [out_id]
-    ARGQ 0,[logits]
-    ARGQ 8,[sgate]
+emit_logits:                            ; rdi = [batch] hidden vectors, rsi = their logits
+    push rsi
+    mov rsi,[final_norm]
+    mov rdx,[snorm]
+    call emit_norm
+    pop rdx
+    GEMV [lm_head],[snorm],rdx,L_WAIT
+    ret
+
+emit_argmax:                            ; rsi = logits after edi tokens -> [out_id], one each
+    push rbx
+    push r12
+    push r13
+    mov r12,rsi
+    mov r13d,edi
+    xor ebx,ebx
+    mov ecx,L_WAIT
+.part:
+    mov [args],r12
+    mov eax,ebx
+    shl eax,10
+    add rax,[sgate]
+    mov [args+8],rax
     ARGD 0x10,[vocab]
-    LAUNCH k_argmax_fast_p1,128,1,1,L_WAIT
-    ARGQ 0,[sgate]
-    ARGQ 8,[out_id]
+    LAUNCH k_argmax_fast_p1,128,1,1,ecx
+    mov rax,[vocab]
+    lea r12,[r12+rax*4]
+    xor ecx,ecx
+    inc ebx
+    cmp ebx,r13d
+    jb .part
+    xor ebx,ebx
+    mov ecx,L_WAIT | L_HOST
+.best:
+    mov eax,ebx
+    shl eax,10
+    add rax,[sgate]
+    mov [args],rax
+    mov rax,[out_id]
+    lea rax,[rax+rbx*4]
+    mov [args+8],rax
     ARGD 0x10,128
-    LAUNCH k_argmax_fast_p2,1,1,1,L_WAIT | L_HOST
+    LAUNCH k_argmax_fast_p2,1,1,1,ecx
+    mov ecx,L_HOST
+    inc ebx
+    cmp ebx,r13d
+    jb .best
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; ---------------------------------------------------------------- passes
@@ -1488,6 +1551,8 @@ write_inputs:
     cmp rax,[max_seq]
     ja .full
     cmp qword [draft_layers],0
+    je .no_draft
+    cmp qword [batch],1                 ; draft_inject writes its own
     je .no_draft
     lea rsi,[draft_freq]
     mov edx,128
@@ -1632,6 +1697,8 @@ flush_graph:
     jmp wait_graph
 greedy_head:                            ; -> eax = the most likely token
     call project_head
+    mov rsi,[logits]
+    mov edi,1
     call emit_argmax
     call flush_graph
     mov rax,[out_id]

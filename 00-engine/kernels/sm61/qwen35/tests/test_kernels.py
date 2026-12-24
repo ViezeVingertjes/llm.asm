@@ -202,33 +202,34 @@ def t_experts(p, down, n, k_in, nb, topk, missing):
 def t_f16(p, m, k, nb):
     w, x = [tp.f16(v) for v in p.u(m * k)], p.u(nb * k)
     rows = [w[r * k:(r + 1) * k] for r in range(m)]
-    p.case(f"k_gemv_f16 {m}x{k}", "k_gemv_f16", (m, nb), [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", 2 * k)],
+    p.case(f"k_gemv_f16 {m}x{k}", "k_gemv_f16", (m, (nb + 3) // 4),
+           [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", 2 * k), (0xf8, "I", nb)],
            [dict(init=tp.ph(w), arg=0), dict(init=tp.pf(x), arg=8),
             dict(expect=tp.pf([v for t in range(nb) for v in tp.gemv_ref(rows, x[t * k:(t + 1) * k])]), arg=0x10)])
 
 
-def t_copy(p, n, t, x_row, y_row):
-    x, y = p.u(t * x_row * 4), p.u(t * y_row * 4)
+def t_copy(p, n, t, y_row):
+    x, y = p.u(t * n * 4), p.u(t * y_row * 4)
     exp = list(y)
     for b in range(t):
-        exp[b * y_row * 4:(b * y_row + n) * 4] = x[b * x_row * 4:(b * x_row + n) * 4]
-    p.case("k_copy_rows", "k_copy_rows", ((n + 127) // 128, t), [(0x10, "I", n), (0x14, "I", x_row), (0x18, "I", y_row)],
+        exp[b * y_row * 4:(b * y_row + n) * 4] = x[b * n * 4:(b + 1) * n * 4]
+    p.case("k_copy_rows", "k_copy_rows", ((n + 127) // 128, t), [(0x10, "I", n), (0x14, "I", y_row)],
            [dict(init=tp.pf(x), arg=0), dict(init=tp.pf(y), expect=tp.pf(exp), arg=8)], tol=0)
 
 
-def t_block_conv(p, dim, t, side, add):
+def t_block_conv(p, dim, t, side):
     g = dim // 16
     x, dyn, base, y = p.u(t * dim), p.u(t * 4 * g), p.u(4 * dim), p.u(t * dim)
     exp = []
     for b in range(t):
         for i in range(dim):
-            v = y[b * dim + i] if add else 0.0
+            v = y[b * dim + i] if side else 0.0
             for tap in range(min(b + 1, 2)):
                 at = 2 * side + tap
                 v += (dyn[(4 * b + at) * g + i // 16] + base[at * dim + i]) * x[(b - tap) * dim + i]
             exp.append(v)
-    p.case(f"k_block_conv side={side} add={add}", "k_block_conv", ((dim + 255) // 256, t),
-           [(0x20, "I", dim), (0x24, "I", side), (0x28, "I", add)],
+    p.case(f"k_block_conv side={side}", "k_block_conv", ((dim + 255) // 256, t),
+           [(0x20, "I", dim), (0x24, "I", side)],
            [dict(init=tp.pf(x), arg=0), dict(init=tp.pf(dyn), arg=8), dict(init=tp.pf(base), arg=0x10),
             dict(init=tp.pf(y), expect=tp.pf(exp), arg=0x18)])
 
@@ -326,19 +327,22 @@ def all_cases(p):
     tp.t_conv4(p, 1)
     tp.t_conv4(p, 20)
     tp.t_conv4(p, 4, hold=1)
+    tp.t_conv4(p, 4, hold=2)
     tp.t_delta(p)
     tp.t_delta(p, hold=1)
+    tp.t_delta(p, hold=2)
     tp.t_qk(p, True, 4, 2, 256, 64, 2, 5)
     tp.t_attn(p, True, 4, 2, 256, 2, 300)
     tp.t_attn(p, True, 2, 1, 256, 1, 2)
-    for m, k, nb in ((13, 512, 6), (40, 2048, 4), (9, 4096, 1), (16, 6144, 4)):
+    for m, k, nb in ((13, 512, 6), (40, 2048, 4), (9, 4096, 1), (16, 6144, 4), (16, 16384, 4)):
         tp.t_gemv(p, "q40", m, k, nb, 0, "bt")
     t_f16(p, 5, 2048, 3)
+    t_f16(p, 5, 2048, 6)
     t_f16(p, 3, 300, 1)
-    t_copy(p, 512, 3, 512, 4096)
-    t_copy(p, 130, 2, 130, 200)
-    for side, add in ((0, 0), (1, 1)):
-        t_block_conv(p, 512, 4, side, add)
+    t_copy(p, 512, 3, 4096)
+    t_copy(p, 130, 2, 200)
+    for side in (0, 1):
+        t_block_conv(p, 512, 4, side)
     t_draft_qk(p, 4, 2, 4, 5, 16)
     t_draft_qk(p, 0, 2, 3, 14, 16)
     t_draft_attn(p, 4, 2, 4, 0, 64, 40)

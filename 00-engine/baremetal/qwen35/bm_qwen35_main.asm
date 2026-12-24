@@ -221,6 +221,15 @@ bm_qwen35_entry:
 
     lea rdi,[k_bm_open]
     call sys_write_str
+%ifdef GPU_TARGET_GP102
+    mov rax,[bm_env_ptr]                ; the second file of this model is a draft model
+    cmp qword [rax+ENV_PLE_SIZE],0
+    je .no_draft
+    mov qword [bm_file],ENV_PLE_BASE
+    call draft_open
+    mov qword [bm_file],ENV_GGUF_BASE
+.no_draft:
+%endif
     lea rdi,[k_dummy_path]
     call gg_open
 %ifndef GPU_TARGET_GP102
@@ -1058,20 +1067,23 @@ bm_emit_ser:
     pop rcx
     ret
 
+; A file is its base and size in the environment table, at [bm_file]
 sys_openat_ro:
     mov eax,3
     ret
 
 sys_fstat:
     mov rax,[bm_env_ptr]
-    mov rax,[rax+ENV_GGUF_SIZE]
+    add rax,[bm_file]
+    mov rax,[rax+8]
     mov [rsi+48],rax
     xor eax,eax
     ret
 
 sys_mmap_file:
     mov rax,[bm_env_ptr]
-    mov rax,[rax+ENV_GGUF_BASE]
+    add rax,[bm_file]
+    mov rax,[rax]
     ret
 
 sys_close:
@@ -1215,6 +1227,7 @@ k_bm_ready:     db '*** BARE-METAL LLM ENGINE READY ON REAL ', GPU_CARD, ' (ZERO
 
 section .bss
 bm_env_ptr:     resq 1
+bm_file:        resq 1                  ; ENV_GGUF_BASE or ENV_PLE_BASE
 bm_saved_rsp:   resq 1
 bm_chunk_in:    resq 1
 bm_chunk_rem:   resq 1

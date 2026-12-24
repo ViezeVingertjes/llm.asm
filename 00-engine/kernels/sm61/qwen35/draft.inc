@@ -13,6 +13,12 @@
 ; the commit runs those updates again for the right tokens only. K and V need no such care:
 ; they lie at their position, and the next pass overwrites the wrong ones. That goes for the
 ; draft model's K and V too, which come from the hidden vectors (emit_inject).
+;
+; The text is not always the one without a draft model, nor the same in every run: how many
+; guesses a pass checks depends on measured times, and the products for 1, 2 and 4 tokens round
+; differently, as do the card and the CPU. Fed the same text, the logits differ no more than they
+; do without a draft model for another prefill chunk or number of experts on the card. So only
+; tokens that are about equally likely can change places.
 
 %define SPEC_TOKENS     4               ; in a check. The batched kernels take tokens by fours
 %define DRAFT_LAYERS    8               ; most
@@ -61,8 +67,8 @@ name_succ:  db 'selector_successor.weight',0
 name_d2t:   db 'd2t',0
 align 4
 least_score: dd -40.0
-; At first: the time of a pass over 0 (a draft), 1, 2 .. tokens, over that of 1
-pass_ratio: dd 0.25, 1.0, 1.25, 1.65, 1.9
+; At first: the time of a pass over 1, 2 .. tokens, over that of 1
+pass_ratio: dd 1.0, 1.25, 1.65, 1.9
 time_most:  dd 1.3                      ; a longer time than expected counts as this many times
 time_own:   dd 0.125                    ; how fast the times follow: of the pass that ran,
 time_other: dd 0.015625                 ; and of the others
@@ -92,7 +98,6 @@ draft_eps:      resq 1
 draft_mask:     resq 1
 draft_ntaps:    resq 1
 draft_ring:     resq 1                  ; positions in its cache
-draft_temp:     resq 1
 draft_count:    resq 1                  ; of draft_tensors
 draft_rows:     resq 1                  ; of its output layer
 draft_taps:     resd DRAFT_TAPS         ; the layers whose input it sees
@@ -144,8 +149,7 @@ taps_waiting: resd 1                    ; such rows, for the tokens before [posi
 inject_batch: resd 1                    ; the list in inject_pb is for this many, 0 = none
 inject_dwords: resd 1
 alignb 8
-tap_slot: resq DRAFT_TAPS               ; the launches that fill dtap, of the last list made
-plain_tap_slot: resq DRAFT_TAPS         ; and of the list of plain decoding
+tap_slot: resq DRAFT_TAPS               ; the launches that fill dtap in the list of plain decoding
 
 stat_drafts: resq 1
 stat_checks: resq 1                     ; passes with guesses
@@ -158,7 +162,7 @@ spec_used: resd 1                       ; tokens of the last check that the call
 spec_count: resd 1                      ; of this many; clear_state clears both at once
 spec_ids: resd SPEC_TOKENS
 spec_dwords: resd SPEC_LISTS
-swapped: resq 6
+swapped: resq 7                         ; sqkv .. sv, while those of a check are there
 draft_freq: resd 64
 spec_sure: resd SPEC_TOKENS             ; how likely the draft model thinks its guess at a place is
 alignb 32
@@ -174,35 +178,27 @@ bad_draft:
     jmp fatal
 
 ; ---------------------------------------------------------------- the file
-; draft_open(rdi = path), before gg_open: that one replaces the tables this reads
+; draft_open(rdi = path), before gg_open: that one replaces the tables this reads. Preserves nothing.
 draft_open:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
     call gg_index
     lea rdi,[arch_draft]
     call gg_equal
     jne bad_draft
 %macro DRANGE 4                         ; variable, key, least, most
     PARAM %1,%2
-    cmp qword [%1],%3
-    jb bad_draft
-    cmp qword [%1],%4
-    ja bad_draft
+    RANGE %1,%3,%4,bad_draft
 %endmacro
     DRANGE draft_dim,'embedding_length',256,4096
     DRANGE draft_ff,'feed_forward_length',256,16384
     DRANGE draft_heads,'attention.head_count',1,64
     DRANGE draft_kv,'attention.head_count_kv',1,64
-    DRANGE draft_temp,'attention.key_length',128,128
-    DRANGE draft_temp,'rope.dimension_count',128,128
-    DRANGE draft_temp,'conv_kernel_size',2,2
-    DRANGE draft_temp,'conv_group_size',16,16
-    DRANGE draft_temp,'selector_rank',DRAFT_RANK,DRAFT_RANK
-    DRANGE draft_temp,'selector_top_k',DRAFT_TOP,DRAFT_TOP
-    DRANGE draft_temp,'block_size',SPEC_TOKENS,65536
+    DRANGE temp,'attention.key_length',128,128
+    DRANGE temp,'rope.dimension_count',128,128
+    DRANGE temp,'conv_kernel_size',2,2
+    DRANGE temp,'conv_group_size',16,16
+    DRANGE temp,'selector_rank',DRAFT_RANK,DRAFT_RANK
+    DRANGE temp,'selector_top_k',DRAFT_TOP,DRAFT_TOP
+    DRANGE temp,'block_size',SPEC_TOKENS,65536
     DRANGE draft_window,'attention.sliding_window',1,65536
     PARAM draft_theta,'rope.freq_base'
     PARAM draft_eps,'attention.layer_norm_rms_epsilon'
@@ -252,11 +248,6 @@ draft_open:
     dec rcx
     jnz .tensor
     DRANGE draft_layers,'block_count',1,DRAFT_LAYERS
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
     ret
 
 draft_tensor:                           ; rdi = name -> rax = tensor
@@ -271,14 +262,7 @@ draft_tensor:                           ; rdi = name -> rax = tensor
 ; DSHAPE tensor, k, n, third size, type
 %macro DSHAPE 5
     mov rdi,%1
-    mov rax,%2
-    cmp [rdi+tensor.k],eax
-    jne bad_draft
-    mov rax,%3
-    cmp [rdi+tensor.n],eax
-    jne bad_draft
-    cmp dword [rdi+tensor.experts],%4
-    jne bad_draft
+    SIZES %2,%3,%4,bad_draft
     cmp dword [rdi+tensor.type],%5
     jne bad_draft
 %endmacro
@@ -305,10 +289,12 @@ draft_init:
     cmp rax,[vocab]
     jae bad_draft
     mov rcx,[draft_ntaps]
+    mov rdx,[nlayer]                    ; rising, so none twice: each has one launch
 .tap:
     mov eax,[draft_taps+rcx*4-4]
-    cmp rax,[nlayer]
+    cmp rax,rdx
     jae bad_draft
+    mov edx,eax
     dec rcx
     jnz .tap
     mov rax,[draft_window]
@@ -382,7 +368,7 @@ draft_init:
 
 ; ---------------------------------------------------------------- memory and weights
 ; Q4_0 has 32 weights after each scale; this makes eight such blocks one of 144 bytes, in the
-; order of Q4_K. rdi = to, rsi = from, rcx = how many
+; order of Q4_K. rdi = to, rsi = from, rcx = bytes
 pack_q40:
     pcmpeqd xmm7,xmm7
     psrlw xmm7,12
@@ -417,7 +403,7 @@ pack_q40:
 %endrep
     add rsi,8*18
     add rdi,144
-    dec rcx
+    sub rcx,144
     jnz .next
     ret
 
@@ -446,12 +432,8 @@ each_draft_weight:
 .place:                                 ; rbx = bytes so far
     cmp dword [rdi+tensor.type],T_Q40
     jne .size
-    test byte [rdi+tensor.k],255
+    test byte [rdi+tensor.k],255        ; pack_q40 makes 144 bytes of 256, as many as it was
     jnz bad_draft
-    mov eax,[rdi+tensor.k]              ; as large as it was: 144 bytes per 256
-    shr eax,8
-    imul eax,eax,144
-    mov [rdi+tensor.row],rax
 .size:
     mov [rdi+tensor.imma],rbx
     add rbx,[rdi+tensor.bytes]
@@ -462,49 +444,14 @@ each_draft_weight:
     add [rdi+tensor.imma],rbx
     mov rsi,[rdi+tensor.offset]
     mov rdx,[rdi+tensor.bytes]
+    lea rax,[pack_q40]
     cmp dword [rdi+tensor.type],T_Q40
     mov rdi,[rdi+tensor.imma]
     jne copy_in
-    push r12
-    push r13
-    push r14
-    push r15
-    mov r12,rdi
-    mov r13,rsi
-    mov r14,rdx
-.piece:
-    mov r15d,STAGE_BYTES/144*144
-    cmp r15,r14
-    cmova r15,r14
-    mov rdi,[stage]
-    mov rsi,r13
-    mov rax,r15
-    xor edx,edx
-    mov ecx,144
-    div rcx
-    mov rcx,rax
-    call pack_q40
-    mov rdi,r12
-    mov rsi,[stage]
-    mov rdx,r15
-    call gpu_dma_copy
-    test rax,rax
-    js fail_gpu
-    add r12,r15
-    add r13,r15
-    sub r14,r15
-    jnz .piece
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    ret
+    jmp copy_in_by
 
 %macro SPEC_BUFFER 2                    ; name, floats per token
-    mov rax,%2
-    shl rax,2
-    imul rax,SPEC_TOKENS
-    BUFFER %1,rax
+    ACTIVATION %1,%2,SPEC_TOKENS
 %endmacro
 
 draft_alloc:
@@ -606,11 +553,26 @@ draft_alloc:
     lea rsi,[draft_theta]
     mov edx,128
     call rope_frequencies
+
+    mov rax,[d_pred]                    ; read these from the drive now, not during a round
+    call .read
+    mov rax,[d_succ]
+    call .read
     pop r14
     pop r13
     pop r12
     pop rbp
     pop rbx
+    ret
+.read:                                  ; rax = tensor
+    mov rsi,[rax+tensor.offset]
+    mov rcx,[rax+tensor.bytes]
+    add rcx,rsi
+.page:
+    mov al,[rsi]
+    add rsi,4096
+    cmp rsi,rcx
+    jb .page
     ret
 
 ; ---------------------------------------------------------------- command lists
@@ -706,8 +668,12 @@ emit_tap:
 .copy:
     dec rcx
     lea rdx,[tap_slot]
+    mov rax,[pb_base]
+    cmp rax,[dec_pb]
+    jne .place
     mov rax,[pool_at]
     mov [rdx+rcx*8],rax
+.place:
     imul rcx,[dim]
     shl rcx,2
     add rcx,[dtap]
@@ -716,10 +682,9 @@ emit_tap:
     mov eax,[dim]
     shr eax,2                           ; 16 bytes each
     mov [args+0x10],eax
-    mov [args+0x14],eax
     lea r8d,[rax+127]
     imul eax,[draft_ntaps]
-    mov [args+0x18],eax
+    mov [args+0x14],eax
     shr r8d,7
     LAUNCH k_copy_rows,r8d,[batch],1,0
     ret
@@ -731,7 +696,11 @@ emit_f16:                               ; rdi = tensor, rsi = x, rdx = y, ecx = 
     ARGD 0x18,[rdi+tensor.n]
     ARGD 0x1c,[rdi+tensor.k]
     ARGD 0x20,[rdi+tensor.row]
-    LAUNCH k_gemv_f16,[rdi+tensor.n],[batch],1,ecx
+    mov eax,[batch]
+    mov [args+0xf8],eax
+    add eax,3
+    shr eax,2
+    LAUNCH k_gemv_f16,[rdi+tensor.n],eax,1,ecx
     ret
 
 ; The convolution before a part of a layer (r8d = 0: dh1 to dh2) or after it (r8d = 1: dh1 is
@@ -746,7 +715,6 @@ emit_block_conv:
     mov [args+0x18],rax
     ARGD 0x20,[dim]
     mov [args+0x24],r8d
-    mov [args+0x28],r8d
     mov r8d,[dim]
     shr r8d,8
     LAUNCH k_block_conv,r8d,[batch],1,L_WAIT
@@ -771,13 +739,8 @@ emit_block_conv:
 emit_draft:
     push rbx
     push r12
-    mov rdi,[embed]
-    ARGQ 0,[rdi+tensor.imma]
-    ARGQ 0x10,[dhid]
-    ARGQ 0x18,[token_ids_va]
-    ARGQ 0x20,[dim]
-    ARGQ 0x28,[rdi+tensor.row]
-    LAUNCH k_embed_q4k,1,[batch],1,L_WAIT
+    mov rdx,[dhid]
+    call emit_embed
     xor ebx,ebx
     lea r12,[draft_fields]
 .layer:
@@ -817,15 +780,10 @@ emit_draft:
     BLOCK_IN D_FN,D_FPROJ,D_FBASE
     GEMV [r12+D_G],[dh2],[dgate],L_WAIT
     GEMV [r12+D_U],[dh2],[dup],0
-    ARGQ 0,[dup]
-    ARGQ 8,[dgate]
-    ARGQ 0x10,[dup]
     mov eax,[draft_ff]
-    mov [args+0x18],eax
-    mov [args+0x20],eax
-    lea r8d,[rax+31]
-    shr r8d,5
-    LAUNCH k_swiglu,r8d,[batch],1,L_WAIT
+    mov rsi,[dup]
+    mov rdx,[dgate]
+    call emit_swiglu
     GEMV [r12+D_D],[dup],[dh1],L_WAIT
     mov rdi,[r12+D_FBASE]
     mov r8d,1
@@ -845,86 +803,49 @@ emit_draft:
     mov rdx,[host_gate]
     mov ecx,L_HOST
     call emit_f16
-    ARGQ 0,[dlogits]
+    mov eax,[draft_rows]                ; the token at place 0 is known
+    mov [args+0x10],eax
+    shl rax,2
+    add rax,[dlogits]
+    mov [args],rax
     ARGQ 8,[dtop]
     mov eax,[draft_rows]
-    mov [args+0x10],eax
     lea r8d,[rax+1023]
     shr r8d,10
     mov [args+0x14],r8d
     mov ebx,r8d
-    LAUNCH k_top16_p1,r8d,[batch],1,L_WAIT
+    LAUNCH k_top16_p1,r8d,SPEC_TOKENS-1,1,L_WAIT
     ARGQ 0,[dtop]
-    ARGQ 8,[host_top]
+    mov rax,[host_top]
+    add rax,DRAFT_TOP*8
+    mov [args+8],rax
     shl ebx,4
     mov [args+0x10],ebx
-    LAUNCH k_top16_p2,1,[batch],1,L_WAIT | L_HOST
+    LAUNCH k_top16_p2,1,SPEC_TOKENS-1,1,L_WAIT | L_HOST
     pop r12
     pop rbx
     ret
 
 ; The pass over [batch] tokens, with the logits and the best token after each
 emit_check:
-    push rbx
     mov dword [held],1
     call emit_layers
     mov dword [held],0
     mov rdi,[sx]
-    mov rsi,[final_norm]
-    mov rdx,[snorm]
-    call emit_norm
-    GEMV [lm_head],[snorm],[spec_logits],L_WAIT
-    xor ebx,ebx
-    mov ecx,L_WAIT
-.best_of_part:
-    mov rax,[vocab]
-    shl rax,2
-    imul rax,rbx
-    add rax,[spec_logits]
-    mov [args],rax
-    mov eax,ebx
-    shl eax,10
-    add rax,[sgate]
-    mov [args+8],rax
-    ARGD 0x10,[vocab]
-    LAUNCH k_argmax_fast_p1,128,1,1,ecx
-    xor ecx,ecx
-    inc ebx
-    cmp ebx,[batch]
-    jb .best_of_part
-    xor ebx,ebx
-    mov ecx,L_WAIT | L_HOST
-.best:
-    mov eax,ebx
-    shl eax,10
-    add rax,[sgate]
-    mov [args],rax
-    mov rax,[out_id]
-    lea rax,[rax+rbx*4]
-    mov [args+8],rax
-    ARGD 0x10,128
-    LAUNCH k_argmax_fast_p2,1,1,1,ecx
-    mov ecx,L_HOST
-    inc ebx
-    cmp ebx,[batch]
-    jb .best
-    pop rbx
-    ret
+    mov rsi,[spec_logits]
+    call emit_logits
+    mov rsi,[spec_logits]
+    mov edi,[batch]
+    jmp emit_argmax
 
 ; Exchange the buffers that lead to the states with those of layer r13; again to undo it
 swap_delta_buffers:
+    lea rsi,[sqkv]
+    lea rdi,[swapped]
+    mov ecx,7
     cmp qword [swapped],0
     jne .back
-%assign i 0
-%macro KEEP 1-*
-%rep %0
-    mov rax,[%1]
-    mov [swapped+8*i],rax
-%assign i i+1
-%rotate 1
-%endrep
-%endmacro
-    KEEP sqkv,sq,sk,sv,sa,sb
+    rep movsq
     mov rax,[held_bytes]
     imul rax,r13
     add rax,[held_base]
@@ -943,28 +864,18 @@ swap_delta_buffers:
     HOLD sb,hvalue
     ret
 .back:
-%assign i 0
-%macro RESTORE 1-*
-%rep %0
-    mov rax,[swapped+8*i]
-    mov [%1],rax
-%assign i i+1
-%rotate 1
-%endrep
-%endmacro
-    RESTORE sqkv,sq,sk,sv,sa,sb
+    xchg rsi,rdi
+    rep movsq
     mov qword [swapped],0
     ret
 
 ; The states take in the first [batch] tokens of a check
 emit_commit:
-    push rbx
     push r12
     push r13
     push r14
     push r15
-    lea rbx,[emit_state]                ; first S, from what is there already
-.kind:
+    mov dword [held],2                  ; nothing but the states and the inputs of the convolutions
     mov r15d,L_WAIT
     xor r13d,r13d
     lea r12,[layers]
@@ -973,8 +884,10 @@ emit_commit:
     cmp qword [r12+QKV],0
     je .next
     call swap_delta_buffers
-    mov ecx,r15d                        ; the layers beside each other
-    call rbx
+    mov ecx,r15d
+    call emit_state
+    xor ecx,ecx                         ; all beside each other
+    call emit_conv
     call swap_delta_buffers
     xor r15d,r15d
 .next:
@@ -983,15 +896,11 @@ emit_commit:
     inc r13d
     cmp r13,[nlayer]
     jb .layer
-    lea rax,[emit_conv]                 ; then the inputs of the convolutions
-    cmp rbx,rax
-    mov rbx,rax
-    jne .kind
+    mov dword [held],0
     pop r15
     pop r14
     pop r13
     pop r12
-    pop rbx
     ret
 
 ; list_at(rax = number) -> rdi = its pushbuffer, esi = its dwords
@@ -1008,10 +917,6 @@ list_at:
 
 draft_lists:
     push rbx
-    lea rsi,[tap_slot]                  ; the list of plain decoding came just before
-    lea rdi,[plain_tap_slot]
-    mov ecx,DRAFT_TAPS
-    rep movsq
     mov rax,[spec_pool]
     mov [pool_at],rax
     xor ebx,ebx
@@ -1057,14 +962,25 @@ draft_lists:
     ret
 
 ; ---------------------------------------------------------------- rounds
-; decode_step_and_head(edi = token) with a draft model
-draft_step:
+; edi = token -> carry if the last check had it next, and eax = its place there
+spec_hit:
     mov eax,[spec_used]
     cmp eax,[spec_count]
-    jae .round
+    jae .ret                            ; no carry
     lea rcx,[spec_ids]
     cmp edi,[rcx+rax*4]
-    jne .round
+    jne .no
+    stc
+.ret:
+    ret
+.no:
+    clc
+    ret
+
+; decode_step_and_head(edi = token) with a draft model
+draft_step:
+    call spec_hit
+    jnc .round
     inc qword [decode_steps]
 .take:                                  ; eax = the place in the last check -> eax = the best token
     inc dword [spec_used]
@@ -1123,15 +1039,14 @@ draft_step:
     call choose_guesses
     mov [batch],rax
     call start_time
-    call sys_clock_ns
-    add [decode_ns],rax
     cmp qword [batch],1
     jne .check
+    call sys_clock_ns
+    add [decode_ns],rax
     call decode_step_and_head.run       ; the token and its place are written already
     mov ecx,1
     jmp learn_time
 .check:
-    sub [decode_ns],rax
     lea rsi,[spec_ids]
     mov rdi,[token_ids_va]
     mov ecx,[batch]
@@ -1174,7 +1089,7 @@ place_taps:
     mov ecx,[taps_waiting]
     imul rax,rcx
     add rax,[dtap]
-    lea rsi,[plain_tap_slot]
+    lea rsi,[tap_slot]
     mov rcx,[draft_ntaps]
 .next:
     mov rdi,[rsi]
@@ -1238,13 +1153,9 @@ draft_inject:
 draft_forward:
     cmp edx,1
     jne .new_text
-    mov eax,[spec_used]
-    cmp eax,[spec_count]
-    jae .commit
-    lea rcx,[spec_ids]
-    mov ecx,[rcx+rax*4]
-    cmp ecx,[rsi]
-    jne .commit
+    mov edi,[rsi]
+    call spec_hit
+    jnc .commit
     call draft_step.take
     stc
     ret
@@ -1301,13 +1212,13 @@ learn_time:
     jz .done
     movss xmm3,[one]                    ; no pass has run yet, so none is known
 .others:
-    divss xmm0,[rdi+rcx*4]              ; what a pass over one token would take
+    divss xmm0,[rdi+rcx*4-4]            ; what a pass over one token would take
     mov eax,SPEC_TOKENS
 .other:
     cmp eax,ecx
     je .next
     movaps xmm1,xmm0
-    mulss xmm1,[rdi+rax*4]
+    mulss xmm1,[rdi+rax*4-4]
     subss xmm1,[rsi+rax*4]
     mulss xmm1,xmm3
     addss xmm1,[rsi+rax*4]
@@ -1439,10 +1350,7 @@ draft_walk:
     cmp ecx,DRAFT_RANK
     jb .follow
     vaddps ymm0,ymm0,ymm1
-    vextractf128 xmm1,ymm0,1
-    vaddps xmm0,xmm0,xmm1
-    vhaddps xmm0,xmm0,xmm0
-    vhaddps xmm0,xmm0,xmm0
+    HSUM 0,1
     vaddss xmm0,xmm0,[r13]
     vmovss [r9],xmm0
     vcomiss xmm0,xmm3
