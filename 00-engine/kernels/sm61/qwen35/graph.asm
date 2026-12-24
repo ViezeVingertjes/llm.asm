@@ -18,6 +18,8 @@
 %define STAGE_BYTES     (32 << 20)
 %define ROPE_MAX        256
 %define SEM_ACQUIRE_GEQ 4               ; NVC06F_SEMAPHORED_OPERATION_ACQ_GEQ
+%define T_F16           1
+%define T_Q40           2               ; as draft.inc packs it
 %define T_Q4K           12
 %define T_Q6K           14
 
@@ -75,6 +77,16 @@ KDEF k_moe_down_q4k
 KDEF k_moe_down_q6k
 KDEF k_argmax_fast_p1
 KDEF k_argmax_fast_p2
+KDEF k_gemv_q4k_b2
+KDEF k_gemv_q6k_b2
+KDEF k_gemv_q40_bt
+KDEF k_gemv_f16
+KDEF k_copy_rows
+KDEF k_block_conv
+KDEF k_draft_qk
+KDEF k_draft_attn
+KDEF k_top16_p1
+KDEF k_top16_p2
 
 state_err:  db 'Unsupported model geometry or tensor',10,0
 seq_err:    db 'Maximum sequence length exceeded',10,0
@@ -185,7 +197,8 @@ sroute: resq 1
 ssroute: resq 1
 sids: resq 1
 sprob: resq 1
-logits: resq 1
+logits: resq 1                          ; of the last token; logits_own or a row of spec_logits
+logits_own: resq 1
 head_in: resq 1
 ; written by the CPU through the bus
 state_va: resq 1                        ; +4 start position
@@ -216,6 +229,7 @@ pb_base: resq 1
 pb_count: resd 1
 dec_count: resd 1
 pick_value: resd 1
+held: resd 1                            ; 1 = emit_delta leaves the states as they are (draft.inc)
 mtp_ready: resb 1                       ; always 0; the front ends read it
 alignb 64
 args: resb ARGS_BYTES
@@ -526,6 +540,10 @@ graph_init:
     inc r12
     cmp r12,[nlayer]
     jb .layer
+    cmp qword [draft_layers],0
+    je .no_draft
+    call draft_init
+.no_draft:
     pop r15
     pop r14
     pop r13
@@ -750,6 +768,8 @@ graph_alloc:
     xor esi,esi
     call alloc_checked
     REBASE sx,sx_norm,sqkv,sz,sa,sb,sq,sk,sv,sout,snorm,sgate,sup,sroute,ssroute,sids,sprob,logits
+    mov rax,[logits]
+    mov [logits_own],rax
 
     xor r12d,r12d
     BUFFER state_va,64
@@ -810,32 +830,14 @@ graph_alloc:
     cmp rbx,[nlayer]
     jb .state
 
-    xor ecx,ecx                         ; theta^(-2i/rope_dim)
-.freq:
-    lea eax,[rcx*2]
-    cvtsi2ss xmm0,eax
-    cvtsi2ss xmm1,qword [rope_dim]
-    divss xmm0,xmm1
-    movss [temp],xmm0
-    fld dword [temp]
-    fchs
-    fld dword [theta]
-    fyl2x
-    fld st0
-    frndint
-    fxch st1
-    fsub st0,st1
-    f2xm1
-    fld1
-    faddp
-    fscale
-    fstp st1
-    fstp dword [rope_freq+rcx*4]
-    inc ecx
-    lea eax,[rcx*2]
-    cmp rax,[rope_dim]
-    jb .freq
-
+    lea rdi,[rope_freq]
+    lea rsi,[theta]
+    mov rdx,[rope_dim]
+    call rope_frequencies
+    cmp qword [draft_layers],0
+    je .no_draft
+    call draft_alloc                    ; before the experts take what is left
+.no_draft:
     call clear_state
     cmp qword [experts],0
     je .no_experts
@@ -851,10 +853,43 @@ graph_alloc:
     call emit_argmax
     call end_graph
     mov [dec_count],eax
+    cmp qword [draft_layers],0
+    je .no_lists
+    call draft_lists
+.no_lists:
     pop r14
     pop r13
     pop r12
     pop rbx
+    ret
+
+; theta^(-2i/dims) for i < dims/2: rdi = to, rsi = theta (f32), rdx = dims
+rope_frequencies:
+    xor ecx,ecx
+.freq:
+    lea eax,[rcx*2]
+    cvtsi2ss xmm0,eax
+    cvtsi2ss xmm1,rdx
+    divss xmm0,xmm1
+    movss [temp],xmm0
+    fld dword [temp]
+    fchs
+    fld dword [rsi]
+    fyl2x
+    fld st0
+    frndint
+    fxch st1
+    fsub st0,st1
+    f2xm1
+    fld1
+    faddp
+    fscale
+    fstp st1
+    fstp dword [rdi+rcx*4]
+    inc ecx
+    lea eax,[rcx*2]
+    cmp rax,rdx
+    jb .freq
     ret
 
 clear_state:
@@ -862,6 +897,8 @@ clear_state:
     push r13
     push r14
     mov qword [position],0
+    mov qword [spec_used],0             ; and spec_count
+    mov dword [taps_waiting],0
     mov rdi,[stage]
     mov rcx,[ssm_bytes]
     cmp rcx,[conv_bytes]
@@ -1069,15 +1106,25 @@ emit_gemv:
     mov r10d,1
     cmp dword [rdi+tensor.type],T_Q6K
     je .q6
+    lea rax,[i_k_gemv_q40_bt]
+    cmp dword [rdi+tensor.type],T_Q40
+    je .batched
     lea rsi,[i_k_gemv_q4k_1w]
+    lea rdx,[i_k_gemv_q4k_b2]
     lea rax,[i_k_gemv_q4k_bt]
     jmp .form
 .q6:
     lea rsi,[i_k_gemv_q6k_1w]
+    lea rdx,[i_k_gemv_q6k_b2]
     lea rax,[i_k_gemv_q6k_bt]
 .form:
-    cmp r9d,1
-    jne .batched
+    cmp r9d,2
+    ja .batched
+    jb .one
+    mov [args+0xf8],r9d
+    mov rsi,rdx
+    mov r9d,1
+.one:
     add r8d,15
     shr r8d,4
     jmp launch
@@ -1143,6 +1190,7 @@ emit_layers:
     mov rsi,[r12+AN]
     mov rdx,[sx_norm]
     call emit_norm
+    call emit_tap
     cmp qword [r12+QKV],0
     je .attention
     call emit_delta
@@ -1170,6 +1218,12 @@ emit_layers:
     inc r13d
     cmp r13,[nlayer]
     jb .layer
+    cmp qword [draft_layers],0
+    je .no_draft
+    cmp qword [batch],1                 ; draft_inject does that later, for several passes at once
+    je .no_draft
+    call emit_inject
+.no_draft:
     pop r14
     pop r13
     pop r12
@@ -1187,11 +1241,34 @@ emit_swiglu:                            ; sup *= silu(sgate), eax wide
     LAUNCH k_swiglu,r8d,[batch],1,L_WAIT
     ret
 
-emit_delta:                             ; r12 = layer, r14 = its states
+emit_delta:                             ; r12 = layer, r13 = its number, r14 = its states
+    cmp dword [held],0
+    je .buffers
+    call swap_delta_buffers
+.buffers:
     GEMV [r12+QKV],[sx_norm],[sqkv],L_WAIT
     GEMV [r12+Z],[sx_norm],[sz],0
     GEMV [r12+ALPHA],[sx_norm],[sa],0
     GEMV [r12+BETA],[sx_norm],[sb],0
+    mov ecx,L_WAIT
+    call emit_conv
+    mov ecx,L_WAIT
+    call emit_state
+    cmp dword [held],0
+    je .own
+    call swap_delta_buffers
+.own:
+    ARGQ 0,[sout]
+    WEIGHT 8,SN
+    ARGQ 0x10,[sz]
+    ARGQ 0x18,[snorm]
+    ARGD 0x20,[valuewidth]
+    ARGD 0x24,[epsilon]
+    LAUNCH k_rmsnorm_swiglu_heads,[hvalue],[batch],1,L_WAIT
+    GEMV [r12+SO],[snorm],[sx],L_WAIT,1
+    ret
+
+emit_conv:                              ; ecx = launch flags
     ARGQ 0,[sqkv]
     WEIGHT 8,CONV
     ARGQ 0x10,[r14]
@@ -1204,9 +1281,13 @@ emit_delta:                             ; r12 = layer, r14 = its states
     ARGD 0x3c,[hkey]
     ARGD 0x40,[batch]
     ARGD 0x44,[epsilon]
+    ARGD 0x48,[held]
     mov r8d,[convwidth]
     shr r8d,7
-    LAUNCH k_conv4_l2_fused,r8d,1,1,L_WAIT
+    LAUNCH k_conv4_l2_fused,r8d,1,1,ecx
+    ret
+
+emit_state:                             ; ecx = launch flags
     ARGQ 0,[sq]
     ARGQ 8,[sk]
     ARGQ 0x10,[sv]
@@ -1220,17 +1301,10 @@ emit_delta:                             ; r12 = layer, r14 = its states
     ARGD 0x4c,[hvalue]
     ARGD 0x50,[valuewidth]
     ARGD 0x54,[batch]
+    ARGD 0x58,[held]
     mov r8d,[valuewidth]
     shr r8d,2
-    LAUNCH k_delta128_fast,r8d,1,1,L_WAIT
-    ARGQ 0,[sout]
-    WEIGHT 8,SN
-    ARGQ 0x10,[sz]
-    ARGQ 0x18,[snorm]
-    ARGD 0x20,[valuewidth]
-    ARGD 0x24,[epsilon]
-    LAUNCH k_rmsnorm_swiglu_heads,[hvalue],[batch],1,L_WAIT
-    GEMV [r12+SO],[snorm],[sx],L_WAIT,1
+    LAUNCH k_delta128_fast,r8d,1,1,ecx
     ret
 
 emit_attention:
@@ -1413,9 +1487,27 @@ write_inputs:
     add rax,[batch]
     cmp rax,[max_seq]
     ja .full
-    xor r8d,r8d                         ; cosines, then sines, per token
-    lea rdi,[rope_host]
+    cmp qword [draft_layers],0
+    je .no_draft
+    lea rsi,[draft_freq]
+    mov edx,128
+    mov rdi,[draft_rope_va]
+    call write_rope
+.no_draft:
+    lea rsi,[rope_freq]
     mov rdx,[rope_dim]
+    mov rdi,[rope_va]
+    jmp write_rope
+.full:
+    jmp decode_step_and_head.capacity
+
+; The rotations of [batch] tokens from [position], cosines, then sines, per token:
+; rsi = frequencies, rdx = dims, rdi = memory of the card
+write_rope:
+    push rdi
+    mov r10,rsi
+    xor r8d,r8d
+    lea rdi,[rope_host]
     shr rdx,1
 .token:
     mov rax,[position]
@@ -1423,8 +1515,7 @@ write_inputs:
     cvtsi2ss xmm0,rax
     xor ecx,ecx
 .angle:
-    lea r9,[rope_freq]
-    movss xmm1,[r9+rcx*4]
+    movss xmm1,[r10+rcx*4]
     mulss xmm1,xmm0
     movss [temp],xmm1
     fld dword [temp]
@@ -1442,18 +1533,24 @@ write_inputs:
     lea rsi,[rope_host]
     mov rdx,rdi
     sub rdx,rsi
-    mov rdi,[rope_va]
+    pop rdi
     jmp stream_to_gpu
-.full:
-    jmp decode_step_and_head.capacity
 
 ; decode_step_and_head(edi = token) -> eax = the most likely next one; [logits] has them all
 decode_step_and_head:
+    cmp qword [draft_layers],0
+    jne draft_step
+.plain:
     push rdi
     mov rsi,rsp
     mov qword [batch],1
     call write_inputs
     pop rdi
+.run:                                   ; its inputs are there
+    cmp qword [draft_layers],0
+    je .no_draft
+    call place_taps
+.no_draft:
     call sys_clock_ns
     sub [decode_ns],rax
     mov rdi,[dec_pb]
@@ -1465,6 +1562,8 @@ decode_step_and_head:
     inc qword [position]
     mov rax,[sx]
     mov [head_in],rax
+    mov rax,[logits_own]
+    mov [logits],rax
     mov rax,[out_id]
     mov eax,[rax]
     ret
@@ -1478,6 +1577,11 @@ forward:
     jz bad_shape
     cmp edx,CHUNK
     ja bad_shape
+    cmp qword [draft_layers],0
+    je .no_draft
+    call draft_forward
+    jc .ret                             ; the token was in the last pass already
+.no_draft:
     mov [batch],rdx
     call write_inputs
     mov rdx,[batch]
@@ -1495,6 +1599,11 @@ forward:
     mov rdi,[run_pb]
     mov esi,[run_count]
     call run_graph
+    mov eax,1
+    cmp rax,[batch]
+    jne .no_taps
+    mov [taps_waiting],eax
+.no_taps:
     mov rax,[batch]
     add [position],rax
     dec rax
@@ -1502,6 +1611,7 @@ forward:
     shl rax,2
     add rax,[sx]
     mov [head_in],rax
+.ret:
     ret
 
 ; project_head: the logits after the last token of forward. flush_graph runs it.
@@ -1510,6 +1620,8 @@ project_head:
     mov rdi,[run_pool]
     mov rsi,[run_pb]
     call begin_graph
+    mov rax,[logits_own]
+    mov [logits],rax
     mov rdi,[head_in]
     jmp emit_head
 flush_graph:
@@ -1528,3 +1640,4 @@ greedy_head:                            ; -> eax = the most likely token
 
 %include "cpu_rows.inc"
 %include "experts.inc"
+%include "draft.inc"

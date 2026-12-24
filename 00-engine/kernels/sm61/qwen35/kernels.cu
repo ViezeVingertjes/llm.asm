@@ -16,9 +16,9 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 
 #define KERNEL(name, threads, args) extern "C" __global__ __launch_bounds__(threads) void name(const args a)
-// The same with at least 2 blocks on an SM, so at most 128 registers. Fewer make these kernels
-// slower: the loads then wait for each other.
-#define KERNEL_2(name, args) extern "C" __global__ __launch_bounds__(256, 2) void name(const args a)
+// The same with room for at least so many blocks on an SM, which limits the registers. Measured:
+// with 2 the products get 128; with fewer their loads wait for each other.
+#define KERNEL_MIN(name, threads, blocks, args) extern "C" __global__ __launch_bounds__(threads, blocks) void name(const args a)
 #define LANE (threadIdx.x & 31)
 #define WARP (threadIdx.x >> 5)
 #define UNROLL _Pragma("unroll")
@@ -76,7 +76,7 @@ __device__ __forceinline__ u32 and_or(u32 a, u32 b, u32 c) { u32 r; asm("lop3.b3
 __device__ __forceinline__ u32 select(u32 mask, u32 a, u32 b) { u32 r; asm("lop3.b32 %0, %1, %2, %3, 0xE2;" : "=r"(r) : "r"(a), "r"(mask), "r"(b)); return r; }
 
 struct Q4K {
-    static const int BYTES = 144;
+    static const int BYTES = 144, ALSO_K = 512;     // a width that is worth code of its own
     static constexpr float XA = 256, XB = 16, CA = 256, CB = 16;
     static __device__ __forceinline__ int at_a() { return 64 * (LANE >> 3) + 4 * (LANE & 7); }
     static __device__ __forceinline__ int at_b() { return at_a() + 32; }
@@ -98,8 +98,10 @@ struct Q4K {
     struct At { const u8 *head, *q; };
     __device__ __forceinline__ At at(const u8 *p) const { At a; a.head = p; a.q = p + 16 + 4 * LANE; return a; }
     __device__ __forceinline__ W load(const At &p, int o) const { return unpack(load_16(p.head + o), load_4(p.q + o)); }
-    // For the batched kernel nvcc finds a better order with loads of its own.
-    __device__ __forceinline__ W load(const u8 *p) const { return unpack(*(const uint4 *)p, *(const u32 *)(p + 16 + 4 * LANE)); }
+    __device__ __forceinline__ W load(const u8 *p) const { return load(at(p), 0); }
+    struct Raw { uint4 h; u32 q; };         // the two halves of load
+    __device__ __forceinline__ Raw raw(const At &p, int o) const { Raw r; r.q = load_4(p.q + o); r.h = load_16(p.head + o); return r; }
+    __device__ __forceinline__ W unpack(const Raw &r) const { return unpack(r.h, r.q); }
     __device__ __forceinline__ W unpack(uint4 h, u32 q) const
     {
         const u32 sc = and_or(h.y >> sh6, m6, (h.w >> sh) & m4);
@@ -125,8 +127,42 @@ struct Q4K {
     }
 };
 
+// Q4_0: a scale and 32 signed weights. draft.inc packs eight such blocks like one of Q4_K: the
+// eight scales (f16), then the weights in the order of Q4_K. So the nibbles are read as there,
+// and taking 8 from each only changes the surplus.
+struct Q40 {
+    static const int BYTES = 144, ALSO_K = 6144;
+    static constexpr float XA = 256, XB = 16, CA = 256 + 8, CB = 16 + 8;
+    static __device__ __forceinline__ int at_a() { return Q4K::at_a(); }
+    static __device__ __forceinline__ int at_b() { return Q4K::at_b(); }
+    struct W { float4 a, b; float sa, sb; };
+    u32 one, na, nb;
+    __device__ __forceinline__ Q40() { one = in_reg(0x3f800000u); na = in_reg(0x78000u); nb = in_reg(0x780000u); }
+    struct At { const u8 *head, *q; };
+    __device__ __forceinline__ At at(const u8 *p) const { At a; a.head = p + 4 * (LANE >> 3); a.q = p + 16 + 4 * LANE; return a; }
+    struct Raw { u32 h, q; };
+    __device__ __forceinline__ Raw raw(const At &p, int o) const { Raw r; r.h = load_4(p.head + o); r.q = load_4(p.q + o); return r; }
+    __device__ __forceinline__ W unpack(const Raw &r) const
+    {
+        const u32 q0 = r.q << 15, q1 = r.q << 7, q2 = r.q >> 1, q3 = r.q >> 9;
+        W w;
+        w.sa = half_to_float((u16)r.h); w.sb = half_to_float((u16)(r.h >> 16));
+        w.a = make_float4(__uint_as_float(and_or(q0, na, one)), __uint_as_float(and_or(q1, na, one)),
+                          __uint_as_float(and_or(q2, na, one)), __uint_as_float(and_or(q3, na, one)));
+        w.b = make_float4(__uint_as_float(and_or(q0, nb, one)), __uint_as_float(and_or(q1, nb, one)),
+                          __uint_as_float(and_or(q2, nb, one)), __uint_as_float(and_or(q3, nb, one)));
+        return w;
+    }
+    static __device__ __forceinline__ float dot(const W &w, const X8 &x, float acc)
+    {
+        const float a = fmaf(w.a.w, x.a.w, fmaf(w.a.z, x.a.z, fmaf(w.a.y, x.a.y, fmaf(w.a.x, x.a.x, x.ca))));
+        const float b = fmaf(w.b.w, x.b.w, fmaf(w.b.z, x.b.z, fmaf(w.b.y, x.b.y, fmaf(w.b.x, x.b.x, x.cb))));
+        return fmaf(w.sa, a, fmaf(w.sb, b, acc));
+    }
+};
+
 struct Q6K {
-    static const int BYTES = 210;
+    static const int BYTES = 210, ALSO_K = 512;
     static constexpr float XA = 1024, XB = 64, CA = 1024 + 32, CB = 64 + 32;
     static __device__ __forceinline__ int at_a() { return 128 * (LANE >> 4) + 32 * ((LANE >> 3) & 1) + 4 * (LANE & 7); }
     static __device__ __forceinline__ int at_b() { return at_a() + 64; }
@@ -158,14 +194,23 @@ struct Q6K {
         return a;
     }
     __device__ __forceinline__ W load(const u8 *p) const { return load(at(p), 0); }
-    __device__ __forceinline__ W load(const At &p, int o) const
+    struct Raw { u32 l0, l1, h0, h1; float sa, sb; u32 shift; u16 d; };
+    __device__ __forceinline__ Raw raw(const At &p, int o) const
     {
-        const u32 l = __funnelshift_rc(load_4(p.l + o), load_4(p.l + o + 4), p.shift);
-        const u32 h = __funnelshift_rc(load_4(p.h + o), load_4(p.h + o + 4), p.shift) >> quarter;
+        Raw r;
+        r.l0 = load_4(p.l + o); r.l1 = load_4(p.l + o + 4); r.h0 = load_4(p.h + o); r.h1 = load_4(p.h + o + 4);
+        r.d = load_2(p.d + o); r.sa = load_s8(p.s + o); r.sb = load_s8(p.s + o + 4); r.shift = p.shift;
+        return r;
+    }
+    __device__ __forceinline__ W load(const At &p, int o) const { return unpack(raw(p, o)); }
+    __device__ __forceinline__ W unpack(const Raw &r) const
+    {
+        const u32 l = __funnelshift_rc(r.l0, r.l1, r.shift);
+        const u32 h = __funnelshift_rc(r.h0, r.h1, r.shift) >> quarter;
         const u32 l0 = l << 13, l1 = l << 5, l2 = l >> 3, l3 = l >> 11, h0 = h << 17, h1 = h << 9, h2 = h << 1, h3 = h >> 7;
         W w;
-        w.d = half_to_float(load_2(p.d + o));
-        w.sa = load_s8(p.s + o); w.sb = load_s8(p.s + o + 4);
+        w.d = half_to_float(r.d);
+        w.sa = r.sa; w.sb = r.sb;
         w.a = make_float4(six(l0, h0, la, sa), six(l1, h1, la, sa), six(l2, h2, la, sa), six(l3, h3, la, sa));
         w.b = make_float4(six(l0, h0, lb, sb), six(l1, h1, lb, sb), six(l2, h2, lb, sb), six(l3, h3, lb, sb));
         return w;
@@ -259,34 +304,61 @@ template <class Q> __device__ __forceinline__ void gemv(const GemvArgs &a)
         *y = v;
     }
 }
-KERNEL_2(k_gemv_q4k_1w, GemvArgs) { gemv<Q4K>(a); }
-KERNEL_2(k_gemv_q6k_1w, GemvArgs) { gemv<Q6K>(a); }
+KERNEL_MIN(k_gemv_q4k_1w, 256, 2, GemvArgs) { gemv<Q4K>(a); }
+KERNEL_MIN(k_gemv_q6k_1w, 256, 2, GemvArgs) { gemv<Q6K>(a); }
 
 struct GemvBtArgs { GemvArgs g; u32 unused[48]; u32 t; };       // T at f8
 
-// Four tokens per block, so that a weight is read once for four. Grid (ceil(M/8), ceil(T/4)).
-template <class Q> __device__ __forceinline__ void gemv_bt(const GemvBtArgs &b4)
+// acc[T * r + t] += row r of the group times token t, for R rows of ROW bytes and T tokens.
+template <class Q, int R, int T, int ROW> __device__ __forceinline__ void add_rows(const GemvBtArgs &b4, float *acc)
+{
+    const GemvArgs &a = b4.g;
+    const Q q;
+    const u32 t0 = blockIdx.y * T;
+    const u8 *p = a.w + (u64)blockIdx.x * R * ROW + WARP * Q::BYTES;
+    const float *x[T];
+    UNROLL for (int t = 0; t < T; t++) x[t] = a.x + (u64)(t0 + t < b4.t ? t0 + t : t0) * a.k + 256 * WARP;
+    for (u32 b = WARP; b < a.k / 256; b += 8, p += 8 * Q::BYTES) {
+        X8 v[T];
+        UNROLL for (int t = 0; t < T; t++) { v[t] = load_x8<Q>(x[t], 1.0f); x[t] += 2048; }
+        const typename Q::At at = q.at(p);
+        UNROLL for (int r = 0; r < R; r += 2) {     // two rows are on their way at the same time
+            const typename Q::Raw raw0 = q.raw(at, r * ROW), raw1 = q.raw(at, (r + 1) * ROW);
+            const typename Q::W w0 = q.unpack(raw0);
+            UNROLL for (int t = 0; t < T; t++) acc[T * r + t] = Q::dot(w0, v[t], acc[T * r + t]);
+            const typename Q::W w1 = q.unpack(raw1);
+            UNROLL for (int t = 0; t < T; t++) acc[T * r + T + t] = Q::dot(w1, v[t], acc[T * r + T + t]);
+        }
+    }
+}
+// The same for any shape, with few registers: a row and a token at a time.
+template <class Q, int R, int T> __device__ __forceinline__ void add_rows_any(const GemvBtArgs &b4, float *acc)
+{
+    const GemvArgs &a = b4.g;
+    const Q q;
+    for (u32 i = 0; i < R * T; i++) {
+        const u32 r = blockIdx.x * R + i / T, t = blockIdx.y * T + i % T;
+        float sum = 0;
+        if (r < a.m && t < b4.t) for (u32 b = WARP; b < a.k / 256; b += 8)
+            sum = Q::dot(q.unpack(q.raw(q.at(a.w + (u64)r * a.row + b * Q::BYTES), 0)), load_x8<Q>(a.x + (u64)t * a.k + 256 * b, 1.0f), sum);
+        UNROLL for (int j = 0; j < R * T; j++) if (i == j) acc[j] = sum;
+    }
+}
+// T tokens per block, so that a weight is read once for all of them; R * T = 32.
+// Grid (ceil(M/R), ceil(tokens/T)).
+template <class Q, int R, int T> __device__ __forceinline__ void gemv_bt(const GemvBtArgs &b4)
 {
     __shared__ float s[8 * 32];
     const GemvArgs &a = b4.g;
-    const Q q;
-    const u32 r0 = blockIdx.x * 8, t0 = blockIdx.y * 4;
     float acc[32];
     UNROLL for (int i = 0; i < 32; i++) acc[i] = 0;
-    for (u32 b = WARP; b < a.k / 256; b += 8) {
-        X8 v[4];
-        UNROLL for (int t = 0; t < 4; t++) {
-            const u32 tt = t0 + t < b4.t ? t0 + t : t0;
-            v[t] = load_x8<Q>(a.x + (u64)tt * a.k + 256 * b, 1.0f);
-        }
-        const u8 *p = a.w + (u64)r0 * a.row + b * Q::BYTES;
-        UNROLL for (int r = 0; r < 8; r++) {
-            const typename Q::W w = q.load(row_at(p, r, r0, a.m, a.row));
-            UNROLL for (int t = 0; t < 4; t++) acc[4 * r + t] = Q::dot(w, v[t], acc[4 * r + t]);
-        }
-    }
+    const bool whole = !(a.m % R);
+    if (a.k == 2048 && whole) add_rows<Q, R, T, 8 * Q::BYTES>(b4, acc);
+    else if (a.k == 4096 && whole) add_rows<Q, R, T, 16 * Q::BYTES>(b4, acc);
+    else if (a.k == Q::ALSO_K && whole) add_rows<Q, R, T, Q::ALSO_K / 256 * Q::BYTES>(b4, acc);
+    else add_rows_any<Q, R, T>(b4, acc);
     float v = reduce_rows<32>(acc, s);
-    const u32 r = r0 + (threadIdx.x >> 2), t = t0 + (threadIdx.x & 3);
+    const u32 r = blockIdx.x * R + threadIdx.x / T, t = blockIdx.y * T + threadIdx.x % T;
     if (threadIdx.x < 32 && r < a.m && t < b4.t) {
         float *y = a.y + (u64)t * a.m + r;
         if (a.flags & 2) v *= sigmoid(a.scale[t]);
@@ -294,8 +366,28 @@ template <class Q> __device__ __forceinline__ void gemv_bt(const GemvBtArgs &b4)
         *y = v;
     }
 }
-KERNEL(k_gemv_q4k_bt, 256, GemvBtArgs) { gemv_bt<Q4K>(a); }
-KERNEL(k_gemv_q6k_bt, 256, GemvBtArgs) { gemv_bt<Q6K>(a); }
+KERNEL_MIN(k_gemv_q4k_b2, 256, 2, GemvBtArgs) { gemv_bt<Q4K, 16, 2>(a); }
+KERNEL_MIN(k_gemv_q6k_b2, 256, 2, GemvBtArgs) { gemv_bt<Q6K, 16, 2>(a); }
+KERNEL_MIN(k_gemv_q4k_bt, 256, 2, GemvBtArgs) { gemv_bt<Q4K, 8, 4>(a); }
+KERNEL_MIN(k_gemv_q6k_bt, 256, 2, GemvBtArgs) { gemv_bt<Q6K, 8, 4>(a); }
+KERNEL_MIN(k_gemv_q40_bt, 256, 2, GemvBtArgs) { gemv_bt<Q40, 8, 4>(a); }
+
+// f16 weights; flags as above are not supported. Grid (M, T): one row per block.
+KERNEL(k_gemv_f16, 128, GemvArgs)
+{
+    __shared__ float s[4];
+    const u32 r = blockIdx.x, t = blockIdx.y;
+    const u8 *w = a.w + (u64)r * a.row;
+    const float *x = a.x + (u64)t * a.k;
+    float v = 0;
+    for (u32 k = threadIdx.x * 4; k < a.k; k += 512) {
+        const uint2 p = *(const uint2 *)(w + 2 * k);
+        const float4 q = *(const float4 *)(x + k);
+        v += half_to_float((u16)p.x) * q.x + half_to_float((u16)(p.x >> 16)) * q.y + half_to_float((u16)p.y) * q.z + half_to_float((u16)(p.y >> 16)) * q.w;
+    }
+    v = block_sum(v, s, 4);
+    if (threadIdx.x == 0) a.y[(u64)t * a.m + r] = v;
+}
 
 struct GemvF32Args {
     const float *w0, *x;    // 00 [M0, K], 08 [T, K]
@@ -343,7 +435,7 @@ template <int ROW> __device__ __forceinline__ void gate_up_sum(const GateUpArgs 
     }
 }
 // y = silu(gate . x) * (up . x). Grid (ceil(N/16), topk, T).
-KERNEL_2(k_moe_gate_up_q4k, GateUpArgs)
+KERNEL_MIN(k_moe_gate_up_q4k, 256, 2, GateUpArgs)
 {
     __shared__ float s[8 * 32];
     const u32 z = blockIdx.y, t = blockIdx.z;
@@ -399,8 +491,8 @@ template <class Q> __device__ __forceinline__ void moe_down(const DownArgs &a)
         *y = a.flags & 1 ? *y + v : v;
     }
 }
-KERNEL_2(k_moe_down_q4k, DownArgs) { moe_down<Q4K>(a); }
-KERNEL_2(k_moe_down_q6k, DownArgs) { moe_down<Q6K>(a); }
+KERNEL_MIN(k_moe_down_q4k, 256, 2, DownArgs) { moe_down<Q4K>(a); }
+KERNEL_MIN(k_moe_down_q6k, 256, 2, DownArgs) { moe_down<Q6K>(a); }
 
 struct RouterArgs {
     const float *logits;    // 00 [T, experts]
@@ -538,6 +630,7 @@ struct ConvArgs {
     float *sq, *sk, *sv;    // 18, 20 [T, keywidth], 28 [T, valuewidth]
     u32 convwidth, keywidth, valuewidth, hk, t;     // 30 .. 40
     float eps;              // 44
+    u32 hold;               // 48: 1 = leave the history as it is
 };
 // Causal convolution of 4 taps per channel, silu, then q and k to length 1 per head of 128.
 // One block walks all tokens, so the history has one reader and writer. Grid (convwidth/128).
@@ -557,6 +650,7 @@ KERNEL(k_conv4_l2_fused, 128, ConvArgs)
         out[(u64)t * width] = y;
         h0 = h1; h1 = h2; h2 = h3;
     }
+    if (a.hold) return;
     a.hist[3 * c] = h0; a.hist[3 * c + 1] = h1; a.hist[3 * c + 2] = h2;
 }
 
@@ -565,6 +659,7 @@ struct DeltaArgs {
     const float *A, *dt;    // 28, 30 [Hv]
     float *S, *out;         // 38 [Hv, 128 value columns, 128 keys], 40 [T, valuewidth]
     u32 hk, hv, v_stride, t;    // 48 .. 54
+    u32 hold;               // 58: 1 = leave S as it is
 };
 // The gated delta rule, a warp per value column. Grid (valuewidth/4).
 KERNEL(k_delta128_fast, 128, DeltaArgs)
@@ -584,7 +679,7 @@ KERNEL(k_delta128_fast, 128, DeltaArgs)
         const float o = warp_sum(S.x * q.x + S.y * q.y + S.z * q.z + S.w * q.w);
         if (LANE == 0) a.out[(u64)t * a.hv * 128 + col] = o * 0.0883883461356163f;     // 1/sqrt(128)
     }
-    *sp = S;
+    if (!a.hold) *sp = S;
 }
 
 struct HeadNormArgs { const float *x, *w, *z; float *y; u32 width; float eps; };
@@ -702,4 +797,152 @@ KERNEL(k_attn_gate_256_half, 512, AttnArgs)
         num += w * so[i][threadIdx.x];
     }
     a.out[head * 256 + threadIdx.x] = num / den * sigmoid(a.sqkv[head * 512 + 256 + threadIdx.x]);
+}
+
+// ---------------------------------------------------------------- the draft model (draft.inc)
+struct CopyArgs { const uint4 *x; uint4 *y; u32 n, x_row, y_row; };     // in units of 16 bytes
+// T rows of n. Grid (ceil(n/128), T).
+KERNEL(k_copy_rows, 128, CopyArgs)
+{
+    const u32 i = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y;
+    if (i < a.n) a.y[t * a.y_row + i] = a.x[t * a.x_row + i];
+}
+
+struct BlockConvArgs {
+    const float *x, *dyn;   // 00 [T, dim], 08 [T, 2 sides, 2 taps, dim/16]
+    const float *base;      // 10 [2 sides, 2 taps, dim]
+    float *y;               // 18 [T, dim]
+    u32 dim, side, add;     // 20, 24, 28: 1 = add to y
+};
+// Each token plus the one before it in the block, with weights per channel. Grid (ceil(dim/256), T).
+KERNEL(k_block_conv, 256, BlockConvArgs)
+{
+    const u32 i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y, g = a.dim / 16;
+    if (i >= a.dim) return;
+    float v = 0;
+    UNROLL for (u32 tap = 0; tap < 2; tap++) if (t >= tap) {
+        const u32 at = 2 * a.side + tap;
+        v += (a.dyn[(4 * t + at) * g + i / 16] + a.base[at * a.dim + i]) * a.x[(t - tap) * a.dim + i];
+    }
+    float *y = a.y + t * a.dim + i;
+    *y = a.add ? *y + v : v;
+}
+
+struct DraftQkArgs {
+    const float *q, *k, *v; // 00 [T, heads, 128], 08, 10 [T, kvheads, 128]
+    float *sq;              // 18 [T, heads, 128]
+    u16 *kc, *vc;           // 20, 28 [ring, kvheads, 128] f16
+    const float *qn, *kn;   // 30, 38 [128]
+    const float *rope;      // 40 [T, 128]: cosines, then sines
+    const u32 *state;       // 48 start position at +4
+    u32 heads, kvheads, ring;   // 50 .. 58: heads = 0 for k and v alone
+    float eps;              // 5c
+};
+// As k_qk_norm_rope_kv_half, for heads of 128 and a cache that is a ring. Grid (heads + 2*kvheads, T).
+KERNEL(k_draft_qk, 128, DraftQkArgs)
+{
+    __shared__ float s[128];
+    __shared__ float w4[4];
+    const u32 g = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const u32 row = (a.state[1] + t) % a.ring * a.kvheads;
+    if (g >= a.heads + a.kvheads) {
+        const u32 h = g - a.heads - a.kvheads;
+        a.vc[(row + h) * 128 + i] = float_to_half(a.v[(t * a.kvheads + h) * 128 + i]);
+        return;
+    }
+    const bool q = g < a.heads;
+    const float x = q ? a.q[(t * a.heads + g) * 128 + i] : a.k[(t * a.kvheads + g - a.heads) * 128 + i];
+    s[i] = x * rsqrtf(block_sum(x * x, w4, 4) * (1.0f / 128) + a.eps) * (q ? a.qn[i] : a.kn[i]);
+    __syncthreads();
+    const float *rope = a.rope + t * 128;
+    const float y = i < 64 ? s[i] * rope[i] - s[i + 64] * rope[i + 64] : s[i - 64] * rope[i] + s[i] * rope[i - 64];
+    if (q) a.sq[(t * a.heads + g) * 128 + i] = y;
+    else a.kc[(row + g - a.heads) * 128 + i] = float_to_half(y);
+}
+
+struct DraftAttnArgs {
+    const float *sq;        // 00 [T, heads, 128]
+    const u16 *kc, *vc;     // 08, 10 [ring, kvheads, 128]
+    float *out;             // 18 [T, heads, 128]
+    const u32 *state;       // 20
+    u32 heads, gqa, kvheads, ring;  // 28 .. 34: gqa = heads per kv head
+    u32 t, window;          // 38, 3c
+};
+// Every token sees the whole block and the positions before it that are less than `window` back.
+// A warp takes every 16th position, as in k_attn_gate_256_half. Grid (heads, T).
+KERNEL(k_draft_attn, 512, DraftAttnArgs)
+{
+    __shared__ float so[16][128];
+    __shared__ float sm[16], sl[16];
+    const u32 h = blockIdx.x, t = blockIdx.y, me = a.state[1] + t, end = a.state[1] + a.t;
+    const u32 lo = me + 1 > a.window ? me + 1 - a.window : 0, lo_at = lo % a.ring, count = end - lo;
+    const u32 at = h / a.gqa * 128 + 4 * LANE;
+    const float4 q = *(const float4 *)(a.sq + (t * a.heads + h) * 128 + 4 * LANE);
+    float4 O = make_float4(0, 0, 0, 0);
+    float m = -1e30f, l = 0;
+    for (u32 j = WARP; j < count; j += 16) {
+        u32 p = lo_at + j;
+        if (p >= a.ring) p -= a.ring;
+        const u64 o = (u64)p * a.kvheads * 128 + at;
+        const uint2 k = *(const uint2 *)(a.kc + o), v = *(const uint2 *)(a.vc + o);
+        const float s = warp_sum(q.x * half_to_float((u16)k.x) + q.y * half_to_float((u16)(k.x >> 16)) + q.z * half_to_float((u16)k.y) + q.w * half_to_float((u16)(k.y >> 16))) * 0.0883883476483184f;    // 1/sqrt(128)
+        const float top = fmaxf(m, s), old = expf(m - top), w = expf(s - top);
+        m = top;
+        l = l * old + w;
+        O.x = O.x * old + w * half_to_float((u16)v.x); O.y = O.y * old + w * half_to_float((u16)(v.x >> 16));
+        O.z = O.z * old + w * half_to_float((u16)v.y); O.w = O.w * old + w * half_to_float((u16)(v.y >> 16));
+    }
+    *(float4 *)&so[WARP][4 * LANE] = O;
+    if (LANE == 0) { sm[WARP] = m; sl[WARP] = l; }
+    __syncthreads();
+    if (threadIdx.x >= 128) return;
+    float top = -1e30f, den = 0, num = 0;
+    UNROLL for (int i = 0; i < 16; i++) top = fmaxf(top, sm[i]);
+    UNROLL for (int i = 0; i < 16; i++) {
+        const float w = sl[i] > 0 ? expf(sm[i] - top) : 0.0f;
+        den += w * sl[i];
+        num += w * so[i][threadIdx.x];
+    }
+    a.out[(t * a.heads + h) * 128 + threadIdx.x] = num / den;
+}
+
+// The 16 best of the N per thread in b, falling, ties by the lowest id. b is used up.
+template <int N> __device__ __forceinline__ void best_16(Best *b, Best *s, Best *out)
+{
+    for (int r = 0; r < 16; r++) {
+        Best m = b[0];
+        UNROLL for (int i = 1; i < N; i++) if (better(b[i].v, b[i].id, m)) m = b[i];
+        m = block_best(m, s);
+        if (threadIdx.x == 0) { s[0] = m; out[r] = m; }
+        __syncthreads();
+        const u32 id = s[0].id;
+        UNROLL for (int i = 0; i < N; i++) if (b[i].id == id) { b[i].v = -INFINITY; b[i].id = 0xffffffffu; }
+        __syncthreads();
+    }
+}
+struct Top1Args { const float *v; Best *out; u32 n, blocks; };          // [T, n] -> [T, blocks, 16]
+// Grid (blocks = ceil(n/1024), T).
+KERNEL(k_top16_p1, 256, Top1Args)
+{
+    __shared__ Best s[8];
+    Best b[4];
+    UNROLL for (u32 i = 0; i < 4; i++) {
+        const u32 id = blockIdx.x * 1024 + i * 256 + threadIdx.x;
+        b[i].v = -INFINITY; b[i].id = 0xffffffffu;
+        if (id < a.n) { b[i].v = a.v[(u64)blockIdx.y * a.n + id]; b[i].id = id; }
+    }
+    best_16<4>(b, s, a.out + (blockIdx.y * a.blocks + blockIdx.x) * 16);
+}
+struct Top2Args { const Best *in; Best *out; u32 n; };                  // [T, n] -> [T, 16], n <= 2048
+// Grid (1, T).
+KERNEL(k_top16_p2, 256, Top2Args)
+{
+    __shared__ Best s[8];
+    Best b[8];
+    UNROLL for (u32 i = 0; i < 8; i++) {
+        const u32 at = i * 256 + threadIdx.x;
+        b[i].v = -INFINITY; b[i].id = 0xffffffffu;
+        if (at < a.n) b[i] = a.in[blockIdx.y * a.n + at];
+    }
+    best_16<8>(b, s, a.out + blockIdx.y * 16);
 }

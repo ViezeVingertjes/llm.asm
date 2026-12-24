@@ -28,6 +28,8 @@ def kq_block(p, kind):
     if kind == "q6k":
         return (bytes(r.randrange(256) for _ in range(192)) + struct.pack("<16b", *[r.randint(-64, 63) for _ in range(16)])
                 + struct.pack("<e", r.uniform(1e-4, 4e-4)))
+    if kind == "q40":
+        return struct.pack("<8e", *[r.uniform(-0.02, 0.02) for _ in range(8)]) + bytes(r.randrange(256) for _ in range(128))
     return struct.pack("<ee", r.uniform(1e-4, 5e-4), r.uniform(1e-4, 5e-4)) + bytes(r.randrange(256) for _ in range(140))
 
 
@@ -79,7 +81,7 @@ def t_rms_swiglu(p):
             dict(init=pf(z), arg=0x10), dict(expect=pf(out), arg=0x18)])
 
 
-def t_conv4(p, t):
+def t_conv4(p, t, hold=0):
     hkey, eps = 2, 1e-6
     kw, vw = hkey * 128, 512
     cw = 2 * kw + vw
@@ -103,15 +105,15 @@ def t_conv4(p, t):
     for ch in range(cw):
         seq = hist[ch * 3:ch * 3 + 3] + [x[i * cw + ch] for i in range(t)]
         nh += seq[-3:]
-    p.case(f"k_conv4_l2_fused T={t}", "k_conv4_l2_fused", (cw // 128, 1),
+    p.case(f"k_conv4_l2_fused T={t} hold={hold}", "k_conv4_l2_fused", (cw // 128, 1),
            [(0x30, "I", cw), (0x34, "I", kw), (0x38, "I", vw), (0x3c, "I", hkey),
-            (0x40, "I", t), (0x44, "f", eps)],
+            (0x40, "I", t), (0x44, "f", eps), (0x48, "I", hold)],
            [dict(init=pf(x), arg=0x0), dict(init=pf(taps), arg=0x8),
-            dict(init=pf(hist), expect=pf(nh), arg=0x10), dict(expect=pf(sq), arg=0x18),
+            dict(init=pf(hist), expect=pf(hist if hold else nh), arg=0x10), dict(expect=pf(sq), arg=0x18),
             dict(expect=pf(sk), arg=0x20), dict(expect=pf(sv), arg=0x28)])
 
 
-def t_delta(p):
+def t_delta(p, hold=0):
     hk, hv, t = 2, 4, 3
     vw = hv * 128
     q, k = p.u(t * hk * 128, -0.2, 0.2), p.u(t * hk * 128, -0.2, 0.2)
@@ -136,12 +138,12 @@ def t_delta(p):
             s = [g * si + ki * delta for si, ki in zip(s, kk)]
             out[b * vw + vi] = sum(si * qi for si, qi in zip(s, qq)) / math.sqrt(128)
         nst[vi * 128:vi * 128 + 128] = s
-    p.case("k_delta128_fast", "k_delta128_fast", (vw // 4, 1),
-           [(0x48, "I", hk), (0x4c, "I", hv), (0x50, "I", vw), (0x54, "I", t)],
+    p.case(f"k_delta128_fast hold={hold}", "k_delta128_fast", (vw // 4, 1),
+           [(0x48, "I", hk), (0x4c, "I", hv), (0x50, "I", vw), (0x54, "I", t), (0x58, "I", hold)],
            [dict(init=pf(q), arg=0x0), dict(init=pf(k), arg=0x8), dict(init=pf(v), arg=0x10),
             dict(init=pf(a), arg=0x18), dict(init=pf(bb), arg=0x20),
             dict(init=pf(acoef), arg=0x28), dict(init=pf(dt), arg=0x30),
-            dict(init=pf(st), expect=pf(nst), arg=0x38), dict(expect=pf(out), arg=0x40)],
+            dict(init=pf(st), expect=pf(st if hold else nst), arg=0x38), dict(expect=pf(out), arg=0x40)],
            tol=2e-4)
 
 
@@ -259,6 +261,15 @@ def deq_q4_k(b):
     return out
 
 
+def deq_q40(b):
+    """Eight Q4_0 blocks as draft.inc packs them."""
+    d, qs, out = struct.unpack_from("<8e", b, 0), b[16:144], []
+    for i in range(4):
+        out += [d[2 * i] * ((qs[32 * i + l] & 15) - 8) for l in range(32)]
+        out += [d[2 * i + 1] * ((qs[32 * i + l] >> 4) - 8) for l in range(32)]
+    return out
+
+
 def deq_q6_k(b):
     ql, qh = b[0:128], b[128:192]
     sc = struct.unpack_from("<16b", b, 192)
@@ -310,18 +321,19 @@ def t_embed_q4k(p, k):
             dict(init=pu(ids), arg=0x18)])
 
 
-KQ = {"q4k": (144, deq_q4_k), "q6k": (210, deq_q6_k)}
+KQ = {"q4k": (144, deq_q4_k), "q6k": (210, deq_q6_k), "q40": (144, deq_q40)}
 
 
-def t_gemv(p, kind, m, k, nb, flags, batched=False):
+def t_gemv(p, kind, m, k, nb, flags, form="1w"):
     raw, w = kq_rows(p, kind, m, k)
     x, y0, sc = p.u(nb * k), p.u(nb * m), p.u(nb, -3, 3)
     exp = []
     for b in range(nb):
         dots = gemv_ref(w, x[b * k:(b + 1) * k])
         exp += [dots[r] * (sigmoid(sc[b]) if flags & 2 else 1.0) + (y0[b * m + r] if flags & 1 else 0.0) for r in range(m)]
-    name = f"k_gemv_{kind}_" + ("bt" if batched else "1w")
-    grid = ((m + 7) // 8, (nb + 3) // 4) if batched else ((m + 15) // 16, nb)
+    name = f"k_gemv_{kind}_{form}"
+    rows, tokens = {"1w": (16, 1), "b2": (16, 2), "bt": (8, 4)}[form]
+    grid = ((m + rows - 1) // rows, (nb + tokens - 1) // tokens)
     p.case(f"{name} {m}x{k} T={nb} f={flags}", name, grid,
            [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", k // 256 * KQ[kind][0]), (0x24, "I", flags), (0xf8, "I", nb)],
            [dict(init=raw, arg=0x0), dict(init=pf(x), arg=0x8), dict(init=pf(y0), expect=pf(exp), arg=0x10),

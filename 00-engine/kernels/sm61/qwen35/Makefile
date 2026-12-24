@@ -4,10 +4,10 @@
 # kernels.inc is in the repository, so the engine itself builds with NASM alone.
 
 NVCC   ?= nvcc
-# -maxrregcount: kernels with __launch_bounds__ keep more than 48 registers, but nvcc orders the
-# instructions of the batched ones better with it (a third faster). Measured without effect or
+# -maxrregcount: kernels with __launch_bounds__ keep more than 56 registers, but nvcc orders the
+# instructions of the batched ones better with it (up to a fifth faster). Measured without effect or
 # slower: -O2, -Xptxas -O4, -use_fast_math, and exact division or denormals.
-FLAGS  := -ftz=true -prec-div=false -prec-sqrt=false -maxrregcount=48
+FLAGS  := -ftz=true -prec-div=false -prec-sqrt=false -maxrregcount=56
 
 .PHONY: all kernels
 all: build/qwen35

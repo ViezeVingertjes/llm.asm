@@ -29,7 +29,7 @@ align 8
 idle_time: dq 0,50000
 usage: db 'qwen35 -m MODEL [--gpu N] [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--prefill-chunk N] [--threads N]',10
-    db '  [--expert-places N] [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
+    db '  [--expert-places N] [--draft FILE] [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
     db '  [--inspect | --tokenize | --detokenize | --dump-logits | --bench] [--stats]',10,0
 temp_opt: db '--temp',0
 topk_opt: db '--top-k',0
@@ -44,6 +44,7 @@ token_opt: db '--token',0
 chunk_opt: db '--prefill-chunk',0
 threads_opt: db '--threads',0
 places_opt: db '--expert-places',0
+draft_opt: db '--draft',0
 max_opt: db '--max-seq',0
 count_opt: db '-n',0
 chat_opt: db '--chat',0
@@ -64,6 +65,8 @@ misses_msg: db ', computed by the CPU = ',0
 uploads_msg: db ', replaced = ',0
 decode_msg: db ', decode = ',0
 steps_msg: db ' ns for tokens: ',0
+drafts_msg: db ', drafts = ',0
+checks_msg: db ', passes with guesses = ',0
 %ifdef ENGINE_TIMES
 times_msg: db ' cycles',0
 %endif
@@ -72,6 +75,7 @@ newline: db 10,0
 section .bss
 alignb 8
 model_path: resq 1
+draft_path: resq 1
 gen_count: resq 1
 first_id: resd 1
 device: resd 1
@@ -120,6 +124,7 @@ _start:
     OPTION chunk_opt,.chunk
     OPTION threads_opt,.threads
     OPTION places_opt,.places
+    OPTION draft_opt,.draft
     OPTION count_opt,.count
     OPTION prompt_opt,.prompt
     OPTION chat_opt,.chat
@@ -226,6 +231,10 @@ _start:
     call number
     mov [place_limit],rax
     jmp .options
+.draft:
+    call next_option
+    mov [draft_path],rdi
+    jmp .options
 .max:
     call next_option
     call number
@@ -252,6 +261,12 @@ _start:
     mov rdi,[model_path]
     test rdi,rdi
     jz usage_error
+    mov rdi,[draft_path]
+    test rdi,rdi
+    jz .no_draft
+    call draft_open
+.no_draft:
+    mov rdi,[model_path]
     call gg_open
     cmp byte [inspect],1
     jne .configure
@@ -318,6 +333,8 @@ success:
     STAT uploads_msg,stat_uploads
     STAT decode_msg,decode_ns
     STAT steps_msg,decode_steps
+    STAT drafts_msg,stat_drafts
+    STAT checks_msg,stat_checks
 %ifdef ENGINE_TIMES
     STAT times_msg,time_picks
     STAT times_msg,time_prepare

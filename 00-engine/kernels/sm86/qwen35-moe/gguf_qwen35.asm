@@ -38,7 +38,7 @@ align 4
 packing: dw 1,4, 1,2, 32,18, 32,20, 0,0, 0,0, 32,22, 32,24, 32,34, 32,36
          dw 256,84, 256,110, 256,144, 256,176, 256,210
          dw 0,0, 0,0, 0,0, 0,0, 0,0, 32,18, 0,0, 0,0, 256,136
-         dw 0,0, 0,0, 0,0, 0,0, 0,0, 0,0, 1,2
+         dw 0,0, 0,0, 0,0, 1,8, 0,0, 0,0, 1,2
 key_alignment: db 'general.alignment',0
 key_arch: db 'general.architecture',0
 arch_dense: db 'qwen35',0
@@ -60,7 +60,23 @@ gg_string:
     NEED rax
     add rsi, rax
     ret
+; gg_open(rdi = path): index a model and check that its architecture is one of ours
 gg_open:
+    call gg_index
+    lea rdi,[arch_dense]
+    call gg_equal
+    je .ok
+    lea rdi,[arch_moe]
+    call gg_equal
+    je .ok
+    lea rdi,[arch_qwen4]
+    call gg_equal
+    jne fail_gguf
+    mov byte [is_qwen4],1
+.ok:
+    ret
+; gg_index(rdi = path) -> rsi = the architecture, a length-prefixed string. Clobbers r12-r15.
+gg_index:
     call sys_openat_ro
     test rax,rax
     js fail_gguf
@@ -246,17 +262,6 @@ gg_open:
     lea rsi,[rax+4]
     mov byte [is_qwen4],0
     mov qword [extra_tensor_count],0
-    lea rdi,[arch_dense]
-    call gg_equal
-    je .ok
-    lea rdi,[arch_moe]
-    call gg_equal
-    je .ok
-    lea rdi,[arch_qwen4]
-    call gg_equal
-    jne fail_gguf
-    mov byte [is_qwen4],1
-.ok:
     ret
 ; Create a row-contiguous sub-tensor descriptor in extra_tensors[].
 ; RDI = src tensor*, ESI = first row, EDX = row count -> RAX = new tensor*

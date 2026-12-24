@@ -198,6 +198,106 @@ def t_experts(p, down, n, k_in, nb, topk, missing):
             dict(init=tp.pu(ids), arg=0x18), dict(init=tp.pf(prob), arg=0x20)], tol=2e-4)
 
 
+# ---- the draft model
+def t_f16(p, m, k, nb):
+    w, x = [tp.f16(v) for v in p.u(m * k)], p.u(nb * k)
+    rows = [w[r * k:(r + 1) * k] for r in range(m)]
+    p.case(f"k_gemv_f16 {m}x{k}", "k_gemv_f16", (m, nb), [(0x18, "I", m), (0x1c, "I", k), (0x20, "I", 2 * k)],
+           [dict(init=tp.ph(w), arg=0), dict(init=tp.pf(x), arg=8),
+            dict(expect=tp.pf([v for t in range(nb) for v in tp.gemv_ref(rows, x[t * k:(t + 1) * k])]), arg=0x10)])
+
+
+def t_copy(p, n, t, x_row, y_row):
+    x, y = p.u(t * x_row * 4), p.u(t * y_row * 4)
+    exp = list(y)
+    for b in range(t):
+        exp[b * y_row * 4:(b * y_row + n) * 4] = x[b * x_row * 4:(b * x_row + n) * 4]
+    p.case("k_copy_rows", "k_copy_rows", ((n + 127) // 128, t), [(0x10, "I", n), (0x14, "I", x_row), (0x18, "I", y_row)],
+           [dict(init=tp.pf(x), arg=0), dict(init=tp.pf(y), expect=tp.pf(exp), arg=8)], tol=0)
+
+
+def t_block_conv(p, dim, t, side, add):
+    g = dim // 16
+    x, dyn, base, y = p.u(t * dim), p.u(t * 4 * g), p.u(4 * dim), p.u(t * dim)
+    exp = []
+    for b in range(t):
+        for i in range(dim):
+            v = y[b * dim + i] if add else 0.0
+            for tap in range(min(b + 1, 2)):
+                at = 2 * side + tap
+                v += (dyn[(4 * b + at) * g + i // 16] + base[at * dim + i]) * x[(b - tap) * dim + i]
+            exp.append(v)
+    p.case(f"k_block_conv side={side} add={add}", "k_block_conv", ((dim + 255) // 256, t),
+           [(0x20, "I", dim), (0x24, "I", side), (0x28, "I", add)],
+           [dict(init=tp.pf(x), arg=0), dict(init=tp.pf(dyn), arg=8), dict(init=tp.pf(base), arg=0x10),
+            dict(init=tp.pf(y), expect=tp.pf(exp), arg=0x18)])
+
+
+def t_draft_qk(p, heads, kv, t, start, ring):
+    q, k, v = p.u(t * heads * 128, -2, 2), p.u(t * kv * 128, -2, 2), p.u(t * kv * 128, -2, 2)
+    qn, kn, rope = p.u(128, 0.5, 1.5), p.u(128, 0.5, 1.5), []
+    for b in range(t):
+        ang = [(start + b) * 1e7 ** (-i / 64) for i in range(64)]
+        rope += [tp.f32(math.cos(a)) for a in ang] + [tp.f32(math.sin(a)) for a in ang]
+
+    def norm_rope(x, w, b):
+        r = 1 / math.sqrt(sum(a * a for a in x) / 128 + 1e-6)
+        x, c, s = [a * r * n for a, n in zip(x, w)], rope[b * 128:b * 128 + 64], rope[b * 128 + 64:b * 128 + 128]
+        return ([x[i] * c[i] - x[i + 64] * s[i] for i in range(64)] + [x[i] * s[i] + x[i + 64] * c[i] for i in range(64)])
+    sq = [a for b in range(t) for h in range(heads) for a in norm_rope(q[(b * heads + h) * 128:][:128], qn, b)]
+    kc, vc = [0.0] * (ring * kv * 128), [0.0] * (ring * kv * 128)
+    for b in range(t):
+        for h in range(kv):
+            at, src = ((start + b) % ring * kv + h) * 128, (b * kv + h) * 128
+            kc[at:at + 128], vc[at:at + 128] = norm_rope(k[src:src + 128], kn, b), v[src:src + 128]
+    size = ring * kv * 256
+    bufs = [dict(init=tp.pf(k), arg=8), dict(init=tp.pf(v), arg=0x10),
+            dict(expect=tp.ph(kc), arg=0x20, flags=tp.CMP_F16, size=size), dict(expect=tp.ph(vc), arg=0x28, flags=tp.CMP_F16, size=size),
+            dict(init=tp.pf(qn), arg=0x30), dict(init=tp.pf(kn), arg=0x38), dict(init=tp.pf(rope), arg=0x40),
+            dict(init=tp.pu([0, start]), arg=0x48)]
+    if heads:
+        bufs += [dict(init=tp.pf(q), arg=0), dict(expect=tp.pf(sq), arg=0x18)]
+    p.case(f"k_draft_qk heads={heads}", "k_draft_qk", (heads + 2 * kv, t),
+           [(0x50, "I", heads), (0x54, "I", kv), (0x58, "I", ring), (0x5c, "f", 1e-6)], bufs, tol=2e-3)
+
+
+def t_draft_attn(p, heads, kv, t, start, ring, window):
+    gqa = heads // kv
+    kc, vc = [tp.f16(v) for v in p.u(ring * kv * 128)], [tp.f16(v) for v in p.u(ring * kv * 128)]
+    sq, out = p.u(t * heads * 128), []
+    for b in range(t):
+        for h in range(heads):
+            q, head = sq[(b * heads + h) * 128:][:128], h // gqa * 128
+            seen = [pos % ring * kv * 128 + head for pos in range(max(0, start + b + 1 - window), start + t)]
+            sc = [sum(x * y for x, y in zip(q, kc[at:at + 128])) / math.sqrt(128) for at in seen]
+            pr = [math.exp(s - max(sc)) for s in sc]
+            out += [sum(w * vc[at + e] for w, at in zip(pr, seen)) / sum(pr) for e in range(128)]
+    p.case(f"k_draft_attn pos={start}", "k_draft_attn", (heads, t),
+           [(0x28, "I", heads), (0x2c, "I", gqa), (0x30, "I", kv), (0x34, "I", ring), (0x38, "I", t), (0x3c, "I", window)],
+           [dict(init=tp.pf(sq), arg=0), dict(init=tp.ph(kc), arg=8), dict(init=tp.ph(vc), arg=0x10),
+            dict(expect=tp.pf(out), arg=0x18), dict(init=tp.pu([0, start]), arg=0x20)])
+
+
+def t_top16(p, n, t):
+    def best(pairs):
+        top = sorted((q for q in pairs if q[1] != ALL), key=lambda q: (-q[0], q[1]))[:16]
+        return top + [(-math.inf, ALL)] * (16 - len(top))
+
+    def pack(pairs):
+        return b"".join(struct.pack("<fI", *q) for q in pairs)
+    v, blocks, mid, out = p.u(t * n, -5, 5), (n + 1023) // 1024, [], []
+    for b in range(t):
+        for i in (3, 700, n - 1):
+            v[b * n + i] = 9.0                              # a tie: the lowest id first
+        tiles = [best([(v[b * n + i], i) for i in range(g * 1024, min(n, g * 1024 + 1024))]) for g in range(blocks)]
+        mid += [q for tile in tiles for q in tile]
+        out += best([q for tile in tiles for q in tile])
+    p.case(f"k_top16_p1 {n}", "k_top16_p1", (blocks, t), [(0x10, "I", n), (0x14, "I", blocks)],
+           [dict(init=tp.pf(v), arg=0), dict(expect=pack(mid), arg=8, flags=tp.CMP_U32)], tol=0)
+    p.case(f"k_top16_p2 {n}", "k_top16_p2", (1, t), [(0x10, "I", blocks * 16)],
+           [dict(init=pack(mid), arg=0), dict(expect=pack(out), arg=8, flags=tp.CMP_U32)], tol=0)
+
+
 def all_cases(p):
     t_rms(p, 2048, 2)
     t_rms(p, 1000, 1)
@@ -212,7 +312,9 @@ def all_cases(p):
         for m, k, nb, flags in ((13, 512, 2, 1), (32, 512, 2, 3), (32, 2048, 1, 0), (37, 2048, 1, 0), (19, 2304, 1, 1), (5, 256, 1, 2), (32, 4096, 2, 3)):
             tp.t_gemv(p, kind, m, k, nb, flags)
         for m, k, nb, flags in ((13, 512, 6, 1), (9, 3584, 3, 0), (40, 2048, 5, 3)):
-            tp.t_gemv(p, kind, m, k, nb, flags, batched=True)
+            tp.t_gemv(p, kind, m, k, nb, flags, "bt")
+        for m, k, nb, flags in ((13, 512, 3, 1), (48, 2048, 2, 3), (32, 4096, 2, 0)):
+            tp.t_gemv(p, kind, m, k, nb, flags, "b2")
         t_experts(p, kind, 256, 512, 1, 8, ())
         t_experts(p, kind, 256, 512, 2, 3, (1, 4))
         t_experts(p, kind, 512, 512, 1, 8, (0, 2, 5))
@@ -223,10 +325,27 @@ def all_cases(p):
     tp.t_rms_swiglu(p)
     tp.t_conv4(p, 1)
     tp.t_conv4(p, 20)
+    tp.t_conv4(p, 4, hold=1)
     tp.t_delta(p)
+    tp.t_delta(p, hold=1)
     tp.t_qk(p, True, 4, 2, 256, 64, 2, 5)
     tp.t_attn(p, True, 4, 2, 256, 2, 300)
     tp.t_attn(p, True, 2, 1, 256, 1, 2)
+    for m, k, nb in ((13, 512, 6), (40, 2048, 4), (9, 4096, 1), (16, 6144, 4)):
+        tp.t_gemv(p, "q40", m, k, nb, 0, "bt")
+    t_f16(p, 5, 2048, 3)
+    t_f16(p, 3, 300, 1)
+    t_copy(p, 512, 3, 512, 4096)
+    t_copy(p, 130, 2, 130, 200)
+    for side, add in ((0, 0), (1, 1)):
+        t_block_conv(p, 512, 4, side, add)
+    t_draft_qk(p, 4, 2, 4, 5, 16)
+    t_draft_qk(p, 0, 2, 3, 14, 16)
+    t_draft_attn(p, 4, 2, 4, 0, 64, 40)
+    t_draft_attn(p, 4, 2, 4, 17, 64, 40)
+    t_draft_attn(p, 4, 2, 4, 100, 64, 40)
+    t_top16(p, 5000, 2)
+    t_top16(p, 1010, 1)
 
 
 def main():
