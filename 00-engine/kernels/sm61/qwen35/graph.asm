@@ -658,7 +658,7 @@ each_weight:
     pop r13
     pop r12
     ret
-; tensor.imma holds the address in video memory: first 1 + offset, then the address
+; tensor.imma holds the address for the card: first 1 + offset, then the address
 .place:
     cmp qword [rdi+tensor.imma],0
     jne .placed
@@ -703,6 +703,21 @@ device_init:
     mov esi,GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA | GPU_ALLOC_CACHED
     call alloc_checked
     mov [stage],rax
+    mov rbx,[embed]                     ; a pass reads a few rows of the embedding: leave it
+    cmp rbx,[lm_head]                   ; in system memory, for more experts on the card
+    je .on_card
+    mov rdi,[rbx+tensor.bytes]
+    mov esi,GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA | GPU_ALLOC_CACHED
+    call gpu_alloc
+    test rax,rax
+    jz .on_card                         ; no block this large
+    mov [rbx+tensor.imma],rax
+    mov rdi,rax
+    mov rsi,[rbx+tensor.offset]
+    add rsi,[data_base]
+    mov rcx,[rbx+tensor.bytes]
+    rep movsb
+.on_card:
     mov qword [weight_bytes],0
     lea rbp,[each_weight.place]
     call each_weight

@@ -124,4 +124,6 @@ section .bss
 %imacro reserve_align 1
     resb (-($-$$)) & (%1-1)
 %endmacro
+VEC_IRQ_FIRST equ 0                    ; for state.inc
+VEC_IRQ_LAST  equ 0
 %include "state.inc"

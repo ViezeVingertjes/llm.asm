@@ -8,6 +8,8 @@ global _start
 %define TH_YOU_FG 0
 %macro say 1
 %endmacro
+VEC_IRQ_FIRST equ 0                    ; for state.inc
+VEC_IRQ_LAST  equ 0
 %include "net/tcp_layout.inc"
 
 section .text
