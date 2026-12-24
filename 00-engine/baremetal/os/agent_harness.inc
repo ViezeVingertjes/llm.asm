@@ -10,6 +10,10 @@
 
 %define AGENT_MAX_TOOL_STEPS    10
 %define AGENT_CTX_TAIL          2       ; a cut-off reply still adds its last token and </think>
+; agent_kv_started
+%define AGENT_KV_EMPTY          0
+%define AGENT_KV_CHAT           1
+%define AGENT_KV_START          2       ; no complete question yet, only what comes before it
 %define AGENT_COMPACT_ROOM      2048    ; the chat leaves this free for /compact
 %define AGENT_COMPACT_NEED      1200    ; its question and summary
 %define AGENT_COMPACT_MIN       8192    ; no room to spare in a smaller context
@@ -1770,8 +1774,9 @@ agent_put_close:
 
 ; Start the next turn with an empty context
 agent_fresh:
+    call engine_cancel
     mov byte [agent_compact_off],0
-    mov byte [agent_kv_started],0
+    mov byte [agent_kv_started],AGENT_KV_EMPTY
     mov byte [agent_need_im_end],0
     jmp llm_hal_reset
 
@@ -1789,6 +1794,98 @@ agent_summary_cb:
     call ag_keep
     jmp agent_tui_out_cb.show
 
+; Empty the context, and put what a conversation starts with, at rbx and r15 as agent_put_turn:
+; the system prompt, and after a /compact the summary, last question and reply
+agent_put_start:
+    push r14
+    call agent_fresh                    ; an HTTP chat may have left its conversation
+    mov byte [agent_kv_started],AGENT_KV_START
+    ; Build system prompt in agent_tool_resp scratch buffer (16 KiB)
+    lea rdi,[agent_tool_resp]
+    lea r10,[rdi+AGENT_RESP_CAP-4]
+    lea rsi,[k_q4_eff_off]
+    movzx eax,byte [agent_effort]
+    cmp al,1
+    jne .sp_e2
+    lea rsi,[k_q4_eff_low]
+    jmp .sp_put_e
+.sp_e2:
+    cmp al,2
+    jne .sp_e3
+    lea rsi,[k_q4_eff_high]
+    jmp .sp_put_e
+.sp_e3:
+    cmp al,3
+    jne .sp_put_e
+    lea rsi,[k_q4_eff_xhigh]
+.sp_put_e:
+    mov r14,r10
+    call http_buf_puts
+    cmp byte [agent_tools_on],0
+    je .sp_sum
+    lea rsi,[k_agent_sys_prompt]
+    call http_buf_puts
+.sp_sum:
+    cmp dword [agent_summary_len],0
+    je .sp_end
+    lea rsi,[k_agent_summary]
+    call http_buf_puts
+    lea rsi,[agent_summary]
+    call http_buf_puts
+.sp_end:
+    mov byte [rdi],0
+    lea rdx,[agent_tool_resp]
+    mov rcx,rdi
+    sub rcx,rdx
+    mov esi,CHAT_ROLE_SYSTEM
+    call agent_put_turn
+    cmp dword [agent_summary_len],0
+    je .sp_ret
+    lea rdi,[agent_last_user]           ; after the summary, the last question and reply
+    call ag_zlen
+    mov ecx,eax
+    mov esi,CHAT_ROLE_USER
+    lea rdx,[agent_last_user]
+    call agent_put_turn
+    mov esi,CHAT_ROLE_ASSISTANT
+    lea rdx,[agent_last_reply]
+    mov ecx,[agent_last_len]
+    call agent_put_turn
+.sp_ret:
+    pop r14
+    ret
+
+; Have the engine read that while the user types, if the context is empty. Whatever needs the
+; engine next waits for it (engine_wait), and a chat over HTTP ends it.
+agent_read_ahead:
+    cmp byte [agent_kv_started],AGENT_KV_EMPTY
+    jne .ret
+    cmp qword [engine_area],0           ; no CPU to do it on
+    je .ret
+    push rbx
+    push r15
+    sub rsp,8
+    lea rbx,[agent_tok_ids]
+    mov r15,AGENT_TOK_CAP
+    call agent_put_start
+    lea rdi,[agent_tok_ids]
+    mov rsi,rbx
+    sub rsi,rdi
+    shr rsi,2
+    lea rax,[rsi+AGENT_CTX_TAIL+1024]
+    cmp rax,[q35_hud_metrics+HM_CTX_MAX]
+    ja .full
+    call llm_hal_prefill_ahead
+    jmp .out
+.full:                                  ; no room for a question: the turn says so
+    mov byte [agent_kv_started],AGENT_KV_EMPTY
+.out:
+    add rsp,8
+    pop r15
+    pop rbx
+.ret:
+    ret
+
 ; ----------------------------------------------------------------------------
 ; agent_compact: have the model sum up the conversation, and go on with only that. The next
 ; turn reads the system prompt, the summary and the last question and reply. When it does not
@@ -1801,8 +1898,8 @@ agent_compact:
     mov edi,CTAG_MUTED
     call wm_chat_set_tag
     lea rdi,[k_os_cmp_none]
-    cmp byte [agent_kv_started],0
-    je .say
+    cmp byte [agent_kv_started],AGENT_KV_CHAT
+    jne .say
     mov rax,[q35_hud_metrics+HM_CTX_POS]
     add rax,AGENT_COMPACT_NEED
     cmp rax,[q35_hud_metrics+HM_CTX_MAX]
@@ -1895,7 +1992,6 @@ agent_run_steps:
     ; [rsp+32] = step_gen_cnt (u64)
     ; [rsp+40] = is_http (u32)
     ; [rsp+48] = timed_dec_toks (u64: full llm_hal_decode_step count only)
-    ; [rsp+56] = context position before the prefill
 
     mov [rsp+0],rdi
     mov [rsp+8],rsi
@@ -1956,8 +2052,6 @@ agent_run_steps:
     xor edi,edi
     call tui_hud_refresh
 
-    mov rax,[q35_hud_metrics+HM_CTX_POS]
-    mov [rsp+56],rax
     lea rdi,[agent_tok_ids]
     mov rsi,r12
     call llm_hal_prefill
@@ -1969,6 +2063,7 @@ agent_run_steps:
     test rsi,rsi
     jz .no_user
     mov qword [ag_user_ptr],0
+    mov byte [agent_kv_started],AGENT_KV_CHAT
     mov dword [agent_last_len],0
     lea rdi,[agent_last_user]
     lea r14,[rdi+1023]
@@ -2387,9 +2482,9 @@ agent_run_steps:
     mov qword [ag_finish_reason],2
     cmp dword [rsp+40],0
     jne .fin_all                        ; the HTTP client has left
-    cmp qword [rsp+56],0
-    jne .user_stop
-    call agent_fresh                    ; not even the system prompt is complete
+    cmp byte [agent_kv_started],AGENT_KV_CHAT
+    je .user_stop
+    call agent_fresh                    ; not even the first question is complete
 
 .user_stop:
     ; The reply so far stays in the KV cache (minus the token just shown);
@@ -2475,10 +2570,17 @@ agent_run_tui_turn:
     mov r13d,esi                        ; max_toks
     mov r14d,edx                        ; tools_en
 
+    mov byte [ag_stop_req],0
+    call engine_wait                    ; for agent_read_ahead
+    cmp byte [ag_stop_req],0
+    je .ready
+    lea rbx,[k_os_stopped]              ; Esc
+    jmp .say
+.ready:
     ; Nearly full: go on with a summary. Too small a context for that starts afresh
     mov qword [ag_ctx_tail],AGENT_CTX_TAIL
-    cmp byte [agent_kv_started],0
-    je .ctx_room
+    cmp byte [agent_kv_started],AGENT_KV_CHAT
+    jne .ctx_room
     mov rax,[q35_hud_metrics+HM_CTX_POS]
     mov rbx,[q35_hud_metrics+HM_CTX_MAX]
     cmp rbx,AGENT_COMPACT_MIN
@@ -2502,9 +2604,11 @@ agent_run_tui_turn:
     call agent_compact
     cmp [q35_hud_metrics+HM_CTX_POS],rbx
     jb .ctx_room
-    mov edi,CTAG_MUTED                  ; not worked out: leave it to the user
+    lea rbx,[k_os_full]                 ; not worked out: leave it to the user
+.say:
+    mov edi,CTAG_MUTED
     call wm_chat_set_tag
-    lea rdi,[k_os_full]
+    mov rdi,rbx
     call wm_chat_puts
     mov edi,CTAG_TEXT
     call wm_chat_set_tag
@@ -2518,63 +2622,9 @@ agent_run_tui_turn:
     mov r15,AGENT_TOK_CAP               ; rem cap
 
     ; If fresh KV -> emit System Prompt with native Qwen4 Reasoning effort line (+ OS tools when tools_en == 1)!
-    cmp byte [agent_kv_started],0
+    cmp byte [agent_kv_started],AGENT_KV_EMPTY
     jne .cont_kv
-    call agent_fresh                    ; an HTTP chat may have left its conversation
-    mov byte [agent_kv_started],1
-    ; Build system prompt in agent_tool_resp scratch buffer (16 KiB)
-    lea rdi,[agent_tool_resp]
-    lea r10,[rdi+AGENT_RESP_CAP-4]
-    lea rsi,[k_q4_eff_off]
-    movzx eax,byte [agent_effort]
-    cmp al,1
-    jne .sp_e2
-    lea rsi,[k_q4_eff_low]
-    jmp .sp_put_e
-.sp_e2:
-    cmp al,2
-    jne .sp_e3
-    lea rsi,[k_q4_eff_high]
-    jmp .sp_put_e
-.sp_e3:
-    cmp al,3
-    jne .sp_put_e
-    lea rsi,[k_q4_eff_xhigh]
-.sp_put_e:
-    push r14                            ; tools_en
-    mov r14,r10
-    call http_buf_puts
-    cmp dword [rsp],0
-    je .sp_sum
-    lea rsi,[k_agent_sys_prompt]
-    call http_buf_puts
-.sp_sum:
-    cmp dword [agent_summary_len],0
-    je .sp_end
-    lea rsi,[k_agent_summary]
-    call http_buf_puts
-    lea rsi,[agent_summary]
-    call http_buf_puts
-.sp_end:
-    pop r14
-    mov byte [rdi],0
-    lea rdx,[agent_tool_resp]
-    mov rcx,rdi
-    sub rcx,rdx
-    mov esi,CHAT_ROLE_SYSTEM
-    call agent_put_turn
-    cmp dword [agent_summary_len],0
-    je .emit_user
-    lea rdi,[agent_last_user]           ; after the summary, the last question and reply
-    call ag_zlen
-    mov ecx,eax
-    mov esi,CHAT_ROLE_USER
-    lea rdx,[agent_last_user]
-    call agent_put_turn
-    mov esi,CHAT_ROLE_ASSISTANT
-    lea rdx,[agent_last_reply]
-    mov ecx,[agent_last_len]
-    call agent_put_turn
+    call agent_put_start
     jmp .emit_user
 
 .cont_kv:
@@ -2830,7 +2880,7 @@ os_main_run:
     mov byte [agent_http_tools],0
     mov dword [agent_temp_milli],600    ; sampling temperature 0.6 (/temp)
     call agent_apply_temp
-    mov byte [agent_kv_started],0
+    mov byte [agent_kv_started],AGENT_KV_EMPTY
     mov byte [agent_need_im_end],0
 
     ; 2. Boot Split-Pane Window Manager (Theme + RAM-FS + starter "sysmon" + HUD)!
@@ -2870,6 +2920,7 @@ os_main_run:
     call wm_chat_puts
     mov edi,CTAG_TEXT
     call wm_chat_set_tag
+    call agent_read_ahead
 
     lea rdi,[agent_input_buf]
     mov esi,1020
@@ -3001,6 +3052,11 @@ os_main_run:
     mov dword [q35_hud_metrics+HM_THINK_ON],1
     lea rbx,[k_os_eff_xhigh]
 .eff_apply:
+    cmp byte [agent_kv_started],AGENT_KV_CHAT
+    je .eff_live
+    call engine_cancel                  ; the system prompt names the effort: read it again
+    mov byte [agent_kv_started],AGENT_KV_EMPTY
+.eff_live:
     ; Keep live KV conversation intact when toggling /effort or /think!
     ; (<think> vs <think></think> applies immediately on the next turn; /clear starts fresh.)
     call wm_draw_chat_mode_chip
@@ -3341,6 +3397,7 @@ os_main_run:
     call tc_streq
     test eax,eax
     jz .chk_reboot
+    call engine_cancel
     jmp .os_exit
 
 .chk_reboot:
@@ -3349,6 +3406,7 @@ os_main_run:
     call tc_streq
     test eax,eax
     jz .chk_shut
+    call engine_cancel
     call reboot
     jmp .os_lp
 
@@ -3358,6 +3416,7 @@ os_main_run:
     call tc_streq
     test eax,eax
     jz .run_prompt
+    call engine_cancel
     call poweroff
     jmp .os_lp
 

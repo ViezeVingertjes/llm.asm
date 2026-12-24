@@ -802,8 +802,8 @@ tcp_send:
     jmp .lp
 
 .wait_room:
-    cmp byte [net_in_infer],0
-    jne .abort                          ; a short answer finds no room: give up on it
+    cmp byte [net_in_infer],NET_INFER_REPLY
+    je .abort                          ; a short answer finds no room: give up on it
     ; Window or TX buffer full -> poll for ACKs and retransmit if timed out!
     call net_poll_rx_only
     cmp byte [rbx+TCB_STATE],TCP_CLOSED
@@ -861,8 +861,8 @@ tcp_flush_and_close:
 
     ; Wait for tx_unacked == 0
 .wait_ack:
-    cmp byte [net_in_infer],0
-    jne .send_fin                       ; do not hold up a reply: net_tcp_tick
+    cmp byte [net_in_infer],NET_INFER_REPLY
+    je .send_fin                       ; do not hold up a reply: net_tcp_tick
                                         ; retransmits and cleans up
     cmp byte [rbx+TCB_STATE],TCP_CLOSED
     je .done
@@ -908,8 +908,8 @@ tcp_flush_and_close:
     mov byte [rbx+TCB_STATE],TCP_LAST_ACK
 
 .brief_poll:
-    cmp byte [net_in_infer],0
-    jne .done
+    cmp byte [net_in_infer],NET_INFER_REPLY
+    je .done
     ; Give peer ~20 ms to complete clean FIN-ACK handshake right away
     call net_now_ms
     mov r12,rax

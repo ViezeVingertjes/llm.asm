@@ -101,6 +101,15 @@ llm_hal_prefill:
 .ret:
     ret
 
+; The same, but it does not wait for the end: see engine_start
+llm_hal_prefill_ahead:
+    mov rax,[llm_ops_table+LLM_OPS_PREFILL]
+    test rax,rax
+    jz llm_hal_prefill.ret              ; the engine has just failed
+    mov [prompt_tokens],esi
+    mov [prompt_left],esi
+    jmp engine_start
+
 llm_hal_set_temp:
     mov rax,[llm_ops_table+LLM_OPS_SET_TEMP]
     test rax,rax

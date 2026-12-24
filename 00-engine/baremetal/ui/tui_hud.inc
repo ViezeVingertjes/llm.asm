@@ -1878,6 +1878,8 @@ tui_hud_refresh:
     call tui_push_gpu_sample
     test ebx,1
     jz .no_ps
+    cmp byte [net_in_infer],0           ; the engine has the GPU
+    jne .no_ps
     call tui_query_hw
 .no_ps:
     test ebx,2

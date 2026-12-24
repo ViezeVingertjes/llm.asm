@@ -471,7 +471,7 @@ build/test_tiny_c: tests/native_tiny_c.asm os/tiny_c.inc os/tiny_c_state.inc | b
 	nasm -Werror -f elf64 $< -o build/native_tiny_c.o
 	ld -z noexecstack -o $@ build/native_tiny_c.o
 
-build/test_mouse: tests/native_mouse.asm mouse.inc os/wm_split.inc os/app_fs.inc os/tiny_c.inc os/theme.inc os/os_data.inc state.inc | build
+build/test_mouse: tests/native_mouse.asm hal/llm_ops.inc mouse.inc os/wm_split.inc os/app_fs.inc os/tiny_c.inc os/theme.inc os/os_data.inc state.inc | build
 	nasm -Werror -f elf64 $< -o build/native_mouse.o
 	ld -z noexecstack -o $@ build/native_mouse.o
 

@@ -1,6 +1,8 @@
 ; --- Bare-Metal Network Stack (NIC HAL + ARP/IPv4/ICMP/DHCP/TCP/HTTP) ---
 %include "hal/net_layout.inc"
 reserve_align 64
+NET_INFER_REPLY     equ 1               ; send only what fits: a reply must not wait
+NET_INFER_AHEAD     equ 2               ; for no one yet: only a chat has to wait
 net_ops:            resq 1
 net_ecam:           resq 1
 net_pci_record:     resq 1
@@ -13,11 +15,12 @@ net_rx_cur_len:     resd 1
 net_up:             resb 1
 net_pci_flags:      resb 1              ; NET_PCI_FLAGS of the selected NIC
 net_dhcp_ok:        resb 1
-net_in_infer:       resb 1              ; an engine call is running beside the network
+net_in_infer:       resb 1              ; NET_INFER_*: an engine call is running beside the network
 dhcp_state:         resb 1
 dhcp_bcast:         resb 1
 net_boot:           resb 1              ; NET_BOOT_*: how far net_boot_tick is
 net_news:           resb 1              ; the address is set, but not printed yet
+net_chat_waits:     resb 1              ; a chat came in while net_in_infer was set
 reserve_align 8
 net_mac:            resb 8
 net_ip:             resd 1

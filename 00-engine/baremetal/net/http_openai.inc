@@ -3615,8 +3615,8 @@ http_try_handle:
     jmp .finish_conn
 
 .chk_shot:
-    cmp byte [net_in_infer],0
-    jne .wait                           ; the rest can be large: not during a reply
+    cmp byte [net_in_infer],NET_INFER_REPLY
+    je .wait                           ; the rest can be large: not during a reply
 %ifdef HTTP_HAS_FB
     ; GET /screenshot (what is on the screen, chat included: token required)
     mov rdi,[rsp+16]
@@ -3791,6 +3791,7 @@ http_try_handle:
     jmp .out
 
 .hold:
+    mov byte [net_chat_waits],1
     cmp byte [rbx+TCB_STATE],TCP_ESTABLISHED
     jne .wait                           ; may have given up: let it time out
     call net_now_ms

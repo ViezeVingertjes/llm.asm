@@ -939,6 +939,7 @@ read_key_dual:
     pop rax
     mov [draw_enabled],al
 .no_news:
+    call engine_ahead_poll
     call tui_hud_idle_tick
 %else
     xor eax,eax

@@ -10,6 +10,8 @@ The polled TCP stack allocates 24 KiB of receive storage per connection. The HTT
 
 Authenticated HTTP turns use tools only after the operator enables `/httptools on` locally, with local tools enabled and no caller-supplied system message. Remote permission clears on reset. The built-in credential-entry page is immutable. Writable RAM-FS pages and the editable UI preview receive a restrictive sandbox CSP. [Route and console policy](../../SECURITY.md)
 
+While the prompt waits with an empty context (after the start, `/clear`, `/reset`, `/tools`, `/compact` or another `/effort`), the engine already reads the system prompt on its own CPU (`agent_read_ahead`), so the first reply starts at once. Typing and web pages go on meanwhile. A chat over HTTP ends it, and a question waits for the rest of it.
+
 ## Firmware boundary
 
 `efi_header.inc` defines the DOS header, COFF and PE32+ optional headers and three section records. The preferred image base is 6 GiB. A DIR64 relocation covers an entry-point pointer in writable data, which the loader checks against a RIP-relative address at startup. Code is RIP-relative. No imports or linked runtime are required.

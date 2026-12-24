@@ -11,6 +11,7 @@ Scenarios (default: all):
   single  as chat with one CPU, which then runs the engine as well
   serve   other requests are answered while a reply is generated; chats queue
   stop    a GPU that takes 200 ms per launch: a long prompt can be cancelled
+  ahead   the same GPU: typing goes on while the system prompt is read
   crash   the engine's CPU crashes in the middle of a reply
   hang    the GPU stops answering in the middle of a reply
   hang1   as hang with one CPU
@@ -143,6 +144,36 @@ def check_stop(guest):
     assert took < 1                     # the whole prompt takes 2 s or more
 
 
+def check_ahead(guest):
+    """The system prompt is read while the user types; a chat over HTTP goes first"""
+    start = len(guest.log)
+    guest.type("/tools\r")
+    guest.wait_for(b"OFF", 10, start)
+    health(guest)                       # from here on, launches are slow
+    for esc in False, True:
+        start = len(guest.log)
+        guest.type("/clear\r")
+        guest.wait_for(b"You> ", 10, start)
+        guest.request("GET", "/", timeout=1).read()     # and so do the pages
+        t0 = time.monotonic()
+        start = len(guest.log)
+        guest.type("/clear\rhello")     # no key gets lost while it stops reading
+        guest.wait_for(b"You> hello", 10, start)
+        took = time.monotonic() - t0
+        print(f"ahead: typing took {took:.2f} s", flush=True)
+        assert took < 1
+        guest.type("\r")
+        if esc:
+            guest.type("\x1b")
+            guest.wait_for(b"[stopped]", 10, start)
+            guest.wait_for(b"You> ", 10, guest.log.index(b"[stopped]", start))
+        else:
+            guest.wait_for(b"Qwen3.5> ", 20, start)
+            guest.type("\x1b")
+            guest.wait_for(b"You> ", 20, start)
+    assert json.load(chat(guest, tokens=2))["usage"]["completion_tokens"] == 2
+
+
 def check_failure(guest):
     if guest.cpus > 1:
         reply = chat(guest, stream=True, tokens=1000)
@@ -172,6 +203,7 @@ SCENARIOS = {
     "single": ("", 1, check_chat),
     "serve": ("", 4, check_serve),
     "stop": ("-slow", 4, check_stop),
+    "ahead": ("-slow", 4, check_ahead),
     "crash": ("-crash", 4, check_failure),
     "hang": ("-hang", 4, check_failure),
     "hang1": ("-hang", 1, check_failure),

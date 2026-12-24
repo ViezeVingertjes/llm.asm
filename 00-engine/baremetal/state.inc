@@ -85,8 +85,9 @@ engine_args: resq 2
 engine_rsp: resq 1                      ; stack to unwind to while a call runs, or 0
 engine_dead: resb 1
 engine_stop: resb 1
+engine_ahead: resb 1                    ; a call of engine_start runs
 core_shift: resb 1                      ; see engine_free_cores
-resb 7
+resb 6
 prompt_tokens: resd 1                   ; in the prompt being read
 prompt_left: resd 1                     ; and those not read yet
 engine_shown_ms: resq 1
@@ -458,7 +459,7 @@ wm_right_mode:      resb 1
 wm_cur_ctag:        resb 1
 agent_no_think:     resb 1
 agent_tools_on:     resb 1
-agent_kv_started:   resb 1
+agent_kv_started:   resb 1                ; AGENT_KV_*: what the context holds
 agent_compact_off:  resb 1                ; it failed: do not try again by itself
 agent_need_im_end:  resb 1
 ag_step_tools:      resb 1

@@ -6,7 +6,8 @@
 ; serves the network, HTTP requests other than chats, the keyboard and the
 ; screen, and sleeps in between. It still makes every engine call, one at a
 ; time, so the engine's state needs no locks. With a single CPU, or when no
-; other one started, the calls run on the boot CPU.
+; other one started, the calls run on the boot CPU. One call can go on while the
+; user types: engine_start. The next call waits for its end.
 ;
 ; When the engine fails, only the engine ends: chats get HTTP 503, and all else
 ; goes on. A fatal error it reports or a GPU that no longer answers unwinds to
@@ -18,6 +19,7 @@ engine_init:
     mov qword [engine_rsp],0
     mov byte [engine_dead],0
     mov byte [engine_stop],0
+    mov byte [engine_ahead],0
     call first_ready_cpu
     mov [engine_area],rax
     ret
@@ -25,26 +27,18 @@ engine_init:
 ; rax = engine function, rdi and rsi = its arguments -> rax = its result, or 0
 ; with engine_dead set
 engine_run:
-    mov [engine_fn],rax
-    mov [engine_args],rdi
-    mov [engine_args+8],rsi
+    call engine_wait
+    call engine_set_call
     mov rdi,[engine_area]
     test rdi,rdi
     jnz .remote
     call engine_job
     jmp .check
 .remote:
-    mov byte [net_in_infer],1           ; new chats wait
-    lea rsi,[engine_job]
-    call cpu_run
-.serve:
-    call engine_serve
-    mov rdi,[engine_area]
-    cmp dword [rdi+CPU_STATE],CPU_BUSY
-    jne .done
-    call cpu_idle                       ; the end of the job wakes this CPU
-    jmp .serve
+    call engine_launch
+    call engine_await
 .done:
+    mov rdi,[engine_area]
     mov byte [net_in_infer],0
     call cpu_wait
     jc .dead
@@ -65,12 +59,98 @@ engine_run:
     rep stosq
     ret
 
-; As engine_run, for the short calls that do not use the GPU: always on this CPU.
-; Passes rdx and rcx on, and returns the function's rdx.
-engine_run_here:
+engine_set_call:
     mov [engine_fn],rax
     mov [engine_args],rdi
     mov [engine_args+8],rsi
+    ret
+
+; Do everything else until the engine's CPU is done
+engine_await:
+    call engine_serve
+    mov rdi,[engine_area]
+    cmp dword [rdi+CPU_STATE],CPU_BUSY
+    jne .ret
+    call cpu_idle                       ; the end of the job wakes this CPU
+    jmp engine_await
+.ret:
+    ret
+
+; rdi = the engine's CPU_AREA: make the call there
+engine_launch:
+    mov byte [net_in_infer],NET_INFER_REPLY ; new chats wait
+    lea rsi,[engine_job]
+    jmp cpu_run
+
+; As engine_run, but it only starts the call, which needs an engine_area. The prompt's
+; loop calls engine_ahead_poll until it has ended.
+engine_start:
+    call engine_set_call
+    mov byte [engine_stop],0
+    mov byte [net_chat_waits],0
+    mov byte [engine_ahead],1
+    mov dword [q35_hud_metrics+HM_INFERRING],1
+    mov rdi,[engine_area]
+    call engine_launch
+    mov byte [net_in_infer],NET_INFER_AHEAD
+    ret
+
+engine_ahead_poll:
+    cmp byte [engine_ahead],0
+    je .ret
+    mov al,[net_chat_waits]             ; that chat needs the engine, and an empty context
+    or [engine_stop],al
+    mov rdi,[engine_area]
+    cmp dword [rdi+CPU_STATE],CPU_BUSY
+    jne .end
+%ifdef GPU_TARGET_GP102
+    call gpu_sample
+%endif
+    ret
+.end:
+    mov byte [engine_ahead],0
+    mov dword [q35_hud_metrics+HM_INFERRING],0
+    call engine_run.done
+    mov al,[engine_stop]
+    or al,[engine_dead]
+    jz .show
+    mov byte [agent_kv_started],AGENT_KV_EMPTY
+.show:
+    xor edi,edi
+    jmp tui_hud_refresh
+.ret:
+    ret
+
+; End the call of engine_start early, if one runs
+engine_cancel:
+    cmp byte [engine_ahead],0
+    je engine_wait.ret
+    mov byte [engine_stop],1
+    mov dword [q35_hud_metrics+HM_INFERRING],0 ; leave the keys for the prompt
+; Wait for its end. Preserves rax, rcx, rdx, rdi and rsi.
+engine_wait:
+    cmp byte [engine_ahead],0
+    je .ret
+    push rax
+    push rcx
+    push rdx
+    push rdi
+    push rsi
+    call engine_await
+    call engine_ahead_poll.end
+    pop rsi
+    pop rdi
+    pop rdx
+    pop rcx
+    pop rax
+.ret:
+    ret
+
+; As engine_run, for the short calls that do not use the GPU: always on this CPU.
+; Passes rdx and rcx on, and returns the function's rdx.
+engine_run_here:
+    call engine_wait
+    call engine_set_call
     call engine_job
     jmp engine_run.check
 
@@ -268,8 +348,8 @@ engine_poll:
     call net_poll_rx_only
 .stop:
     xor eax,eax
-    cmp qword [q35_hud_metrics+HM_CTX_POS],0
-    jne .ret                            ; half a message would stay in the conversation
+    cmp byte [agent_kv_started],AGENT_KV_CHAT
+    je .ret                             ; half a message would stay in the conversation
     mov al,[engine_stop]
 .ret:
     ret

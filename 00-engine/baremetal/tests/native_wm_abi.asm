@@ -17,6 +17,7 @@ global _start
 
 section .text
 engine_run:
+engine_start:
 engine_run_here: jmp rax
 %include "os/theme.inc"
 %include "os/tiny_c.inc"

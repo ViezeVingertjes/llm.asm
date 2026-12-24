@@ -20,6 +20,7 @@ VEC_IRQ_LAST  equ 0
 
 section .text
 engine_run:
+engine_start:
 engine_run_here: jmp rax
 %include "mouse.inc"
 %include "os/theme.inc"
