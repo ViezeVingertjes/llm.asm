@@ -63,7 +63,7 @@ make iso MODEL=/path/to/Qwen3.5-35B-A3B-Q4_K_M.gguf TARGET=nvidia-ga10x OUT=llm-
 ```
 
 In-OS commands inside the `llm.asm` TUI (works simultaneously via PS/2 keyboard / noVNC and COM1 serial):  
-`/clear` (reset KV + DeltaNet) · `/think` (toggle thinking mode) · `/stats` · `/net` (NIC/IP/packet stats) · `/help` · `/shell` · `/reboot` · `/shutdown`
+`/clear` (reset KV + DeltaNet) · `/compact` (go on with a summary of the chat; also by itself at 80 % full) · `/think` (toggle thinking mode) · `/stats` · `/net` (NIC/IP/packet stats) · `/help` · `/shell` · `/reboot` · `/shutdown`
 
 With a supported NIC, `llm.asm` runs DHCPv4 (falling back to `192.168.1.250/24`) and exposes port `8080` directly from Ring 0. Intel `e1000`/`e1000e` (`8086:100E`, `10D3`, `100F`, `1004`) are supported. The Realtek PCIe driver targets only `10EC:8168` with MAC XID `0x541` (RTL8168H/RTL8111H); other revisions and USB RTL8156 are not supported by it.
 - `GET /` — embedded Web Chat UI

@@ -10,6 +10,15 @@
 
 %define AGENT_MAX_TOOL_STEPS    10
 %define AGENT_CTX_TAIL          2       ; a cut-off reply still adds its last token and </think>
+%define AGENT_COMPACT_ROOM      2048    ; the chat leaves this free for /compact
+%define AGENT_COMPACT_NEED      1200    ; its question and summary
+%define AGENT_COMPACT_MIN       8192    ; no room to spare in a smaller context
+%define AGENT_SUMMARY_TOKS      1024
+%define AGENT_SUMMARY_CAP       8191    ; and a 0
+%define AGENT_LAST_CAP          4096    ; /compact keeps this much of the last reply word for word
+%ifndef AGENT_COMPACT_PCT
+%define AGENT_COMPACT_PCT       80      ; this full, the chat compacts by itself
+%endif
 %define AGENT_TOK_CAP           16384   ; 16384 * 4 = 64 KiB token buffer
 %define AGENT_TC_BUF_CAP        32768   ; 32 KiB raw <tool_call> payload
 %define AGENT_RESP_CAP          16384   ; 16 KiB tool JSON response
@@ -1704,8 +1713,164 @@ agent_apply_temp:
 agent_tui_out_cb:
     ; rdi=bytes, esi=len, rdx=ctx -> eax=1
     mov esi,esi
+    cmp byte [ag_in_think],0
+    jne .show
+    lea rdx,[agent_last_reply]
+    mov ecx,AGENT_LAST_CAP
+    lea r8,[agent_last_len]
+    call ag_keep
+.show:
     call wm_chat_putn
     mov eax,1
+    ret
+
+; Add rdi=bytes, esi=len to rdx=buffer with [r8]=its length, up to ecx=cap; keeps rdi and rsi
+ag_keep:
+    mov eax,[r8]
+    sub ecx,eax
+    cmp ecx,esi
+    cmova ecx,esi
+    add [r8],ecx
+    push rdi
+    push rsi
+    mov rsi,rdi
+    lea rdi,[rdx+rax]
+    rep movsb
+    pop rsi
+    pop rdi
+    ret
+
+; Put a turn at rbx = output tokens, r15 = room for them: esi=role, rdx=text, rcx=len
+agent_put_turn:
+    sub rsp,8
+    mov rdi,[agent_fam_ptr]
+    mov r8,rbx
+    mov r9,r15
+    call chat_fam_emit_turn
+    add rsp,8
+.next:
+    sub r15,rax
+    lea rbx,[rbx+rax*4]
+    ret
+
+; Close the assistant's turn, if it is open
+agent_put_close:
+    cmp byte [agent_need_im_end],0
+    je .none
+    mov byte [agent_need_im_end],0
+    sub rsp,8
+    mov rdi,[agent_fam_ptr]
+    mov rsi,rbx
+    mov rdx,r15
+    call chat_fam_emit_turn_close
+    add rsp,8
+    jmp agent_put_turn.next
+.none:
+    ret
+
+; Start the next turn with an empty context
+agent_fresh:
+    mov byte [agent_compact_off],0
+    mov byte [agent_kv_started],0
+    mov byte [agent_need_im_end],0
+    jmp llm_hal_reset
+
+; The same, and forget what /compact kept
+agent_forget:
+    mov dword [agent_summary_len],0
+    jmp agent_fresh
+
+; Output callback of agent_compact: collect the summary and show it
+agent_summary_cb:
+    mov esi,esi
+    lea rdx,[agent_tool_resp]
+    mov ecx,AGENT_SUMMARY_CAP
+    lea r8,[agent_new_len]
+    call ag_keep
+    jmp agent_tui_out_cb.show
+
+; ----------------------------------------------------------------------------
+; agent_compact: have the model sum up the conversation, and go on with only that. The next
+; turn reads the system prompt, the summary and the last question and reply. When it does not
+; work out, the conversation stays as it is.
+; ----------------------------------------------------------------------------
+agent_compact:
+    push rbx
+    push r12
+    push r15
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+    lea rdi,[k_os_cmp_none]
+    cmp byte [agent_kv_started],0
+    je .say
+    mov rax,[q35_hud_metrics+HM_CTX_POS]
+    add rax,AGENT_COMPACT_NEED
+    cmp rax,[q35_hud_metrics+HM_CTX_MAX]
+    ja .failed
+    lea rdi,[k_os_cmp_busy]
+    call wm_chat_puts
+
+    lea rbx,[agent_tok_ids]
+    mov r15,AGENT_TOK_CAP
+    call agent_put_close
+    mov esi,CHAT_ROLE_USER
+    lea rdx,[k_agent_compact]
+    mov ecx,K_AGENT_COMPACT_LEN
+    call agent_put_turn
+    mov rdi,[agent_fam_ptr]
+    mov esi,1                           ; no <think>
+    mov rdx,rbx
+    mov rcx,r15
+    call chat_fam_emit_asst_open
+    sub r15,rax
+    lea rsi,[rbx+rax*4]
+    lea rdi,[k_agent_compact_as]        ; its first words, or it may call a tool instead
+    mov rdx,r15
+    call chat_enc_zstr
+    lea rdi,[agent_tok_ids]
+    sub rax,rdi
+    shr rax,2
+    mov rdi,rax
+
+    mov dword [agent_new_len],0
+    movzx r12d,byte [agent_no_think]
+    mov byte [agent_no_think],1
+    mov qword [ag_ctx_tail],AGENT_CTX_TAIL
+    mov esi,AGENT_SUMMARY_TOKS
+    lea rdx,[agent_summary_cb]
+    xor ecx,ecx
+    mov r8d,1
+    mov [ag_tc_passthru],r8b            ; a tool call ends it, and is no summary
+    xor r9d,r9d
+    call agent_run_steps
+    mov byte [ag_tc_passthru],0
+    mov [agent_no_think],r12b
+    mov byte [agent_need_im_end],1
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+    cmp qword [ag_finish_reason],1      ; 0 = the end, 1 = all its tokens used
+    ja .failed
+    mov ecx,[agent_new_len]
+    test ecx,ecx
+    jz .failed
+    mov [agent_summary_len],ecx
+    lea rsi,[agent_tool_resp]
+    lea rdi,[agent_summary]
+    rep movsb
+    mov byte [rdi],0
+    call agent_fresh
+    lea rdi,[k_os_cmp_done]
+    jmp .say
+.failed:
+    mov byte [agent_compact_off],1
+    lea rdi,[k_os_cmp_failed]
+.say:
+    call wm_chat_puts
+    mov edi,CTAG_TEXT
+    call wm_chat_set_tag
+    pop r15
+    pop r12
+    pop rbx
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1782,7 +1947,8 @@ agent_run_steps:
     test r12,r12
     jz .fin_all
     mov rax,[q35_hud_metrics+HM_CTX_POS]
-    lea rax,[rax+r12+AGENT_CTX_TAIL]
+    add rax,r12
+    add rax,[ag_ctx_tail]
     cmp rax,[q35_hud_metrics+HM_CTX_MAX]
     ja .no_room
 
@@ -1799,6 +1965,16 @@ agent_run_steps:
     jne .engine_dead
     cmp byte [engine_stop],0
     jne .prefill_stop
+    mov rsi,[ag_user_ptr]               ; read: from now on this is the last question
+    test rsi,rsi
+    jz .no_user
+    mov qword [ag_user_ptr],0
+    mov dword [agent_last_len],0
+    lea rdi,[agent_last_user]
+    lea r14,[rdi+1023]
+    call http_buf_puts
+    mov byte [rdi],0
+.no_user:
 
     mov dword [q35_hud_metrics+HM_INFERRING],2
     xor edi,edi
@@ -1933,7 +2109,7 @@ agent_run_steps:
     cmp rax,[rsp+8]
     jae .step_len_lim
     mov rax,[q35_hud_metrics+HM_CTX_POS]
-    add rax,AGENT_CTX_TAIL
+    add rax,[ag_ctx_tail]
     cmp rax,[q35_hud_metrics+HM_CTX_MAX]
     jae .step_len_lim
 
@@ -2007,10 +2183,7 @@ agent_run_steps:
     lea rsi,[k_ar_step_limit]
     call http_buf_puts
     mov byte [rdi],0
-    lea rax,[agent_tool_resp]
-    sub rdi,rax
-    mov r14,rdi
-    jmp .inject_tr
+    jmp .tr_len
 .bad_tc_json:
     ; Log parse error visibly in TUI so malformed/unclosed tool_calls never vanish silently
     lea rdi,[ag_tool_name]
@@ -2029,6 +2202,7 @@ agent_run_steps:
     lea rsi,[k_ar_bad_args]
     call http_buf_puts
     mov byte [rdi],0
+.tr_len:
     lea rax,[agent_tool_resp]
     sub rdi,rax
     mov r14,rdi
@@ -2042,6 +2216,39 @@ agent_run_steps:
     mov r8,AGENT_TOK_CAP
     movzx r9d,byte [agent_no_think]
     call chat_fam_emit_tool_resp
+    ; Shorten a result that leaves no room for a reply
+    mov rcx,[q35_hud_metrics+HM_CTX_MAX]
+    sub rcx,[q35_hud_metrics+HM_CTX_POS]
+    sub rcx,[ag_ctx_tail]
+    sub rcx,256
+    cmp rax,rcx
+    jle .tr_fits
+    test rcx,rcx
+    jle .len_lim_plain                  ; full: end the turn here
+    imul r14,rcx                        ; 7/8 of what fits, by its bytes per token
+    xchg rax,r14
+    xor edx,edx
+    div r14
+    mov r14,rax
+    shr rax,3
+    sub r14,rax
+    cmp r14,512                         ; so that every round is shorter, with the notice
+    jb .len_lim_plain
+    lea rdi,[agent_tool_resp]
+    add rdi,r14
+.tr_char:
+    mov al,[rdi]                        ; not in the middle of a character
+    and al,0xc0
+    cmp al,0x80
+    jne .tr_cut
+    dec rdi
+    jmp .tr_char
+.tr_cut:
+    lea rsi,[k_ar_cut]
+    mov ecx,K_AR_CUT_LEN
+    rep movsb
+    jmp .tr_len
+.tr_fits:
     mov [rsp+0],rax
     add [ag_tot_prompt_toks],rax
     jmp .step_lp
@@ -2049,10 +2256,10 @@ agent_run_steps:
 .no_room:
     ; A prompt or tool result that does not fit. The turn is incomplete in the KV
     ; cache, so the next one starts afresh.
-    call llm_hal_reset
-    mov byte [agent_kv_started],0
+    call agent_fresh
     cmp dword [rsp+40],0
     jne .llp_no_ui
+    mov dword [agent_summary_len],0
     mov edi,CTAG_MUTED
     call wm_chat_set_tag
     lea rdi,[k_os_no_room]
@@ -2076,6 +2283,9 @@ agent_run_steps:
     mov dword [ag_tag_len],0
     cmp byte [ag_tc_passthru],0
     je .ll_local_retry
+    mov qword [ag_finish_reason],4
+    cmp dword [rsp+40],0                ; the summary of /compact: not usable
+    je .fin_all
     ; Caller tools hit max_tokens mid-<tool_call>: emit the captured partial block as
     ; text and finish with "length" instead of entering the appliance retry loop.
     mov rdi,[ag_tc_open_ptr]
@@ -2114,11 +2324,7 @@ agent_run_steps:
     xor edi,edi
     lea rsi,[k_os_tc_trunc_err]
     call ag_log_tool_ui
-    ; If KV still has headroom and tool steps remain, inject truncation feedback so model retries concisely!
-    mov rax,[q35_hud_metrics+HM_CTX_POS]
-    add rax,512
-    cmp rax,[q35_hud_metrics+HM_CTX_MAX]
-    jae .len_lim_plain
+    ; If tool steps remain, inject truncation feedback so model retries concisely!
     mov eax,[rsp+28]
     cmp eax,AGENT_MAX_TOOL_STEPS
     jae .step_cap_reply
@@ -2128,10 +2334,7 @@ agent_run_steps:
     lea rsi,[k_ar_tc_trunc]
     call http_buf_puts
     mov byte [rdi],0
-    lea rax,[agent_tool_resp]
-    sub rdi,rax
-    mov r14,rdi
-    jmp .inject_tr
+    jmp .tr_len
 .len_lim_plain:
     call ag_flush_tag
     ; If we hit max_toks while still inside <think>, close </think> in KV so next turn stays clean!
@@ -2186,8 +2389,7 @@ agent_run_steps:
     jne .fin_all                        ; the HTTP client has left
     cmp qword [rsp+56],0
     jne .user_stop
-    call llm_hal_reset                  ; not even the system prompt is complete
-    mov byte [agent_kv_started],0
+    call agent_fresh                    ; not even the system prompt is complete
 
 .user_stop:
     ; The reply so far stays in the KV cache (minus the token just shown);
@@ -2273,14 +2475,44 @@ agent_run_tui_turn:
     mov r13d,esi                        ; max_toks
     mov r14d,edx                        ; tools_en
 
-    ; Auto-reset KV if within 2048 tokens of max_seq
+    ; Nearly full: go on with a summary. Too small a context for that starts afresh
+    mov qword [ag_ctx_tail],AGENT_CTX_TAIL
+    cmp byte [agent_kv_started],0
+    je .ctx_room
     mov rax,[q35_hud_metrics+HM_CTX_POS]
+    mov rbx,[q35_hud_metrics+HM_CTX_MAX]
+    cmp rbx,AGENT_COMPACT_MIN
+    jae .ctx_big
     add rax,2048
-    cmp rax,[q35_hud_metrics+HM_CTX_MAX]
+    cmp rax,rbx
     jb .ctx_ok
-    call llm_hal_reset
-    mov byte [agent_kv_started],0
-    mov byte [agent_need_im_end],0
+    call agent_forget
+    jmp .ctx_ok
+.ctx_big:
+    imul rcx,rbx,AGENT_COMPACT_PCT
+    sub rbx,AGENT_COMPACT_ROOM+1024     ; from here on a turn has no room
+    cmp rax,rbx
+    jae .compact
+    cmp byte [agent_compact_off],0
+    jne .ctx_room
+    imul rax,rax,100
+    cmp rax,rcx
+    jb .ctx_room
+.compact:
+    call agent_compact
+    cmp [q35_hud_metrics+HM_CTX_POS],rbx
+    jb .ctx_room
+    mov edi,CTAG_MUTED                  ; not worked out: leave it to the user
+    call wm_chat_set_tag
+    lea rdi,[k_os_full]
+    call wm_chat_puts
+    mov edi,CTAG_TEXT
+    call wm_chat_set_tag
+    jmp .done
+.ctx_room:
+    cmp qword [q35_hud_metrics+HM_CTX_MAX],AGENT_COMPACT_MIN
+    jb .ctx_ok
+    mov qword [ag_ctx_tail],AGENT_CTX_TAIL+AGENT_COMPACT_ROOM
 .ctx_ok:
     lea rbx,[agent_tok_ids]             ; cur out_ids
     mov r15,AGENT_TOK_CAP               ; rem cap
@@ -2288,9 +2520,8 @@ agent_run_tui_turn:
     ; If fresh KV -> emit System Prompt with native Qwen4 Reasoning effort line (+ OS tools when tools_en == 1)!
     cmp byte [agent_kv_started],0
     jne .cont_kv
-    call llm_hal_reset                  ; an HTTP chat may have left its conversation
+    call agent_fresh                    ; an HTTP chat may have left its conversation
     mov byte [agent_kv_started],1
-    mov byte [agent_need_im_end],0
     ; Build system prompt in agent_tool_resp scratch buffer (16 KiB)
     lea rdi,[agent_tool_resp]
     lea r10,[rdi+AGENT_RESP_CAP-4]
@@ -2310,59 +2541,54 @@ agent_run_tui_turn:
     jne .sp_put_e
     lea rsi,[k_q4_eff_xhigh]
 .sp_put_e:
-    push r14
+    push r14                            ; tools_en
     mov r14,r10
     call http_buf_puts
-    pop r14
-    test r14d,r14d
-    jz .sp_emit
-    push r14
-    mov r14,r10
+    cmp dword [rsp],0
+    je .sp_sum
     lea rsi,[k_agent_sys_prompt]
     call http_buf_puts
+.sp_sum:
+    cmp dword [agent_summary_len],0
+    je .sp_end
+    lea rsi,[k_agent_summary]
+    call http_buf_puts
+    lea rsi,[agent_summary]
+    call http_buf_puts
+.sp_end:
     pop r14
-.sp_emit:
     mov byte [rdi],0
     lea rdx,[agent_tool_resp]
     mov rcx,rdi
     sub rcx,rdx
-    mov rdi,[agent_fam_ptr]
     mov esi,CHAT_ROLE_SYSTEM
-    mov r8,rbx
-    mov r9,r15
-    call chat_fam_emit_turn
-    sub r15,rax
-    shl rax,2
-    add rbx,rax
+    call agent_put_turn
+    cmp dword [agent_summary_len],0
+    je .emit_user
+    lea rdi,[agent_last_user]           ; after the summary, the last question and reply
+    call ag_zlen
+    mov ecx,eax
+    mov esi,CHAT_ROLE_USER
+    lea rdx,[agent_last_user]
+    call agent_put_turn
+    mov esi,CHAT_ROLE_ASSISTANT
+    lea rdx,[agent_last_reply]
+    mov ecx,[agent_last_len]
+    call agent_put_turn
     jmp .emit_user
 
 .cont_kv:
-    ; Close previous assistant turn if needed (<|im_end|>\n)
-    cmp byte [agent_need_im_end],0
-    je .emit_user
-    mov rdi,[agent_fam_ptr]
-    mov rsi,rbx
-    mov rdx,r15
-    call chat_fam_emit_turn_close
-    sub r15,rax
-    shl rax,2
-    add rbx,rax
-    mov byte [agent_need_im_end],0
+    call agent_put_close
 
 .emit_user:
     ; Emit user message turn
+    mov [ag_user_ptr],r12
     mov rdi,r12
     call ag_zlen
-    mov rcx,rax
-    mov rdi,[agent_fam_ptr]
+    mov ecx,eax
     mov esi,CHAT_ROLE_USER
     mov rdx,r12
-    mov r8,rbx
-    mov r9,r15
-    call chat_fam_emit_turn
-    sub r15,rax
-    shl rax,2
-    add rbx,rax
+    call agent_put_turn
 
     ; Open assistant turn
     mov rdi,[agent_fam_ptr]
@@ -2401,6 +2627,7 @@ agent_run_tui_turn:
     mov r8d,r14d
     xor r9d,r9d                         ; is_http = 0
     call agent_run_steps
+    mov qword [ag_user_ptr],0
 
     call wm_chat_nl
     ; Print compact amber stats: [XX tok | XXX.X tok/s | ctx=YYY/65536]
@@ -2465,9 +2692,8 @@ agent_http_generate:
 .no_json:
 
     ; Fresh KV state for stateless HTTP request; mark TUI KV reset needed next turn
-    call llm_hal_reset
-    mov byte [agent_kv_started],0
-    mov byte [agent_need_im_end],0
+    call agent_fresh
+    mov qword [ag_ctx_tail],AGENT_CTX_TAIL
 
     mov rax,[rsp+0]
     mov r12,[rax+HREQ_MSGS_PTR]
@@ -2653,9 +2879,7 @@ os_main_run:
     mov esi,96
     xor edx,edx                         ; tools_en = 0 for fast boot smoke test
     call agent_run_tui_turn
-    call llm_hal_reset
-    mov byte [agent_kv_started],0
-    mov byte [agent_need_im_end],0
+    call agent_forget
     mov byte [agent_effort],1
     mov byte [agent_no_think],0
     mov dword [q35_hud_metrics+HM_THINK_ON],1
@@ -2686,9 +2910,7 @@ os_main_run:
     test eax,eax
     jz .chk_clear
     ; Full factory reset: KV, theme, all RAM-FS apps & Web UI, effort/tools, HUD, chat!
-    call llm_hal_reset
-    mov byte [agent_kv_started],0
-    mov byte [agent_need_im_end],0
+    call agent_forget
     mov byte [agent_effort],1
     mov byte [agent_no_think],0
     mov dword [q35_hud_metrics+HM_THINK_ON],1
@@ -2718,11 +2940,18 @@ os_main_run:
     lea rsi,[k_os_c_clear]
     call tc_streq
     test eax,eax
-    jz .chk_think
-    call llm_hal_reset
-    mov byte [agent_kv_started],0
-    mov byte [agent_need_im_end],0
+    jz .chk_compact
+    call agent_forget
     call wm_clear_chat
+    jmp .os_lp
+
+.chk_compact:
+    lea rdi,[agent_input_buf]
+    lea rsi,[k_os_c_compact]
+    call tc_streq
+    test eax,eax
+    jz .chk_think
+    call agent_compact
     jmp .os_lp
 
 .chk_think:
@@ -2854,9 +3083,7 @@ os_main_run:
     test eax,eax
     jz .chk_apps
     xor byte [agent_tools_on],1
-    call llm_hal_reset
-    mov byte [agent_kv_started],0
-    mov byte [agent_need_im_end],0
+    call agent_forget
     xor edi,edi
     call tui_hud_refresh
     mov edi,CTAG_MUTED

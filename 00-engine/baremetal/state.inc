@@ -459,6 +459,7 @@ wm_cur_ctag:        resb 1
 agent_no_think:     resb 1
 agent_tools_on:     resb 1
 agent_kv_started:   resb 1
+agent_compact_off:  resb 1                ; it failed: do not try again by itself
 agent_need_im_end:  resb 1
 ag_step_tools:      resb 1
 ag_tc_state:        resb 1
@@ -473,6 +474,11 @@ agent_http_sampled: resb 1                ; this API request changed the sampler
 ag_tc_passthru:     resb 1                ; this API request's tool calls go back to the caller
 wm_str_buf:         resb 128
 agent_fam_ptr:      resq 1
+ag_ctx_tail:        resq 1                ; tokens a reply leaves free at the end of the context
+ag_user_ptr:        resq 1                ; the question of this chat turn until it is read
+agent_summary_len:  resd 1                ; what /compact kept of the conversation, 0 = nothing
+agent_new_len:      resd 1                ; the summary being written, in agent_tool_resp
+agent_last_len:     resd 1
 agent_temp_milli:   resd 1                ; sampling temperature x1000 (/temp)
 ag_out_cb:          resq 1
 ag_out_ctx:         resq 1
@@ -538,6 +544,9 @@ reserve_align 4096
 agent_tc_buf:       resb 32768
 reserve_align 4096
 agent_tool_resp:    resb 16384
+agent_summary:      resb 8192
+agent_last_reply:   resb 4096
+agent_last_user:    resb 1024
 reserve_align 4096
 ag_arg_code:        resb 16384
 reserve_align 4096

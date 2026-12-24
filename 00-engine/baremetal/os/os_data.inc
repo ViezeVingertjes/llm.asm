@@ -306,7 +306,7 @@ k_web_app_url0:  db 'Open: http://',0
 k_web_app_url1:  db ':8080/apps/',0
 k_app_flt_hdr:   db 'APP SANDBOX FAULT (OS SAFE):',0
 k_wm_foot_l:     db 'TAB:Switch Focus  F1:HUD  F2:Apps  F3:App  ESC:Chat',0
-k_wm_foot_r:     db '/reset /clear /effort /tools /apps /net /help',0
+k_wm_foot_r:     db '/reset /clear /compact /effort /tools /apps /help',0
 K_WM_FOOT_R_LEN  equ $-k_wm_foot_r-1
 
 ; ============================================================================
@@ -410,6 +410,16 @@ db 'void on_draw(){clear(0x0d1117);text2(20,20,"CNT",0x38bdf8);num2(20,60,n,0x4a
 db 'For clickable buttons: draw each with rect()+text() in on_draw and test mouse_x()/mouse_y() against the same rectangles in on_mouse.',10
 db 'Use tools ONLY when asked to inspect/change the OS, theme, apps, or Web UI. For greetings or casual chat (hi, hey, dude, general questions), reply directly in plain text with NO tool calls. After tools finish, always give a brief plain-text reply. Write concise, complete C using ONLY int/char/void/bool (NO float, NO double, NO struct, NO typedef; use int arrays and fixed-point math for 3D) and fix any compiler line error if reported.',0
 K_AGENT_SYS_PROMPT_LEN equ ($ - k_agent_sys_prompt - 1)
+
+k_agent_summary:   db 10,10,'The conversation so far, summed up:',10,0
+k_agent_compact:
+db 'Sum up our whole conversation so far, including any earlier summary, so that you can go on with it from the summary alone. '
+db 'Keep every fact, name, number, decision and preference I gave, what was made or changed, and what is still open. '
+db 'Leave out greetings and repetition. Write only the summary, in short points, in the language we used. Do not call a tool.'
+K_AGENT_COMPACT_LEN equ $ - k_agent_compact
+k_agent_compact_as: db 'What you told me, and what we did:',10,10,0
+k_ar_cut:          db 10,'[cut short: the context is almost full]'
+K_AR_CUT_LEN       equ $ - k_ar_cut
 
 ; Tool names & argument JSON keys
 k_tn_inspect:      db 'inspect_os',0
@@ -528,6 +538,11 @@ k_os_coding_e:     db ']',10,0
 k_os_reset_msg:    db '[OS reset to factory defaults]',10,0
 k_os_len_lim:      db 10,'[token limit reached]',0
 k_os_no_room:      db 10,'[too long for the context: conversation cleared]',0
+k_os_cmp_none:     db '[nothing to compact yet]',10,0
+k_os_cmp_busy:     db '[compacting the conversation...]',10,0
+k_os_cmp_done:     db 10,'[compacted: going on with a summary and the last reply]',10,0
+k_os_cmp_failed:   db 10,'[not compacted: the conversation stays as it is]',10,0
+k_os_full:         db '[the context is full: /compact or /clear]',10,0
 k_os_tls_on:       db '[Agent Tools: ON]',10,0
 k_os_c_temp:       db '/temp',0
 k_os_temp_0:       db 'Temperature ',0
@@ -548,10 +563,11 @@ k_os_st_3:         db ' | layers=',0
 k_os_st_4:         db ' | experts=',0
 k_os_help:         db 'Keys: TAB/Ctrl+W (focus) F1(HUD) F2(Apps) F3(App) ESC(stop reply / back to Chat) PgUp/PgDn/Home/End (chat history) [live during gen!]',10
                    db 'Mouse: click a pane to focus it, the F1/F2/F3 tabs or the hints at the bottom to switch, an app in the launcher to run it; wheel scrolls the chat',10
-                   db 'Cmds: /reset /clear /effort off|low|high|xhigh /think /temp 0..2 /font small|medium|large /tools /httptools on|off /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
+                   db 'Cmds: /reset /clear /compact /effort off|low|high|xhigh /think /temp 0..2 /font small|medium|large /tools /httptools on|off /apps /hud /focus /stats /net /shell /reboot /shutdown',10,0
 
 k_os_c_reset:      db '/reset',0
 k_os_c_clear:      db '/clear',0
+k_os_c_compact:    db '/compact',0
 k_os_c_effort:     db '/effort',0
 k_os_c_think:      db '/think',0
 k_os_eff_k_off:    db 'off',0
