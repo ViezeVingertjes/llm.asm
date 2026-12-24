@@ -156,6 +156,7 @@ exception:
     jmp halt
 
 setup_cpu:
+    call full_clock
     mov eax,1
     cpuid
     bt edx,16
@@ -201,6 +202,46 @@ setup_cpu:
     push 0x1f80                         ; exceptions unmasked
     ldmxcsr [rsp]
     pop rax
+    ret
+
+; Firmware may leave a CPU below its highest clock: ask for the turbo clock of one busy core.
+; With more of them busy, hot or short of power, the CPU stays below it by itself.
+; Only Intel from Haswell on: those have both registers. Later ones whose firmware lets the
+; hardware choose the clock (HWP) ignore this. Clobbers rax, rbx, rcx, rdx.
+MSR_PERF_CTL    equ 0x199
+MSR_TURBO_RATIO equ 0x1ad
+full_clock:
+    cmp byte [is_hypervisor],0
+    jne .ret
+    xor eax,eax
+    cpuid
+    cmp ebx,'Genu'                      ; "GenuineIntel"
+    jne .ret
+    cmp eax,7
+    jb .ret
+    mov eax,7
+    xor ecx,ecx
+    cpuid
+    bt ebx,5                            ; AVX2
+    jnc .ret
+    mov eax,6
+    cpuid
+    bt eax,1                            ; turbo, and not switched off
+    jnc .ret
+    mov eax,1
+    cpuid
+    bt ecx,7                            ; the clock can be set
+    jnc .ret
+    mov ecx,MSR_TURBO_RATIO
+    rdmsr
+    movzx eax,al                        ; of one busy core
+    test eax,eax
+    jz .ret
+    shl eax,8
+    xor edx,edx
+    mov ecx,MSR_PERF_CTL
+    wrmsr
+.ret:
     ret
 
 ; Index 0 = WB, 3 = UC, 4 = WC. Runs on the boot CPU and clears global TLBs;

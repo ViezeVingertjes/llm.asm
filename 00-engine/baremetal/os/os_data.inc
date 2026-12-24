@@ -509,7 +509,6 @@ k_io_port:         db '","port":8080,"apps":[',0
 k_os_ban0:         db 'llm.asm OS :: ',0
 k_os_ban1:         db ' Online (', GPU_CARD, ')',10,0
 k_os_ban2:         db 'Self-Evolving Ring-0 OS | ',GPU_CTX_TEXT,' FP16 KV | C Compiler | TAB:Focus F1-F3:Pane',10,0
-k_os_smoke:        db 'Explain in two short sentences what a GPU is.',0
 k_os_you:          db 'You> ',0
 k_os_gt_sp:        db '> ',0
 k_os_tool_pre:     db '[TOOL] ',0

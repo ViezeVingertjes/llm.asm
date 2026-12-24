@@ -194,7 +194,7 @@ def run(name, disk, work):
                      "-drive", f"if=none,id=model,format=raw,file={disk}", "-device", "virtio-blk-pci,drive=model"])
     try:
         guest.wait_for(b"Online", 60)
-        reply_done(guest, guest.log.index(b"Online"))
+        guest.wait_for(b"You> ", 10, guest.log.index(b"Online"))
         guest.wait_for(b" http_reqs=", 15)      # the last line about the network
         check(guest)
         guest.type("/shutdown\r")

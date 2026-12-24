@@ -2862,30 +2862,7 @@ os_main_run:
     call wm_chat_set_tag
     call wm_chat_nl
 
-    ; 5. Quick 1-prompt boot smoke test (raw mode + effort=off so boot is instant, then reset KV
-    ;    and restore default effort=low for interactive session!)
-    mov edi,CTAG_YOU
-    call wm_chat_set_tag
-    lea rdi,[k_os_you]
-    call wm_chat_puts
-    mov edi,CTAG_TEXT
-    call wm_chat_set_tag
-    lea rdi,[k_os_smoke]
-    call wm_chat_puts
-    call wm_chat_nl
-    mov byte [agent_effort],0
-    mov byte [agent_no_think],1
-    lea rdi,[k_os_smoke]
-    mov esi,96
-    xor edx,edx                         ; tools_en = 0 for fast boot smoke test
-    call agent_run_tui_turn
-    call agent_forget
-    mov byte [agent_effort],1
-    mov byte [agent_no_think],0
-    mov dword [q35_hud_metrics+HM_THINK_ON],1
-    call wm_draw_chat_mode_chip
-
-    ; 6. Interactive Split-Pane OS Event Loop!
+    ; 5. Interactive Split-Pane OS Event Loop!
 .os_lp:
     mov edi,CTAG_YOU
     call wm_chat_set_tag
