@@ -85,7 +85,7 @@ Tokens per second with the draft model, Ornith on Linux, before and after `2c67c
 
 An app was drawing on the screen during the Ornith runs. Reading is the prompt length divided by the time to the first word, so it includes that word. No longer prompt was measured on the machine itself.
 
-In a chat at its own keyboard the screen showed 100.1 tok/s with 6,291 tokens in the context: the average of the answer so far, without reading the prompt. This is from a photo of the screen, which does not show the model. How fast an answer is depends on how well the draft model guesses its text.
+In a chat with Sage at its own keyboard the screen showed 100.1 tok/s with 6,291 tokens in the context: the average of the answer so far, without reading the prompt. This is from a photo of the screen. How fast an answer is depends on how well the draft model guesses its text.
 
 ## Against llama.cpp
 
