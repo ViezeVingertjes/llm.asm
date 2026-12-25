@@ -75,8 +75,11 @@ build/nv_core.elf: $(DRV_DIR)/nv_core.ld build/nv_near.o $(wildcard $(NV_KERNEL)
 	@grep -qs 580.196.11 "$(NV_KERNEL)" || { echo "set NV_KERNEL to the path of nv-kernel.o from NVIDIA-FreeBSD-x86_64-580.196.11"; exit 1; }
 	ld -m elf_x86_64 -static -nostdlib --no-warn-rwx-segments -T $< -o $@ build/nv_near.o "$(NV_KERNEL)"
 
+# The instruction that nv_sensors.inc can replace must be at NV_HOOK
 build/nv_core.bin: build/nv_core.elf
 	objcopy -O binary $< $@
+	@at=$$(nm $< | awk '$$3 == "NV_HOOK" { print $$1 }'); base=$$(nm $< | awk '$$3 == "NV_BASE" { print $$1 }'); \
+	[ "$$(od -An -tx1 -j $$((0x$$at - 0x$$base)) -N 5 $@)" = " 49 8b 44 24 30" ] || { rm -f $@; echo "nv_core.ld: NV_HOOK is not at its instruction"; exit 1; }
 
 build/nv_core.inc: build/nv_core.elf
 	nm $< | awk '$$3 ~ /^(rm_|NV_)/ { print $$3 " equ 0x" $$1 }' > $@

@@ -14,6 +14,11 @@ reserve_align 8
 nv_regs:        resq 1                  ; BAR 0 while the engine runs: the panels only read
 nv_pstate_fn:   resq 1                  ; set by the engine
 reserve_align 8
+nv_sensor_parms: resb 56                ; nv_sensors.inc: parameters for the core
+nv_blind:       resd 1                  ; core parts that use the shared sensor
+nv_sensor_step: resb 1
+nv_sensor_ran:  resb 1                  ; the card was used
+reserve_align 8
 nv_session_state:                       ; nv_reset clears the below
 nv_ctl:         resb NV_STATE_SIZE      ; the control device: no card
 nv_gpu:         resb NV_STATE_SIZE

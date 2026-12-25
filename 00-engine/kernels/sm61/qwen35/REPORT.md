@@ -4,6 +4,8 @@ Measured on 23 and 24 December 2026. The card has 11 GB, the models are 21.7 GB:
 
 **35B models at Q4_K_M write about 75 to 100 tokens per second with a draft model and 75 to 81 without one, on Linux and on bare metal.** llama.cpp (CUDA) reached 44 with the same Ornith file on the same machine. Long prompts are the weak point: 160 to 230 tokens per second.
 
+**Since 25 December bare metal writes about 120 tokens per second in a chat that wrote about 100 before.** Two voltage sensors of this card are broken, which kept 9 of its 28 SMs at about 700 MHz; the kernel now works around that (`nv_sensors.inc`, see [`PORTING_GPU.md`](../../../PORTING_GPU.md)). Both speeds were read from the screen, not measured as the tables were. **All tables below are from before that**, those of Linux and llama.cpp too, and were not repeated.
+
 ## Machine
 
 | Part | |
@@ -139,7 +141,7 @@ From a restart to the first answer over the network took 196 s with Sage, firmwa
 
 - One card in one machine. Most values are single runs. Runs of the same code differ by a few percent, and by more on the first run of a prompt.
 - Commits: the tables of short prompts are from `14dc458` and `302b2e3`, those of long conversations from `2c67cf1`, Sage on the machine itself from `a76d75b`.
-- Not measured: power on bare metal, a full 32K context on bare metal, and the quality of the models.
+- Not measured: the tables with the workaround for the voltage sensors, a long full load with it, power on bare metal, a full 32K context on bare metal, and the quality of the models.
 - The bare-metal image contains NVIDIA's code: do not pass it on.
 
 ## Reproduction

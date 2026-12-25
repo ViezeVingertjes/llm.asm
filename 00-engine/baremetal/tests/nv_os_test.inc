@@ -136,6 +136,7 @@ nv_os_test:
     call .pci
     call .strings
     call .screen
+    call .sensors
     call .rest
     check nv_helper_stop,any,&nv_worker
     cmp dword [nv_spinlocks],0
@@ -173,6 +174,202 @@ nv_os_test:
     test edx,edx
     expect z
     check os_map_kernel_space,0,0,4096,1
+    ret
+
+; nv_sensors.inc, with registers that are memory, and the instruction in the core
+.sensors:
+    mov rbx,[gpu_pci_record]
+    mov rbx,[rbx+8]
+    mov dword [nv_blind],0
+    mov byte [nv_sensor_step],STEP_LOOK
+    call nv_sensors_apply
+    call nv_sensors_original            ; the core is the one we know, and unchanged
+    expect e
+
+    call .sources_good
+    check nv_sensors_read,0
+    mov dword [rbx+MISSING_PARTS],2     ; a part is missing: an unknown chip
+    check nv_sensors_read,-1
+    mov dword [rbx+MISSING_PARTS],0
+    mov dword [rbx+SHARED_SENSOR],0     ; nothing else to look at
+    check nv_sensors_read,-1
+    call .sources_good
+    mov dword [rbx+SOURCE_REGS+2*SOURCE_STEP+SOURCE_REQUEST],0x97d  ; does not follow it
+    check nv_sensors_read,-1
+    mov dword [rbx+SOURCE_REGS+2*SOURCE_STEP+SOURCE_REQUEST],0xbadf1100
+    check nv_sensors_read,-1
+    call .sources_good
+    xor ecx,ecx
+.all_silent:
+    mov dword [rbx+rcx+SOURCE_REGS+SOURCE_SENSOR],0
+    add ecx,SOURCE_STEP
+    cmp ecx,SENSOR_PARTS*SOURCE_STEP
+    jb .all_silent
+    check nv_sensors_read,-1
+    call .sources_good
+    mov dword [rbx+SOURCE_REGS+1*SOURCE_STEP+SOURCE_SENSOR],0
+    mov dword [rbx+SOURCE_REGS+4*SOURCE_STEP+SOURCE_SENSOR],0
+    check nv_sensors_read,0x12
+
+    mov eax,-1                          ; unknown, or all good: no change
+    call nv_sensors_judge
+    expect_eax 0
+    xor eax,eax
+    call nv_sensors_judge
+    expect_eax 0
+    cmp byte [nv_sensor_step],STEP_LOOK
+    expect e
+    mov rdi,NV_HOOK                     ; another core: no change either
+    inc byte [rdi+4]
+    mov eax,0x12
+    call nv_sensors_judge
+    expect_eax 0
+    mov rdi,NV_HOOK
+    dec byte [rdi+4]
+    mov dword [rbx+SOURCE_REGS+3*SOURCE_STEP+SOURCE_REQUEST],0x977  ; another ROM: nor here
+    mov eax,0x12
+    call nv_sensors_judge
+    expect_eax 0
+    mov dword [rbx+SOURCE_REGS+3*SOURCE_STEP+SOURCE_REQUEST],0x975
+    cmp dword [nv_blind],0
+    expect e
+    mov eax,0x12
+    call nv_sensors_judge
+    expect_eax 1
+    cmp byte [nv_sensor_step],STEP_CHANGED
+    expect e
+    cmp dword [nv_blind],0x12
+    expect e
+
+    call nv_sensors_apply
+    mov r14d,1<<4|1<<7                  ; ids of parts 1 and 4
+    call .instruction
+    mov dword [rbx+SOURCE_REGS+1*SOURCE_STEP+SOURCE_REQUEST],0x977
+    mov dword [rbx+SOURCE_REGS+4*SOURCE_STEP+SOURCE_REQUEST],0x977
+    mov eax,0x12                        ; the registers show it: go on
+    call nv_sensors_judge
+    expect_eax 0
+    cmp byte [nv_sensor_step],STEP_CHANGED
+    expect e
+    mov dword [rbx+SOURCE_REGS+4*SOURCE_STEP+SOURCE_REQUEST],0x975
+    mov eax,0x12                        ; they do not
+    call nv_sensors_judge
+    expect_eax 1
+    mov dword [rbx+SOURCE_REGS+4*SOURCE_STEP+SOURCE_REQUEST],0x977
+    mov dword [rbx+SOURCE_REGS+4*SOURCE_STEP+SOURCE_RESULT],0x3700  ; as slow as before
+    mov eax,0x12
+    call nv_sensors_judge
+    expect_eax 1
+    mov dword [rbx+SOURCE_REGS+4*SOURCE_STEP+SOURCE_RESULT],0x9600
+    mov eax,0x12
+    call nv_sensors_judge
+    expect_eax 0
+    mov eax,0x32                        ; another one is broken
+    call nv_sensors_judge
+    expect_eax 1
+    mov eax,-1
+    call nv_sensors_judge
+    expect_eax 1
+
+    mov dword [nv_blind],0
+    call nv_sensors_apply               ; the instruction of the core is back
+    call nv_sensors_original
+    expect e
+    xor r14d,r14d
+    call .instruction
+
+    call .sources_good
+    xor edi,edi                         ; without a card: one session
+    call .sessions
+    mov edi,2                           ; the second start has the change, and works
+    call .sessions
+    mov edi,3                           ; it fails: the third goes without
+
+; edi = the session in which the card is used, or 0
+.sessions:
+    mov ebp,edi
+    mov dword [nv_test_count],0
+    lea rsi,[.one_session]
+    call nv_sensors_sessions
+    mov eax,1
+    test ebp,ebp
+    cmovnz eax,ebp
+    cmp [nv_test_count],eax
+    expect e
+    ret
+.one_session:                           ; edi = as above
+    inc dword [nv_test_count]
+    test edi,edi
+    jz .session_ret
+    mov eax,[nv_test_count]
+    dec eax
+    cmp [nv_sensor_step],al             ; STEP_LOOK, STEP_CHANGED, STEP_OFF
+    expect e
+    mov rcx,NV_HOOK
+    cmp byte [rcx],0xe8
+    sete cl
+    cmp al,STEP_CHANGED
+    sete dl
+    cmp cl,dl
+    expect e
+    inc eax
+    cmp eax,edi
+    jne .not_used
+    mov byte [nv_sensor_ran],1
+    ret
+.not_used:
+    cmp eax,1
+    jne .session_ret                    ; the start failed
+    mov eax,0x12
+    jmp nv_sensors_judge
+.session_ret:
+    ret
+
+; All follow the voltage, look at both sensors, and those have given a value
+.sources_good:
+    xor ecx,ecx
+.source:
+    mov dword [rbx+rcx+SOURCE_REGS+SOURCE_REQUEST],0x975
+    mov dword [rbx+rcx+SOURCE_REGS+SOURCE_RESULT],0x9700
+    mov dword [rbx+rcx+SOURCE_REGS+SOURCE_SENSOR],1
+    add ecx,SOURCE_STEP
+    cmp ecx,SENSOR_PARTS*SOURCE_STEP
+    jb .source
+    mov dword [rbx+SHARED_SENSOR],1
+    ret
+
+; Run the instruction where it is in the core, for all ids. r14d = ids that must change
+.instruction:
+    push rbx
+    push r12
+    push r13
+    mov rbx,NV_HOOK
+    mov r13b,[rbx+5]
+    mov byte [rbx+5],0xc3               ; ret
+    lea r12,[nv_test_text]
+    xor ecx,ecx
+.id:
+    mov [r12+0x20],cl
+    mov rax,0x5a00000000000a01
+    mov [r12+0x30],rax
+    lea rdx,[rax+2]
+    bt r14d,ecx
+    cmovnc rdx,rax
+    cmp ecx,32                          ; bt takes the id modulo 32
+    cmovae rdx,rax
+    mov esi,ecx
+    call rbx
+    cmp rax,rdx
+    expect e
+    cmp ecx,esi                         ; nothing else changes
+    expect e
+    inc ecx
+    cmp ecx,256
+    jb .id
+    mov [rbx+5],r13b
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 .memory:

@@ -66,9 +66,7 @@ nv_engine_run:
     test rax,rax
     jz .no_memory
     mov rbx,rax
-    mov dword [nv_prog_root],0
-    mov rax,GPU_LOW_VA_BASE
-    mov [nv_prog_top],rax
+    call nv_prog_begin
     mov rbp,rsp
     lea rsp,[rbx+ENGINE_STACK*4096]
     call os_enable_console_access       ; the core has done so already, if all went well
@@ -86,6 +84,13 @@ nv_engine_run:
     nv_say k_nv_no_memory
     jmp .ret
 %endif
+
+; A program starts: it has nothing yet. Clobbers rax.
+nv_prog_begin:
+    mov dword [nv_prog_root],0
+    mov rax,GPU_LOW_VA_BASE
+    mov [nv_prog_top],rax
+    ret
 
 ; The program has ended: undo its mappings, and free all that the core has for it
 nv_prog_clean:
@@ -141,9 +146,7 @@ nv_prog_run:
     call pages_map
     test rax,rax
     jz .free
-    mov dword [nv_prog_root],0
-    mov rax,GPU_LOW_VA_BASE
-    mov [nv_prog_top],rax
+    call nv_prog_begin
     push rbx
     push r14
     mov [nv_prog_sp],rsp

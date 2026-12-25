@@ -7,7 +7,7 @@
 ; ============================================================================
 bits 64
 default rel
-global NV_STUB, NV_IMPORTS, NV_PARMS, nv_parms
+global NV_STUB, NV_IMPORTS, NV_PARMS, nv_parms, NV_BLIND, NV_SOURCE
 
 section .near progbits alloc exec write align=4096
 NV_STUB: dq 0                           ; nv_stub
@@ -40,6 +40,26 @@ __x86_indirect_thunk_%1: jmp %1
 %endrep
 %endmacro
     thunk rax,rbx,rcx,rdx,rsi,r8,r9,r10,r11,r12,r13,r14,r15
+
+; nv_sensors.inc can put a call to this in the place of `mov rax,[r12+0x30]`, where the
+; core makes its object for a clock source: r12 = what the ROM of the card says of it.
+; The low byte is which voltage sensors it looks at: 1 = the lowest of both, 3 = only
+; the shared one. Changes rax and the flags only.
+NV_BLIND: dd 0                          ; ids of the sources to change, a bit for each
+NV_SOURCE:
+    mov rax,[r12+0x30]
+    push rcx
+    movzx ecx,byte [r12+0x20]           ; id
+    cmp ecx,31
+    ja .ret
+    bt [NV_BLIND],ecx
+    jnc .ret
+    cmp al,1
+    jne .ret
+    mov al,3
+.ret:
+    pop rcx
+    ret
 
 align 8,db 0
 NV_IMPORTS: times imports dq 0          ; in the order of nv_imports.inc

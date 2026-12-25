@@ -30,6 +30,7 @@ nv_enter:
 %include "drivers/nvidia_gp102/nv_os.inc"
 %include "drivers/nvidia_gp102/nv_gpu.inc"
 %include "drivers/nvidia_gp102/nv_prog.inc"
+%include "drivers/nvidia_gp102/nv_sensors.inc"
 
 %ifdef NV_FAKE_GPU
 %include "tests/nv_fake_gpu.inc"
@@ -297,7 +298,7 @@ gpu_command:
 
 ; Thread: all that happens from loading NVIDIA's module to unloading it.
 ; rdi = pci_list entry of the card, or 0
-nv_session:
+nv_session_once:
     push rbx
     push r12
     mov r12,rdi
@@ -333,6 +334,9 @@ nv_session:
 %ifdef NV_FAKE_GPU
     mov rdi,rbx                         ; the first program: it finds no card
     call nv_progs_run
+    mov rdi,rbx                         ; and neither does this
+    xor esi,esi
+    call nv_sensors
 %endif
     mov rdi,rbx
     lea rsi,[nv_ctl]

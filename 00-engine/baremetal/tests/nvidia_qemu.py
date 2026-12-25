@@ -63,6 +63,7 @@ def run(scenario):
                     # Without a card the first program gets as far as asking for it
                     for part in parts[:2]:
                         assert "FAIL 1 card: ioctl RM_CONTROL command 0x205" in part, part
+                        assert "no high clocks to check the voltage sensors, error 0x" in part, part
                     for line in ("in the list=1", "NVIDIA GeForce GTX 1080 Ti") + wanted:
                         assert re.search(line + r"\b", parts[2]), f"no {line}: {parts[2]}"
                     assert not re.search(unwanted, parts[2]), parts[2]

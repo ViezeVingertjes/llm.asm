@@ -6,7 +6,8 @@ SECTIONS
     NV_BASE = .;
     .near : { *(.near) }
     .parms : { *(.parms) }
-    .text : { *(.text) }
+    /* NV_HOOK: an instruction in _nv046518rm of 580.196.11, see nv_sensors.inc */
+    .text : { NV_HOOK = . + 0x1cd18f; *(.text) }
     .data : { NV_DATA = .; *(.data) . = ALIGN(8); NV_DATA_END = .; }
     .rodata : { *(.rodata) }
     . = ALIGN(4096);

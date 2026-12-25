@@ -199,6 +199,11 @@ nv_gpu_run:
     jz .timer
     or dword [rbx+NV_FLAGS],NV_OPEN
     mov rdi,r13
+    mov rsi,[rbx+NV_BARS]
+    call nv_sensors
+    test eax,eax
+    jnz .stop
+    mov rdi,r13
 %ifdef QWEN35_ENGINE
     mov rax,[rbx+NV_BARS]
     mov [nv_regs],rax
@@ -215,6 +220,7 @@ nv_gpu_run:
     nv_say k_nv_passed
 %endif
 
+.stop:
     nv_say k_nv_stopping
     card_call rm_disable_adapter
     card_call rm_shutdown_adapter
